@@ -251,6 +251,7 @@ func (s *Server) attach() error {
 	}
 	s.restoreProjectShares()
 	s.ensureHostTools()
+	s.ensureAccountProxy()
 	s.desktopViews.background(s.changeDesktopVisibility)
 	s.browserViews.background(s.changeBrowserVisibility)
 	return nil
@@ -280,6 +281,7 @@ func (s *Server) monitor(ctx context.Context) {
 						s.mu.Unlock()
 					} else {
 						s.ensureHostTools()
+						s.ensureAccountProxy()
 					}
 				}
 				timing.stage("environment_health")
@@ -622,6 +624,7 @@ func (s *Server) stopEnvironment() (returned error) {
 	s.desktopAppOps.cancelAll()
 	s.closeProjectShares()
 	s.closeHostTools()
+	s.closeAccountProxy()
 	s.notifications.stopWatcher()
 	if _, err := os.Stat(filepath.Join(s.instanceDir(), "lima.yaml")); !containerenv.Configured(s.profile) && os.IsNotExist(err) {
 		return nil

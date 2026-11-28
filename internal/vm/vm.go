@@ -108,6 +108,11 @@ var ephemeralPorts = [2]int{32768, 60999}
 // to where it started.
 var hostToolsPort = [2]int{18962, 18962}
 
+// accountProxyPort is where programs in the guest reach the optional
+// per-account host proxy over a forward made from the host. Never forwarded
+// back to the host's loopback.
+var accountProxyPort = [2]int{18963, 18963}
+
 // guestOnlyPorts are the guest's own services on its loopback that only
 // programs in the guest use: the editor (code-server, 18080) and the web
 // VNC client (websockify, 16080). Never forwarded: the host reaches neither

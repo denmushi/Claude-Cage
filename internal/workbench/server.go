@@ -127,6 +127,7 @@ type Server struct {
 	hostCLIBrowser                                   hostCLIFocus
 	hostTools                                        *hostTools
 	hostToolsRemoved                                 bool
+	accountProxy                                     *accountProxy
 	hostMarket                                       hostMarketCache
 	hostGrants                                       *hostGrants
 	hostGrantsOnce                                   sync.Once
@@ -461,6 +462,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("GET /api/host-tools", s.getHostTools)
 	mux.HandleFunc("POST /api/host-tools", s.setHostTools)
+	mux.HandleFunc("GET /api/account-proxy", s.getAccountProxy)
+	mux.HandleFunc("POST /api/account-proxy", s.setAccountProxy)
 	mux.HandleFunc("POST /api/host-tools/call", s.callHostTool)
 	mux.HandleFunc("GET /api/host-tools/market", s.getHostMarket)
 	mux.HandleFunc("GET /api/host-tools/drafts", s.getHostPluginDrafts)
@@ -914,6 +917,7 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	input.ReuseClaudeLogin = s.preferences.ReuseClaudeLogin
 	input.TransferAllowUnclean = s.preferences.TransferAllowUnclean
 	hostTools, hostPluginsOff := s.preferences.HostTools, s.preferences.HostPluginsOff
+	accountProxy := s.preferences.AccountProxy
 	input.Clock12Hour = s.preferences.Clock12Hour
 	input.BrowserHomeURL = browserHomeURL(s.preferences)
 	input.InstallTLS12Compat = s.preferences.InstallTLS12Compat
@@ -932,6 +936,7 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	// The tools that act on this computer have their own route, open only to
 	// this computer's window; saving settings never changes them.
 	input.HostTools, input.HostPluginsOff = hostTools, hostPluginsOff
+	input.AccountProxy = accountProxy
 	old, err := loadConfig(s.configPath)
 	if err != nil {
 		requestError(w, err)

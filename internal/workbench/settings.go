@@ -28,6 +28,10 @@ type Preferences struct {
 	ProjectFileCache     bool `json:"project_file_cache"`
 	// HostTools lets Claude in the environment run commands on this computer.
 	HostTools bool `json:"host_tools,omitempty"`
+	// AccountProxy exposes an authenticated per-account HTTP CONNECT proxy on
+	// guest loopback so multi-account gateways inside the VM can route each
+	// Claude account through its own bound Cage proxy node. Off by default.
+	AccountProxy bool `json:"account_proxy,omitempty"`
 	// HostPluginsOff names the plugins the user turned off, separated by
 	// commas; "commands" is the built-in one. One string keeps preferences
 	// comparable.
