@@ -11,13 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lima-vm/lima/v2/pkg/version"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sylvinus/agent-vm/internal/hostbridge"
+	"github.com/sylvinus/agent-vm/internal/limaembed"
 )
 
 // The test binary doubles as a plugin program: with TEST_PLUGIN_SERVE set it
 // serves one MCP tool reporting its arguments and process, after an
-// optional start-up delay.
+// optional start-up delay, and handles Lima's hostagent invocations for e2e tests.
 func TestMain(m *testing.M) {
 	if os.Getenv("TEST_PLUGIN_SERVE") != "" {
 		if delay, err := time.ParseDuration(os.Getenv("TEST_PLUGIN_DELAY")); err == nil {
@@ -38,6 +40,10 @@ func TestMain(m *testing.M) {
 			return nil, output{Text: fmt.Sprintf("%s|%d", strings.Join(os.Args[1:], " "), os.Getpid())}, nil
 		})
 		_ = server.Run(context.Background(), &mcp.StdioTransport{})
+		return
+	}
+	version.Version = "v2.3.0-test"
+	if limaembed.Run(os.Args[1:]) {
 		return
 	}
 	// No Mihomo is installed beside the test binary; proxy tests replace the

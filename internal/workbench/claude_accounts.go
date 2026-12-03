@@ -241,6 +241,7 @@ func (s *Server) saveClaudeAccounts(list claudeAccountList) error {
 		return errors.New("Claude 账号设置未保存，请检查配置目录权限和磁盘空间")
 	}
 	s.desktopCatalogRevision.Add(1)
+	s.reconcileAccountProxy(list)
 	return nil
 }
 

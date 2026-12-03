@@ -8,9 +8,11 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -26,23 +28,26 @@ import (
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/diagnostics"
 	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/sylvinus/agent-vm/internal/managedproxy"
 )
 
 const (
-	accountProxyPort       = 18963
-	accountProxyTokenFile  = "account-proxy.token"
-	accountProxyUserPrefix = "acct-"
-	accountProxyMaxConns   = 128
-	accountProxyMaxDNSIPs  = 4
+	accountProxyPort            = 18963
+	accountProxyTokensFile      = "account-proxy-tokens.json"
+	legacyAccountProxyTokenFile = "account-proxy.token"
+	accountProxyUserPrefix      = "acct-"
+	accountProxyMaxConns        = 128
+	accountProxyMaxDNSIPs       = 4
+	accountProxySecretHexLen    = 48
 )
 
 var (
-	errAccountProxyUnbound = errors.New("账号尚未绑定专属代理节点")
-	errAccountProxyInvalid = errors.New("代理目标无效")
+	errAccountProxyUnbound  = errors.New("账号尚未绑定专属代理节点")
+	errAccountProxyDisabled = errors.New("账号已停用")
+	errAccountProxyInvalid  = errors.New("代理目标无效")
 )
 
 type accountProxy struct {
-	token   string
 	handler *accountProxyHandler
 	server  *http.Server
 	ln      net.Listener
@@ -58,67 +63,167 @@ func (p *accountProxy) close() {
 	<-p.done
 }
 
-type accountProxyHandler struct {
-	resolveNode func(accountID string) (string, error)
-	prepareNode func(ctx context.Context, nodeID string) (string, error)
-	token       string
-	slots       chan struct{}
-	mu          sync.Mutex
-	conns       map[net.Conn]struct{}
+type accountProxyTokenStore struct {
+	Tokens map[string]string `json:"tokens"`
 }
 
-func newAccountProxyHandler(token string, resolveNode func(string) (string, error), prepareNode func(context.Context, string) (string, error)) *accountProxyHandler {
-	return &accountProxyHandler{
-		resolveNode: resolveNode,
-		prepareNode: prepareNode,
-		token:       token,
-		slots:       make(chan struct{}, accountProxyMaxConns),
-		conns:       make(map[net.Conn]struct{}),
+// accountProxyConn tracks one CONNECT session (both pre-tunnel setup context
+// and established peer/upstream sockets) so unbind, disable, route switches, or
+// credential rotations can terminate it cleanly without racing setup.
+type accountProxyConn struct {
+	accountID string
+	nodeID    string
+	secret    string
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	closed    bool
+	conns     []net.Conn
+}
+
+func (c *accountProxyConn) attach(conn net.Conn) bool {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return false
+	}
+	c.conns = append(c.conns, conn)
+	c.mu.Unlock()
+	return true
+}
+
+func (c *accountProxyConn) close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	cancel := c.cancel
+	conns := c.conns
+	c.conns = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for _, conn := range conns {
+		_ = conn.Close()
 	}
 }
 
-func (h *accountProxyHandler) track(c net.Conn) {
+type accountProxyHandler struct {
+	verifyCred  func(accountID, secret string) bool
+	resolveNode func(accountID string) (string, error)
+	prepareNode func(ctx context.Context, nodeID string) (string, error)
+	slots       chan struct{}
+	mu          sync.Mutex
+	byAccount   map[string]map[*accountProxyConn]struct{}
+}
+
+func newAccountProxyHandler(
+	verifyCred func(string, string) bool,
+	resolveNode func(string) (string, error),
+	prepareNode func(context.Context, string) (string, error),
+) *accountProxyHandler {
+	return &accountProxyHandler{
+		verifyCred:  verifyCred,
+		resolveNode: resolveNode,
+		prepareNode: prepareNode,
+		slots:       make(chan struct{}, accountProxyMaxConns),
+		byAccount:   make(map[string]map[*accountProxyConn]struct{}),
+	}
+}
+
+func (h *accountProxyHandler) registerConn(entry *accountProxyConn) {
 	h.mu.Lock()
-	h.conns[c] = struct{}{}
+	set := h.byAccount[entry.accountID]
+	if set == nil {
+		set = make(map[*accountProxyConn]struct{})
+		h.byAccount[entry.accountID] = set
+	}
+	set[entry] = struct{}{}
 	h.mu.Unlock()
 }
 
-func (h *accountProxyHandler) untrack(c net.Conn) {
+func (h *accountProxyHandler) unregisterConn(entry *accountProxyConn) {
 	h.mu.Lock()
-	delete(h.conns, c)
+	if set := h.byAccount[entry.accountID]; set != nil {
+		delete(set, entry)
+		if len(set) == 0 {
+			delete(h.byAccount, entry.accountID)
+		}
+	}
 	h.mu.Unlock()
+}
+
+func closeAccountProxyEntries(entries []*accountProxyConn) {
+	for _, entry := range entries {
+		entry.close()
+	}
+}
+
+func (h *accountProxyHandler) closeAccount(accountID string) {
+	h.mu.Lock()
+	set := h.byAccount[accountID]
+	entries := make([]*accountProxyConn, 0, len(set))
+	for entry := range set {
+		entries = append(entries, entry)
+	}
+	h.mu.Unlock()
+	closeAccountProxyEntries(entries)
 }
 
 func (h *accountProxyHandler) closeActive() {
 	h.mu.Lock()
-	active := make([]net.Conn, 0, len(h.conns))
-	for c := range h.conns {
-		active = append(active, c)
+	var entries []*accountProxyConn
+	for _, set := range h.byAccount {
+		for entry := range set {
+			entries = append(entries, entry)
+		}
 	}
 	h.mu.Unlock()
-	for _, c := range active {
-		_ = c.Close()
-	}
+	closeAccountProxyEntries(entries)
 }
 
-func (h *accountProxyHandler) authenticate(r *http.Request) (accountID string, status int) {
+// reconcile terminates any tracked session whose account was unbound/disabled,
+// switched to another node, or whose credential was rotated/revoked.
+func (h *accountProxyHandler) reconcile(allowed, tokens map[string]string) {
+	h.mu.Lock()
+	var stale []*accountProxyConn
+	for accountID, set := range h.byAccount {
+		wantNode, okNode := allowed[accountID]
+		wantSecret, okSecret := tokens[accountID]
+		for entry := range set {
+			if !okNode || !okSecret || entry.nodeID != wantNode || subtle.ConstantTimeCompare([]byte(entry.secret), []byte(wantSecret)) != 1 {
+				stale = append(stale, entry)
+			}
+		}
+	}
+	h.mu.Unlock()
+	closeAccountProxyEntries(stale)
+}
+
+func (h *accountProxyHandler) authenticate(r *http.Request) (accountID, secret string, status int) {
 	raw := strings.TrimSpace(r.Header.Get("Proxy-Authorization"))
 	if !strings.HasPrefix(raw, "Basic ") {
-		return "", http.StatusProxyAuthRequired
+		return "", "", http.StatusProxyAuthRequired
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(strings.TrimPrefix(raw, "Basic ")))
 	if err != nil {
-		return "", http.StatusProxyAuthRequired
+		return "", "", http.StatusProxyAuthRequired
 	}
 	user, pass, ok := strings.Cut(string(decoded), ":")
-	if !ok || subtle.ConstantTimeCompare([]byte(pass), []byte(h.token)) != 1 {
-		return "", http.StatusProxyAuthRequired
+	if !ok {
+		return "", "", http.StatusProxyAuthRequired
 	}
 	id, hasPrefix := strings.CutPrefix(user, accountProxyUserPrefix)
 	if !hasPrefix || !validClaudeID(id) {
-		return "", http.StatusForbidden
+		return "", "", http.StatusForbidden
 	}
-	return id, 0
+	if !h.verifyCred(id, pass) {
+		return "", "", http.StatusProxyAuthRequired
+	}
+	return id, pass, 0
 }
 
 func parseConnectTarget(hostPort string) (host string, port int, isLiteral bool, literal netip.Addr, err error) {
@@ -303,7 +408,7 @@ func (h *accountProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	accountID, authCode := h.authenticate(r)
+	accountID, secret, authCode := h.authenticate(r)
 	if authCode != 0 {
 		if authCode == http.StatusProxyAuthRequired {
 			w.Header().Set("Proxy-Authenticate", `Basic realm="cage-account-proxy"`)
@@ -330,9 +435,36 @@ func (h *accountProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "account has no bound proxy node", http.StatusForbidden)
 		return
 	}
-	sockPath, err := h.prepareNode(r.Context(), nodeID)
+	connCtx, connCancel := context.WithCancel(r.Context())
+	entry := &accountProxyConn{
+		accountID: accountID,
+		nodeID:    nodeID,
+		secret:    secret,
+		cancel:    connCancel,
+	}
+	h.registerConn(entry)
+	defer func() {
+		h.unregisterConn(entry)
+		entry.close()
+	}()
+	// Re-check credentials and node binding after registering so concurrent
+	// revocation cannot race past in-flight connection setup.
+	if !h.verifyCred(accountID, secret) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="cage-account-proxy"`)
+		http.Error(w, "Proxy Authentication Required", http.StatusProxyAuthRequired)
+		return
+	}
+	if curNode, curErr := h.resolveNode(accountID); curErr != nil || curNode != nodeID {
+		http.Error(w, "account route changed", http.StatusForbidden)
+		return
+	}
+	if connCtx.Err() != nil {
+		http.Error(w, "closed", http.StatusForbidden)
+		return
+	}
+	sockPath, err := h.prepareNode(connCtx, nodeID)
 	if err != nil || sockPath == "" {
-		if errors.Is(err, cage.ErrGateClosed) {
+		if errors.Is(err, cage.ErrGateClosed) || connCtx.Err() != nil {
 			http.Error(w, "closed", http.StatusForbidden)
 			return
 		}
@@ -344,7 +476,7 @@ func (h *accountProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		addrs = []netip.Addr{literalAddr}
 	} else {
 		var dnsStatus int
-		addrs, dnsStatus, err = resolveHostViaNode(r.Context(), sockPath, hostname)
+		addrs, dnsStatus, err = resolveHostViaNode(connCtx, sockPath, hostname)
 		if err != nil {
 			http.Error(w, "DNS failed", dnsStatus)
 			return
@@ -355,7 +487,7 @@ func (h *accountProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	lastStatus := http.StatusBadGateway
 	for _, addr := range addrs {
 		dest := net.JoinHostPort(addr.String(), strconv.Itoa(port))
-		conn, reader, status, dialErr := dialNodeConnect(r.Context(), sockPath, dest)
+		conn, reader, status, dialErr := dialNodeConnect(connCtx, sockPath, dest)
 		if dialErr == nil {
 			upstream = conn
 			upstreamReader = reader
@@ -372,6 +504,10 @@ func (h *accountProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer upstream.Close()
+	if !entry.attach(upstream) || connCtx.Err() != nil || !h.verifyCred(accountID, secret) {
+		http.Error(w, "closed", http.StatusForbidden)
+		return
+	}
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
@@ -382,10 +518,9 @@ func (h *accountProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer peer.Close()
-	h.track(peer)
-	h.track(upstream)
-	defer h.untrack(peer)
-	defer h.untrack(upstream)
+	if !entry.attach(peer) || connCtx.Err() != nil {
+		return
+	}
 
 	_ = peer.SetDeadline(time.Time{})
 	if _, err := io.WriteString(peerBuf, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil || peerBuf.Flush() != nil {
@@ -417,57 +552,184 @@ func (h *accountProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	<-done
 }
 
-func (s *Server) generateAccountProxyToken() (string, error) {
-	var raw [24]byte
+func validAccountProxySecret(secret string) bool {
+	if len(secret) != accountProxySecretHexLen || strings.ToLower(secret) != secret {
+		return false
+	}
+	_, err := hex.DecodeString(secret)
+	return err == nil
+}
+
+func generateAccountProxySecret() (string, error) {
+	var raw [accountProxySecretHexLen / 2]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
 	}
-	token := hex.EncodeToString(raw[:])
-	path := filepath.Join(s.profile, accountProxyTokenFile)
-	tmp, err := os.CreateTemp(s.profile, ".account-proxy-token-*")
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func (s *Server) accountProxyTokensPath() string {
+	return filepath.Join(s.profile, accountProxyTokensFile)
+}
+
+func (s *Server) readAccountProxyTokensLocked() (map[string]string, bool, error) {
+	path := s.accountProxyTokensPath()
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return map[string]string{}, false, nil
+	}
 	if err != nil {
-		return "", err
+		return nil, false, err
+	}
+	var store accountProxyTokenStore
+	if json.Unmarshal(data, &store) != nil {
+		return map[string]string{}, true, nil
+	}
+	clean := make(map[string]string, len(store.Tokens))
+	for id, secret := range store.Tokens {
+		if validClaudeID(id) && validAccountProxySecret(secret) {
+			clean[id] = secret
+		}
+	}
+	return clean, true, nil
+}
+
+func (s *Server) writeAccountProxyTokensLocked(tokens map[string]string) error {
+	if tokens == nil {
+		tokens = map[string]string{}
+	}
+	payload, err := json.MarshalIndent(accountProxyTokenStore{Tokens: tokens}, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	tmp, err := os.CreateTemp(s.profile, ".account-proxy-tokens-*")
+	if err != nil {
+		return err
 	}
 	defer os.Remove(tmp.Name())
 	if err := host.ProtectFile(tmp.Name()); err != nil {
 		_ = tmp.Close()
-		return "", err
+		return err
 	}
-	if _, err := io.WriteString(tmp, token+"\n"); err != nil {
+	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
-		return "", err
+		return err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return "", err
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", err
+		return err
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		return "", err
+	if err := os.Rename(tmp.Name(), s.accountProxyTokensPath()); err != nil {
+		return err
 	}
-	return token, nil
+	_ = os.Remove(filepath.Join(s.profile, legacyAccountProxyTokenFile))
+	return nil
 }
 
-func (s *Server) accountProxyToken() (string, error) {
-	path := filepath.Join(s.profile, accountProxyTokenFile)
-	if data, err := os.ReadFile(path); err == nil {
-		if token := strings.TrimSpace(string(data)); len(token) == 48 {
-			if _, hexErr := hex.DecodeString(token); hexErr == nil {
-				return token, nil
+func (s *Server) eligibleAccountProxyNodes(list claudeAccountList) map[string]string {
+	allowed := make(map[string]string)
+	if !s.accountDesktopsSupported() {
+		return allowed
+	}
+	store, err := managedproxy.Load(s.profile)
+	if err != nil {
+		return allowed
+	}
+	for _, a := range list.Accounts {
+		if (a.Source != "managed" && a.Source != "default") || !validClaudeID(a.ID) || !a.Enabled || a.ProxyNodeID == "" {
+			continue
+		}
+		if _, err := store.NodeEndpoint(a.ProxyNodeID); err != nil {
+			continue
+		}
+		allowed[a.ID] = a.ProxyNodeID
+	}
+	return allowed
+}
+
+func (s *Server) syncAccountProxyTokens(allowed map[string]string, rotateAccountID string) (map[string]string, error) {
+	s.accountProxyTokensMu.Lock()
+	defer s.accountProxyTokensMu.Unlock()
+	existing, exists, err := s.readAccountProxyTokensLocked()
+	if err != nil {
+		return nil, err
+	}
+	next := make(map[string]string, len(allowed))
+	changed := !exists || rotateAccountID == "*"
+	for id := range allowed {
+		rotateThis := rotateAccountID == "*" || rotateAccountID == id
+		if !rotateThis {
+			if tok, ok := existing[id]; ok {
+				next[id] = tok
+				continue
 			}
 		}
-	} else if !os.IsNotExist(err) {
-		return "", err
+		tok, genErr := generateAccountProxySecret()
+		if genErr != nil {
+			return nil, genErr
+		}
+		next[id] = tok
+		changed = true
 	}
-	return s.generateAccountProxyToken()
+	if !changed && len(existing) != len(next) {
+		changed = true
+	}
+	if !changed {
+		if _, statErr := os.Stat(filepath.Join(s.profile, legacyAccountProxyTokenFile)); statErr == nil {
+			changed = true
+		}
+	}
+	if changed {
+		if err := s.writeAccountProxyTokensLocked(next); err != nil {
+			return nil, err
+		}
+	}
+	return maps.Clone(next), nil
+}
+
+func (s *Server) ensureAccountProxyTokens(allowed map[string]string) (map[string]string, error) {
+	return s.syncAccountProxyTokens(allowed, "")
+}
+
+func (s *Server) rotateAccountProxyTokens(allowed map[string]string, targetAccountID string) (map[string]string, error) {
+	scope := targetAccountID
+	if scope == "" {
+		scope = "*"
+	}
+	return s.syncAccountProxyTokens(allowed, scope)
+}
+
+func (s *Server) verifyAccountProxyCredential(accountID, secret string) bool {
+	if !validClaudeID(accountID) || !validAccountProxySecret(secret) {
+		return false
+	}
+	s.accountProxyTokensMu.Lock()
+	tokens, exists, err := s.readAccountProxyTokensLocked()
+	s.accountProxyTokensMu.Unlock()
+	if err != nil || !exists {
+		return false
+	}
+	expected, ok := tokens[accountID]
+	if !ok {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(secret), []byte(expected)) == 1
 }
 
 func (s *Server) resolveAccountProxyNode(accountID string) (string, error) {
 	a, err := s.accountForRoute(accountID)
 	if err != nil {
 		return "", err
+	}
+	if a.Source != "managed" && a.Source != "default" {
+		return "", errAccountProxyDisabled
+	}
+	if !a.Enabled {
+		return "", errAccountProxyDisabled
 	}
 	if a.ProxyNodeID == "" {
 		return "", errAccountProxyUnbound
@@ -479,11 +741,68 @@ func (s *Server) resolveAccountProxyNode(accountID string) (string, error) {
 }
 
 func (s *Server) prepareAccountProxyNode(ctx context.Context, nodeID string) (string, error) {
+	if s.accountProxyPrepareNode != nil {
+		return s.accountProxyPrepareNode(ctx, nodeID)
+	}
 	gate, err := cage.OpenGateClient(s.instanceDir())
 	if err != nil {
 		return "", err
 	}
 	return gate.PrepareAccountNode(ctx, nodeID)
+}
+
+func (s *Server) currentRunningAccountProxy() *accountProxy {
+	s.mu.Lock()
+	current := s.accountProxy
+	s.mu.Unlock()
+	if current == nil {
+		return nil
+	}
+	select {
+	case <-current.done:
+		return nil
+	default:
+		return current
+	}
+}
+
+func (s *Server) closeAccountProxyActive() {
+	if current := s.currentRunningAccountProxy(); current != nil {
+		current.handler.closeActive()
+	}
+}
+
+// reconcileAccountProxy keeps per-account credentials and active tunnels aligned
+// with the saved registry snapshot (must not lock s.claudeAccounts.mu).
+func (s *Server) reconcileAccountProxy(list claudeAccountList) {
+	current := s.currentRunningAccountProxy()
+	if current == nil {
+		s.accountProxyTokensMu.Lock()
+		_, exists, _ := s.readAccountProxyTokensLocked()
+		s.accountProxyTokensMu.Unlock()
+		if !exists {
+			return
+		}
+	}
+	allowed := s.eligibleAccountProxyNodes(list)
+	tokens, err := s.ensureAccountProxyTokens(allowed)
+	if err != nil {
+		diagnostics.Log("warn", "account-proxy", fmt.Sprintf("reconcile error=%v", err))
+		return
+	}
+	if current != nil {
+		current.handler.reconcile(allowed, tokens)
+	}
+}
+
+func (s *Server) reconcileAccountProxyFromDisk() {
+	s.claudeAccounts.mu.Lock()
+	list, err := s.loadClaudeAccounts()
+	s.claudeAccounts.mu.Unlock()
+	if err != nil {
+		return
+	}
+	s.reconcileAccountProxy(list)
 }
 
 func (s *Server) prepareAccountProxyForward(ctx context.Context) error {
@@ -519,15 +838,21 @@ func (s *Server) ensureAccountProxy() {
 }
 
 func (s *Server) startAccountProxy() error {
-	token, err := s.accountProxyToken()
+	s.claudeAccounts.mu.Lock()
+	list, err := s.loadClaudeAccounts()
+	s.claudeAccounts.mu.Unlock()
 	if err != nil {
+		return err
+	}
+	allowed := s.eligibleAccountProxyNodes(list)
+	if _, err := s.ensureAccountProxyTokens(allowed); err != nil {
 		return err
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
-	handler := newAccountProxyHandler(token, s.resolveAccountProxyNode, s.prepareAccountProxyNode)
+	handler := newAccountProxyHandler(s.verifyAccountProxyCredential, s.resolveAccountProxyNode, s.prepareAccountProxyNode)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -564,7 +889,6 @@ func (s *Server) startAccountProxy() error {
 		diagnostics.Log("info", "account-proxy", fmt.Sprintf("forward ended stopped=%t error=%v", ctx.Err() != nil, err))
 	}()
 	proxy := &accountProxy{
-		token:   token,
 		handler: handler,
 		server:  srv,
 		ln:      ln,
@@ -593,6 +917,7 @@ type accountProxyAccountView struct {
 	Number      uint32 `json:"number"`
 	Name        string `json:"name"`
 	Email       string `json:"email,omitempty"`
+	Enabled     bool   `json:"enabled"`
 	ProxyNodeID string `json:"proxy_node_id,omitempty"`
 	ProxyURL    string `json:"proxy_url,omitempty"`
 }
@@ -624,17 +949,19 @@ func (s *Server) buildAccountProxyView(includeURL bool) (accountProxyView, error
 		Port:      accountProxyPort,
 		Accounts:  []accountProxyAccountView{},
 	}
-	var token string
+	s.claudeAccounts.mu.Lock()
+	list, err := s.loadClaudeAccounts()
+	s.claudeAccounts.mu.Unlock()
+	if err != nil {
+		return view, err
+	}
+	allowed := s.eligibleAccountProxyNodes(list)
+	var tokens map[string]string
 	if enabled && includeURL {
-		var err error
-		token, err = s.accountProxyToken()
+		tokens, err = s.ensureAccountProxyTokens(allowed)
 		if err != nil {
 			return view, err
 		}
-	}
-	list, err := s.loadClaudeAccounts()
-	if err != nil {
-		return view, err
 	}
 	for _, a := range list.Accounts {
 		item := accountProxyAccountView{
@@ -642,10 +969,15 @@ func (s *Server) buildAccountProxyView(includeURL bool) (accountProxyView, error
 			Number:      a.Number,
 			Name:        a.Name,
 			Email:       a.Email,
+			Enabled:     a.Enabled,
 			ProxyNodeID: a.ProxyNodeID,
 		}
-		if enabled && includeURL && token != "" && a.ProxyNodeID != "" {
-			item.ProxyURL = fmt.Sprintf("http://%s%s:%s@127.0.0.1:%d", accountProxyUserPrefix, a.ID, token, accountProxyPort)
+		if enabled && includeURL {
+			if _, ok := allowed[a.ID]; ok {
+				if tok := tokens[a.ID]; tok != "" {
+					item.ProxyURL = fmt.Sprintf("http://%s%s:%s@127.0.0.1:%d", accountProxyUserPrefix, a.ID, tok, accountProxyPort)
+				}
+			}
 		}
 		view.Accounts = append(view.Accounts, item)
 	}
@@ -663,8 +995,9 @@ func (s *Server) getAccountProxy(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) setAccountProxy(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Enabled     *bool `json:"enabled"`
-		RotateToken bool  `json:"rotate_token"`
+		Enabled     *bool  `json:"enabled"`
+		RotateToken bool   `json:"rotate_token"`
+		AccountID   string `json:"account_id"`
 	}
 	if !readJSON(w, r, &body) {
 		return
@@ -675,6 +1008,11 @@ func (s *Server) setAccountProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.clientOnly || !s.accountDesktopsSupported() {
 		http.Error(w, "此环境不支持按账号代理", http.StatusConflict)
+		return
+	}
+	targetAccountID := strings.TrimSpace(body.AccountID)
+	if targetAccountID != "" && !validClaudeID(targetAccountID) {
+		http.Error(w, "无效的 Claude 账号 ID", http.StatusBadRequest)
 		return
 	}
 	if !s.op.TryLock() {
@@ -703,11 +1041,22 @@ func (s *Server) setAccountProxy(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}
 	if body.RotateToken {
-		if _, err := s.generateAccountProxyToken(); err != nil {
+		s.claudeAccounts.mu.Lock()
+		list, err := s.loadClaudeAccounts()
+		s.claudeAccounts.mu.Unlock()
+		if err != nil {
 			requestError(w, err)
 			return
 		}
-		s.closeAccountProxy()
+		allowed := s.eligibleAccountProxyNodes(list)
+		tokens, err := s.rotateAccountProxyTokens(allowed, targetAccountID)
+		if err != nil {
+			requestError(w, err)
+			return
+		}
+		if current := s.currentRunningAccountProxy(); current != nil {
+			current.handler.reconcile(allowed, tokens)
+		}
 	}
 	if ready || !s.preferences.AccountProxy {
 		s.ensureAccountProxy()

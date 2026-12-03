@@ -271,6 +271,7 @@ func (s *Server) revokeNetworkNow(reason string, pause bool) error {
 	if err == nil {
 		s.publishGate(state)
 	}
+	s.closeAccountProxyActive()
 	return errors.Join(intentErr, err)
 }
 

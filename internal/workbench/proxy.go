@@ -539,7 +539,11 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 	if migrating {
 		// Even a refreshed node with the same ID must be explicitly applied.
 		p.Revision = ""
-		return p.Save(s.profile)
+		if err = p.Save(s.profile); err != nil {
+			return err
+		}
+		s.reconcileAccountProxyFromDisk()
+		return nil
 	}
 	if cfg.ProxyRevision != "" && cfg.ProxyRevision == p.Revision && cfg.ProxyURL == p.Endpoint() {
 		if p.Selected == "" {
@@ -549,7 +553,11 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 			if err = managedproxy.Stop(s.profile); err != nil {
 				return err
 			}
-			return p.Save(s.profile)
+			if err = p.Save(s.profile); err != nil {
+				return err
+			}
+			s.reconcileAccountProxyFromDisk()
+			return nil
 		}
 		if err = s.applyProxy(p, cfg, resumeVersion, false); err != nil {
 			return err
@@ -562,6 +570,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 	if err = p.Save(s.profile); err != nil {
 		return err
 	}
+	s.reconcileAccountProxyFromDisk()
 	if prunedRelayNodes > 0 {
 		s.setMessage(fmt.Sprintf("已更新订阅，并从中转组自动移除 %d 个已下线候选节点", prunedRelayNodes))
 	}
@@ -586,6 +595,7 @@ func (s *Server) proxySourceFailure(id string, failure error) {
 	}
 }
 func (s *Server) closeProxyGate(reason string) error {
+	s.closeAccountProxyActive()
 	if !s.vmRunning() {
 		return nil
 	}
@@ -649,6 +659,7 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 		return err
 	}
 	committed = true
+	s.reconcileAccountProxyFromDisk()
 	s.jobs.execution().settingsSaved()
 	if resumeVersion != nil {
 		if err := s.resumeNetworkIntentAt(*resumeVersion); err != nil {
