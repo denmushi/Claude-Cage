@@ -45,7 +45,31 @@ var (
 	errAccountProxyUnbound  = errors.New("账号尚未绑定专属代理节点")
 	errAccountProxyDisabled = errors.New("账号已停用")
 	errAccountProxyInvalid  = errors.New("代理目标无效")
+
+	accountProxyBlockedIPv4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
 )
+
+func isAllowedConnectIPv4(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Is4In6() || !addr.Is4() {
+		return false
+	}
+	if !addr.IsGlobalUnicast() || addr.IsLoopback() || addr.IsUnspecified() ||
+		addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+		return false
+	}
+	for _, prefix := range accountProxyBlockedIPv4Prefixes {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
 
 type accountProxy struct {
 	handler *accountProxyHandler
@@ -236,8 +260,8 @@ func parseConnectTarget(hostPort string) (host string, port int, isLiteral bool,
 		return "", 0, false, netip.Addr{}, errAccountProxyInvalid
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
-		if addr.Is4In6() || !addr.Is4() {
-			return "", 0, false, netip.Addr{}, errors.New("仅允许 IPv4 出口连接")
+		if !isAllowedConnectIPv4(addr) {
+			return "", 0, false, netip.Addr{}, errors.New("仅允许公网 IPv4 出口连接")
 		}
 		return h, p, true, addr, nil
 	}
@@ -324,7 +348,7 @@ func resolveHostViaNode(ctx context.Context, sockPath, hostname string) ([]netip
 		if !ok {
 			continue
 		}
-		if ip, ok := netip.AddrFromSlice(a.A.To4()); ok && ip.Is4() {
+		if ip, ok := netip.AddrFromSlice(a.A.To4()); ok && isAllowedConnectIPv4(ip) {
 			addrs = append(addrs, ip)
 			if len(addrs) >= accountProxyMaxDNSIPs {
 				break
@@ -630,14 +654,14 @@ func (s *Server) writeAccountProxyTokensLocked(tokens map[string]string) error {
 	return nil
 }
 
-func (s *Server) eligibleAccountProxyNodes(list claudeAccountList) map[string]string {
+func (s *Server) eligibleAccountProxyNodes(list claudeAccountList) (map[string]string, error) {
 	allowed := make(map[string]string)
 	if !s.accountDesktopsSupported() {
-		return allowed
+		return allowed, nil
 	}
 	store, err := managedproxy.Load(s.profile)
 	if err != nil {
-		return allowed
+		return nil, err
 	}
 	for _, a := range list.Accounts {
 		if (a.Source != "managed" && a.Source != "default") || !validClaudeID(a.ID) || !a.Enabled || a.ProxyNodeID == "" {
@@ -648,7 +672,7 @@ func (s *Server) eligibleAccountProxyNodes(list claudeAccountList) map[string]st
 		}
 		allowed[a.ID] = a.ProxyNodeID
 	}
-	return allowed
+	return allowed, nil
 }
 
 func (s *Server) syncAccountProxyTokens(allowed map[string]string, rotateAccountID string) (map[string]string, error) {
@@ -784,7 +808,14 @@ func (s *Server) reconcileAccountProxy(list claudeAccountList) {
 			return
 		}
 	}
-	allowed := s.eligibleAccountProxyNodes(list)
+	allowed, err := s.eligibleAccountProxyNodes(list)
+	if err != nil {
+		diagnostics.Log("warn", "account-proxy", fmt.Sprintf("load proxy store failed, closing active connections: %v", err))
+		if current != nil {
+			current.handler.closeActive()
+		}
+		return
+	}
 	tokens, err := s.ensureAccountProxyTokens(allowed)
 	if err != nil {
 		diagnostics.Log("warn", "account-proxy", fmt.Sprintf("reconcile error=%v", err))
@@ -817,34 +848,39 @@ func (s *Server) ensureAccountProxy() {
 	if s.clientOnly || !s.accountDesktopsSupported() {
 		return
 	}
+	s.accountProxyMu.Lock()
+	defer s.accountProxyMu.Unlock()
 	s.mu.Lock()
 	enabled, closing, ready, current := s.preferences.AccountProxy, s.closing, s.ready, s.accountProxy
 	s.mu.Unlock()
 	if closing || !enabled || !ready {
-		s.closeAccountProxy()
+		s.closeAccountProxyLocked()
 		return
 	}
 	if current != nil {
 		select {
 		case <-current.done:
-			s.closeAccountProxy()
+			s.closeAccountProxyLocked()
 		default:
 			return
 		}
 	}
-	if err := s.startAccountProxy(); err != nil {
+	if err := s.startAccountProxyLocked(); err != nil {
 		diagnostics.Log("warn", "account-proxy", fmt.Sprintf("start error=%v", err))
 	}
 }
 
-func (s *Server) startAccountProxy() error {
+func (s *Server) startAccountProxyLocked() error {
 	s.claudeAccounts.mu.Lock()
 	list, err := s.loadClaudeAccounts()
 	s.claudeAccounts.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	allowed := s.eligibleAccountProxyNodes(list)
+	allowed, err := s.eligibleAccountProxyNodes(list)
+	if err != nil {
+		return err
+	}
 	if _, err := s.ensureAccountProxyTokens(allowed); err != nil {
 		return err
 	}
@@ -896,13 +932,20 @@ func (s *Server) startAccountProxy() error {
 		done:    done,
 	}
 	s.mu.Lock()
-	s.accountProxy = proxy
+	shouldKeep := s.preferences.AccountProxy && s.ready && !s.closing && s.accountProxy == nil
+	if shouldKeep {
+		s.accountProxy = proxy
+	}
 	s.mu.Unlock()
+	if !shouldKeep {
+		proxy.close()
+		return nil
+	}
 	diagnostics.Log("info", "account-proxy", fmt.Sprintf("started port=%d", accountProxyPort))
 	return nil
 }
 
-func (s *Server) closeAccountProxy() {
+func (s *Server) closeAccountProxyLocked() {
 	s.mu.Lock()
 	current := s.accountProxy
 	s.accountProxy = nil
@@ -910,6 +953,12 @@ func (s *Server) closeAccountProxy() {
 	if current != nil {
 		current.close()
 	}
+}
+
+func (s *Server) closeAccountProxy() {
+	s.accountProxyMu.Lock()
+	defer s.accountProxyMu.Unlock()
+	s.closeAccountProxyLocked()
 }
 
 type accountProxyAccountView struct {
@@ -955,7 +1004,10 @@ func (s *Server) buildAccountProxyView(includeURL bool) (accountProxyView, error
 	if err != nil {
 		return view, err
 	}
-	allowed := s.eligibleAccountProxyNodes(list)
+	allowed, err := s.eligibleAccountProxyNodes(list)
+	if err != nil {
+		return view, err
+	}
 	var tokens map[string]string
 	if enabled && includeURL {
 		tokens, err = s.ensureAccountProxyTokens(allowed)
@@ -1029,6 +1081,7 @@ func (s *Server) setAccountProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	enabled := previous.AccountProxy
 	if body.Enabled != nil && *body.Enabled != previous.AccountProxy {
 		next := previous
 		next.AccountProxy = *body.Enabled
@@ -1039,6 +1092,7 @@ func (s *Server) setAccountProxy(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.preferences.AccountProxy = next.AccountProxy
 		s.mu.Unlock()
+		enabled = next.AccountProxy
 	}
 	if body.RotateToken {
 		s.claudeAccounts.mu.Lock()
@@ -1048,7 +1102,11 @@ func (s *Server) setAccountProxy(w http.ResponseWriter, r *http.Request) {
 			requestError(w, err)
 			return
 		}
-		allowed := s.eligibleAccountProxyNodes(list)
+		allowed, err := s.eligibleAccountProxyNodes(list)
+		if err != nil {
+			requestError(w, err)
+			return
+		}
 		tokens, err := s.rotateAccountProxyTokens(allowed, targetAccountID)
 		if err != nil {
 			requestError(w, err)
@@ -1058,7 +1116,7 @@ func (s *Server) setAccountProxy(w http.ResponseWriter, r *http.Request) {
 			current.handler.reconcile(allowed, tokens)
 		}
 	}
-	if ready || !s.preferences.AccountProxy {
+	if ready || !enabled {
 		s.ensureAccountProxy()
 	}
 	view, err := s.buildAccountProxyView(true)

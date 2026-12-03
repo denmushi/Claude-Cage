@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -341,18 +342,26 @@ func TestAccountProxyPerAccountCredentialsAndIsolation(t *testing.T) {
 		t.Fatalf("legacy shared token status = %d, want 407", code)
 	}
 
-	// Missing auth, malformed username, IPv6, and localhost targets are rejected.
+	// Missing auth, malformed username, IPv6, localhost, and non-public IPv4 targets are rejected.
 	if code, _ := dialProxyConnect(t, addr, "", "", "api.example.com:8443"); code != http.StatusProxyAuthRequired {
 		t.Fatalf("missing auth status = %d, want 407", code)
 	}
 	if code, _ := dialProxyConnect(t, addr, "baduser", tokA, "api.example.com:8443"); code != http.StatusForbidden {
 		t.Fatalf("bad user status = %d, want 403", code)
 	}
-	if code, _ := dialProxyConnect(t, addr, accountProxyUserPrefix+acctA, tokA, "[::1]:8443"); code != http.StatusForbidden {
-		t.Fatalf("ipv6 target status = %d, want 403", code)
-	}
-	if code, _ := dialProxyConnect(t, addr, accountProxyUserPrefix+acctA, tokA, "localhost:8443"); code != http.StatusForbidden {
-		t.Fatalf("localhost target status = %d, want 403", code)
+	for _, blocked := range []string{
+		"[::1]:8443",
+		"localhost:8443",
+		"127.0.0.1:8443",
+		"0.0.0.0:8443",
+		"10.0.0.1:8443",
+		"169.254.169.254:80",
+		"192.168.1.1:443",
+		"255.255.255.255:80",
+	} {
+		if code, _ := dialProxyConnect(t, addr, accountProxyUserPrefix+acctA, tokA, blocked); code != http.StatusForbidden {
+			t.Fatalf("target %s status = %d, want 403", blocked, code)
+		}
 	}
 
 	// Node-level DNS/CONNECT 403 stays fail-closed.
@@ -627,5 +636,102 @@ func TestAccountProxyAPIAndSettingsPreservation(t *testing.T) {
 	}
 	if !saved.Preferences.AccountProxy {
 		t.Fatalf("proposed overwrote AccountProxy to false")
+	}
+}
+
+func TestAccountProxyPreservesTokensOnCorruptStore(t *testing.T) {
+	acctA := strings.Repeat("a", 24)
+	acctB := strings.Repeat("b", 24)
+	acctDisabled := strings.Repeat("c", 24)
+	nodeA := strings.Repeat("1", 24)
+	nodeB := strings.Repeat("2", 24)
+
+	sockA := startFakeNodeSocket(t, "node-A", nil, nil)
+	s, _, addr := setupAccountProxyTestServer(t, acctA, acctB, acctDisabled, nodeA, nodeB)
+	s.accountProxyPrepareNode = func(_ context.Context, nodeID string) (string, error) {
+		if nodeID == nodeA {
+			return sockA, nil
+		}
+		return "", cage.ErrGateClosed
+	}
+
+	view, err := s.buildAccountProxyView(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokA := proxyPasswordFromURL(t, view.Accounts[0].ProxyURL)
+	code, connA, rdA := openProxyTunnel(t, addr, accountProxyUserPrefix+acctA, tokA, "api.anthropic.com:8443")
+	if code != http.StatusOK || roundTripTunnelLine(t, connA, rdA, "ping") != "node-A:ping" {
+		t.Fatalf("initial tunnel failed (code=%d)", code)
+	}
+
+	// Corrupt sources.json and trigger reconcile: active connection must fail-closed,
+	// while persisted per-account tokens on disk are preserved instead of wiped.
+	sourcesPath := filepath.Join(managedproxy.Dir(s.profile), "sources.json")
+	if err := os.WriteFile(sourcesPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.reconcileAccountProxyFromDisk()
+	assertTunnelTerminated(t, connA, rdA)
+
+	s.accountProxyTokensMu.Lock()
+	tokens, exists, readErr := s.readAccountProxyTokensLocked()
+	s.accountProxyTokensMu.Unlock()
+	if readErr != nil || !exists || tokens[acctA] != tokA {
+		t.Fatalf("expected persisted token preserved on store error, got err=%v exists=%v tok=%q want=%q", readErr, exists, tokens[acctA], tokA)
+	}
+}
+
+func TestAccountProxyConcurrentLifecycleAndSettingsNoRace(t *testing.T) {
+	s := testServer(t)
+	acctA := strings.Repeat("a", 24)
+	nodeA := strings.Repeat("1", 24)
+	writeTestAccountProxyStore(t, s.profile, nodeA)
+	if err := s.saveClaudeAccounts(claudeAccountList{
+		Accounts:   []claudeAccount{{ID: acctA, Number: 1, Name: "alpha", Source: "managed", ProfileID: acctA, ProxyNodeID: nodeA, Enabled: true, Status: "ready"}},
+		Scheduling: (claudeScheduling{}).defaults(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(iter int) {
+			defer wg.Done()
+			payload := `{"enabled":true}`
+			if iter%2 == 0 {
+				payload = `{"enabled":false}`
+			}
+			rec := httptest.NewRecorder()
+			s.setAccountProxy(rec, trustedPluginRequest(s, http.MethodPost, "/api/account-proxy", payload))
+			s.ensureAccountProxy()
+
+			settingsBody := `{"keyboard":"mac","timezone":"Etc/UTC","locale":"en_US.UTF-8","browser_language":"en-US","dns_url":"https://1.1.1.1/dns-query","exit_policy":{"mode":"dynamic","scope":"country"}}`
+			req := httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(settingsBody))
+			req.Header.Set("Content-Type", "application/json")
+			_, _ = s.proposed(httptest.NewRecorder(), req)
+			s.closeAccountProxy()
+		}(i)
+	}
+	wg.Wait()
+	if s.currentRunningAccountProxy() != nil {
+		t.Fatal("expected no lingering accountProxy after closeAccountProxy")
+	}
+}
+
+func TestAccountProxyRemoteGatewayBoundary(t *testing.T) {
+	s := testServer(t)
+	s.remote = newRemoteGateway(s.profile)
+	defer s.remote.manager.Close()
+	s.remote.setRemote(true)
+
+	getRec := request(s, http.MethodGet, "/api/account-proxy", s.origin, "", true)
+	if getRec.Code != http.StatusForbidden || !strings.Contains(getRec.Body.String(), "账号代理") {
+		t.Fatalf("remote GET /api/account-proxy = (%d, %q), want 403", getRec.Code, getRec.Body.String())
+	}
+	postRec := request(s, http.MethodPost, "/api/account-proxy", s.origin, `{"enabled":true}`, true)
+	if postRec.Code != http.StatusForbidden || !strings.Contains(postRec.Body.String(), "账号代理") {
+		t.Fatalf("remote POST /api/account-proxy = (%d, %q), want 403", postRec.Code, postRec.Body.String())
 	}
 }

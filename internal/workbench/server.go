@@ -128,6 +128,7 @@ type Server struct {
 	hostTools                                        *hostTools
 	hostToolsRemoved                                 bool
 	accountProxy                                     *accountProxy
+	accountProxyMu                                   sync.Mutex
 	accountProxyTokensMu                             sync.Mutex
 	accountProxyPrepareNode                          func(context.Context, string) (string, error)
 	hostMarket                                       hostMarketCache

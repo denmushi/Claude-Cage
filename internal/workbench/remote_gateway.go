@@ -293,6 +293,10 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "请在本机 Cage 窗口管理远程插件", http.StatusForbidden)
 		return true
 	}
+	if remote && r.URL.Path == "/api/account-proxy" && !s.hasTrustedView(r) {
+		http.Error(w, "请在本机 Cage 窗口管理账号代理设置", http.StatusForbidden)
+		return true
+	}
 	if remote && (r.URL.Path == "/api/environment/storage" || r.URL.Path == "/api/environment/storage/recover") {
 		http.Error(w, "请在虚拟机所在电脑上调整环境存储", http.StatusForbidden)
 		return true
