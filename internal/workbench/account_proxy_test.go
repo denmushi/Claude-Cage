@@ -19,10 +19,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/miekg/dns"
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/miekg/dns"
 )
+
+const testAccountProxyPublicIP = "93.184.216.34"
 
 func proxyAuthHeader(user, pass string) string {
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
@@ -30,7 +32,7 @@ func proxyAuthHeader(user, pass string) string {
 
 func startFakeNodeSocket(t *testing.T, label string, denyDNS, denyConnect *atomic.Bool) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "apnode-*")
+	dir, err := os.MkdirTemp("", "apnode-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +63,7 @@ func startFakeNodeSocket(t *testing.T, label string, denyDNS, denyConnect *atomi
 				ans.SetReply(&q)
 				ans.Answer = append(ans.Answer, &dns.A{
 					Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-					A:   net.ParseIP("198.51.100.10").To4(),
+					A:   net.ParseIP(testAccountProxyPublicIP).To4(),
 				})
 				wire, err := ans.Pack()
 				if err != nil {
@@ -76,7 +78,7 @@ func startFakeNodeSocket(t *testing.T, label string, denyDNS, denyConnect *atomi
 					http.Error(w, "closed", http.StatusForbidden)
 					return
 				}
-				if r.Host != "198.51.100.10:8443" {
+				if r.Host != testAccountProxyPublicIP+":8443" {
 					http.Error(w, "unexpected host "+r.Host, http.StatusBadGateway)
 					return
 				}
@@ -113,7 +115,7 @@ func startFakeNodeSocket(t *testing.T, label string, denyDNS, denyConnect *atomi
 	return sock
 }
 
-func openProxyTunnel(t *testing.T, proxyAddr, user, pass, target string) (int, net.Conn, *bufio.Reader) {
+func openProxyTunnelWithHeaders(t *testing.T, proxyAddr, user, pass, target string) (int, http.Header, net.Conn, *bufio.Reader) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
 	if err != nil {
@@ -138,10 +140,16 @@ func openProxyTunnel(t *testing.T, proxyAddr, user, pass, target string) (int, n
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_ = conn.Close()
-		return resp.StatusCode, nil, nil
+		return resp.StatusCode, resp.Header.Clone(), nil, nil
 	}
 	_ = conn.SetDeadline(time.Time{})
-	return resp.StatusCode, conn, reader
+	return resp.StatusCode, resp.Header.Clone(), conn, reader
+}
+
+func openProxyTunnel(t *testing.T, proxyAddr, user, pass, target string) (int, net.Conn, *bufio.Reader) {
+	t.Helper()
+	code, _, conn, reader := openProxyTunnelWithHeaders(t, proxyAddr, user, pass, target)
+	return code, conn, reader
 }
 
 func dialProxyConnect(t *testing.T, proxyAddr, user, pass, target string) (int, string) {
@@ -190,7 +198,7 @@ func writeTestAccountProxyStore(t *testing.T, profile string, nodeIDs ...string)
 			ID:     id,
 			Name:   "node-" + string(rune('a'+i)),
 			Type:   "socks5",
-			Config: map[string]any{"server": "203.0.113.10", "port": 1080 + i},
+			Config: map[string]any{"server": "proxy-" + string(rune('a'+i)) + ".example.com", "port": 1080 + i},
 		})
 	}
 	store := managedproxy.Store{
@@ -237,19 +245,26 @@ func setupAccountProxyTestServer(t *testing.T, acctA, acctB, acctDisabled, nodeA
 	if err := os.WriteFile(filepath.Join(profile, legacyAccountProxyTokenFile), []byte(strings.Repeat("e", 48)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	handler := newAccountProxyHandler(s.verifyAccountProxyCredential, s.resolveAccountProxyNode, s.prepareAccountProxyNode)
-	proxySrv := httptest.NewServer(handler)
+	srv := &http.Server{Handler: handler}
+	_, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
 	s.mu.Lock()
 	s.preferences.AccountProxy = true
-	s.accountProxy = &accountProxy{handler: handler, done: done}
+	s.accountProxy = &accountProxy{handler: handler, server: srv, ln: ln, cancel: cancel, done: done}
 	s.mu.Unlock()
 	t.Cleanup(func() {
-		close(done)
-		handler.closeActive()
-		proxySrv.Close()
+		s.closeAccountProxy()
 	})
-	return s, handler, strings.TrimPrefix(proxySrv.URL, "http://")
+	return s, handler, ln.Addr().String()
 }
 
 func proxyPasswordFromURL(t *testing.T, rawURL string) string {
@@ -263,6 +278,37 @@ func proxyPasswordFromURL(t *testing.T, rawURL string) string {
 		t.Fatalf("missing password in %q", rawURL)
 	}
 	return pass
+}
+
+func replaceTokenFileWithDirectory(t *testing.T, profile string) (restore func()) {
+	t.Helper()
+	tokenPath := filepath.Join(profile, accountProxyTokensFile)
+	backupPath := filepath.Join(t.TempDir(), "account-proxy-tokens.backup.json")
+	data, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("read token file for backup: %v", err)
+	}
+	if err := os.WriteFile(backupPath, data, 0o600); err != nil {
+		t.Fatalf("write backup token file: %v", err)
+	}
+	if err := os.Remove(tokenPath); err != nil {
+		t.Fatalf("remove token file: %v", err)
+	}
+	if err := os.Mkdir(tokenPath, 0o700); err != nil {
+		t.Fatalf("replace token file with directory: %v", err)
+	}
+	return func() {
+		if err := os.RemoveAll(tokenPath); err != nil {
+			t.Fatalf("remove blocking token directory: %v", err)
+		}
+		raw, err := os.ReadFile(backupPath)
+		if err != nil {
+			t.Fatalf("read backup token file: %v", err)
+		}
+		if err := os.WriteFile(tokenPath, raw, 0o600); err != nil {
+			t.Fatalf("restore backup token file: %v", err)
+		}
+	}
 }
 
 func TestAccountProxyPerAccountCredentialsAndIsolation(t *testing.T) {
@@ -323,9 +369,13 @@ func TestAccountProxyPerAccountCredentialsAndIsolation(t *testing.T) {
 		t.Fatalf("acctB got (%d, %q), want (200, node-B:ping)", code, reply)
 	}
 
-	// Cross-account credentials must fail with 407.
-	if code, _ := dialProxyConnect(t, addr, accountProxyUserPrefix+acctB, tokA, "api.anthropic.com:8443"); code != http.StatusProxyAuthRequired {
+	// Cross-account credentials must fail with 407 and a neutral realm.
+	code, hdr, _, _ := openProxyTunnelWithHeaders(t, addr, accountProxyUserPrefix+acctB, tokA, "api.anthropic.com:8443")
+	if code != http.StatusProxyAuthRequired {
 		t.Fatalf("cross-account acctB+tokA status = %d, want 407", code)
+	}
+	if realm := hdr.Get("Proxy-Authenticate"); realm != accountProxyAuthRealm || strings.Contains(strings.ToLower(realm), "cage") {
+		t.Fatalf("Proxy-Authenticate = %q, want neutral %q", realm, accountProxyAuthRealm)
 	}
 	if code, _ := dialProxyConnect(t, addr, accountProxyUserPrefix+acctA, tokB, "api.anthropic.com:8443"); code != http.StatusProxyAuthRequired {
 		t.Fatalf("cross-account acctA+tokB status = %d, want 407", code)
@@ -342,7 +392,7 @@ func TestAccountProxyPerAccountCredentialsAndIsolation(t *testing.T) {
 		t.Fatalf("legacy shared token status = %d, want 407", code)
 	}
 
-	// Missing auth, malformed username, IPv6, localhost, and non-public IPv4 targets are rejected.
+	// Missing auth, malformed username, IPv6, localhost, and non-public/reserved IPv4 targets are rejected.
 	if code, _ := dialProxyConnect(t, addr, "", "", "api.example.com:8443"); code != http.StatusProxyAuthRequired {
 		t.Fatalf("missing auth status = %d, want 407", code)
 	}
@@ -355,8 +405,13 @@ func TestAccountProxyPerAccountCredentialsAndIsolation(t *testing.T) {
 		"127.0.0.1:8443",
 		"0.0.0.0:8443",
 		"10.0.0.1:8443",
+		"100.64.0.1:8443",
 		"169.254.169.254:80",
+		"192.0.2.1:8443",
 		"192.168.1.1:443",
+		"198.18.0.1:8443",
+		"198.51.100.10:8443",
+		"203.0.113.1:8443",
 		"255.255.255.255:80",
 	} {
 		if code, _ := dialProxyConnect(t, addr, accountProxyUserPrefix+acctA, tokA, blocked); code != http.StatusForbidden {
@@ -518,6 +573,206 @@ func TestAccountProxyTerminateActiveConnectionsOnUnbindDisableSwitchAndRotate(t 
 	assertTunnelTerminated(t, connA, rdA)
 }
 
+func TestAccountProxyDisconnectsAndPreventsRevivalWhenTokenStoreBroken(t *testing.T) {
+	acctA := strings.Repeat("a", 24)
+	acctB := strings.Repeat("b", 24)
+	acctDisabled := strings.Repeat("c", 24)
+	nodeA := strings.Repeat("1", 24)
+	nodeB := strings.Repeat("2", 24)
+
+	cases := []struct {
+		name      string
+		mutate    func(list *claudeAccountList)
+		restoreOp func(list *claudeAccountList)
+		expectNew bool
+		wantNode  string
+	}{
+		{
+			name:      "unbind",
+			mutate:    func(list *claudeAccountList) { list.Accounts[0].ProxyNodeID = "" },
+			restoreOp: func(list *claudeAccountList) { list.Accounts[0].ProxyNodeID = nodeA },
+			expectNew: true,
+			wantNode:  "node-A",
+		},
+		{
+			name:      "disable",
+			mutate:    func(list *claudeAccountList) { list.Accounts[0].Enabled = false },
+			restoreOp: func(list *claudeAccountList) { list.Accounts[0].Enabled = true },
+			expectNew: true,
+			wantNode:  "node-A",
+		},
+		{
+			name:      "switch",
+			mutate:    func(list *claudeAccountList) { list.Accounts[0].ProxyNodeID = nodeB },
+			restoreOp: nil,
+			expectNew: false,
+			wantNode:  "node-B",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sockA := startFakeNodeSocket(t, "node-A", nil, nil)
+			sockB := startFakeNodeSocket(t, "node-B", nil, nil)
+			s, _, addr := setupAccountProxyTestServer(t, acctA, acctB, acctDisabled, nodeA, nodeB)
+			s.accountProxyPrepareNode = func(_ context.Context, nodeID string) (string, error) {
+				switch nodeID {
+				case nodeA:
+					return sockA, nil
+				case nodeB:
+					return sockB, nil
+				default:
+					return "", cage.ErrGateClosed
+				}
+			}
+
+			view, err := s.buildAccountProxyView(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tokA := proxyPasswordFromURL(t, view.Accounts[0].ProxyURL)
+			tokB := proxyPasswordFromURL(t, view.Accounts[1].ProxyURL)
+
+			code, connA, rdA := openProxyTunnel(t, addr, accountProxyUserPrefix+acctA, tokA, "api.anthropic.com:8443")
+			if code != http.StatusOK || roundTripTunnelLine(t, connA, rdA, "init") != "node-A:init" {
+				t.Fatalf("initial acctA tunnel failed (code=%d)", code)
+			}
+			code, connB, rdB := openProxyTunnel(t, addr, accountProxyUserPrefix+acctB, tokB, "api.anthropic.com:8443")
+			if code != http.StatusOK || roundTripTunnelLine(t, connB, rdB, "init") != "node-B:init" {
+				t.Fatalf("initial acctB tunnel failed (code=%d)", code)
+			}
+
+			// Break account-proxy-tokens.json by replacing it with a directory.
+			restoreTokenFile := replaceTokenFileWithDirectory(t, s.profile)
+
+			list, err := s.loadClaudeAccounts()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(&list)
+			if err := s.saveClaudeAccounts(list); err != nil {
+				t.Fatal(err)
+			}
+			// Confirm account mutation was persisted on disk.
+			reloaded, err := s.loadClaudeAccounts()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reloaded.Accounts[0].ProxyNodeID != list.Accounts[0].ProxyNodeID || reloaded.Accounts[0].Enabled != list.Accounts[0].Enabled {
+				t.Fatalf("account change was not persisted: got %+v", reloaded.Accounts[0])
+			}
+
+			// acctA's active tunnel must terminate immediately even though token storage failed,
+			// while acctB's unaffected tunnel keeps working.
+			assertTunnelTerminated(t, connA, rdA)
+			if got := roundTripTunnelLine(t, connB, rdB, "after-break"); got != "node-B:after-break" {
+				t.Fatalf("acctB tunnel broke during acctA %s: got %q", tc.name, got)
+			}
+
+			// Restore the pre-mutation token file (which still contains old tokA).
+			restoreTokenFile()
+			if tc.expectNew {
+				// Before re-binding/re-enabling, old tokA must remain rejected.
+				if code, _ := dialProxyConnect(t, addr, accountProxyUserPrefix+acctA, tokA, "api.anthropic.com:8443"); code != http.StatusProxyAuthRequired {
+					t.Fatalf("restored old tokA before re-enabling got %d, want 407", code)
+				}
+				tc.restoreOp(&reloaded)
+				if err := s.saveClaudeAccounts(reloaded); err != nil {
+					t.Fatal(err)
+				}
+				// Even after re-binding/re-enabling, previously revoked tokA must NEVER revive.
+				if code, _ := dialProxyConnect(t, addr, accountProxyUserPrefix+acctA, tokA, "api.anthropic.com:8443"); code != http.StatusProxyAuthRequired {
+					t.Fatalf("revoked tokA revived after %s + recovery (got %d, want 407)", tc.name, code)
+				}
+				nextView, err := s.buildAccountProxyView(true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tokA2 := proxyPasswordFromURL(t, nextView.Accounts[0].ProxyURL)
+				if tokA2 == tokA {
+					t.Fatalf("recovery after %s reused revoked token", tc.name)
+				}
+				if code, reply := dialProxyConnect(t, addr, accountProxyUserPrefix+acctA, tokA2, "api.anthropic.com:8443"); code != http.StatusOK || reply != tc.wantNode+":ping" {
+					t.Fatalf("reissued acctA got (%d, %q), want (200, %s:ping)", code, reply, tc.wantNode)
+				}
+			} else {
+				// Switch case: after token file recovery, subsequent connections must route only via node-B.
+				if code, reply := dialProxyConnect(t, addr, accountProxyUserPrefix+acctA, tokA, "api.anthropic.com:8443"); code != http.StatusOK || reply != tc.wantNode+":ping" {
+					t.Fatalf("switched acctA after recovery got (%d, %q), want (200, %s:ping)", code, reply, tc.wantNode)
+				}
+			}
+			if got := roundTripTunnelLine(t, connB, rdB, "after-recovery"); got != "node-B:after-recovery" {
+				t.Fatalf("acctB tunnel broke after recovery: got %q", got)
+			}
+			_ = connB.Close()
+		})
+	}
+}
+
+func TestAccountProxyDisableAndRotateFailureStillClosesListenerAndConnections(t *testing.T) {
+	acctA := strings.Repeat("a", 24)
+	acctB := strings.Repeat("b", 24)
+	acctDisabled := strings.Repeat("c", 24)
+	nodeA := strings.Repeat("1", 24)
+	nodeB := strings.Repeat("2", 24)
+
+	sockA := startFakeNodeSocket(t, "node-A", nil, nil)
+	s, _, addr := setupAccountProxyTestServer(t, acctA, acctB, acctDisabled, nodeA, nodeB)
+	s.accountProxyPrepareNode = func(_ context.Context, nodeID string) (string, error) {
+		if nodeID == nodeA {
+			return sockA, nil
+		}
+		return "", cage.ErrGateClosed
+	}
+
+	view, err := s.buildAccountProxyView(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokA := proxyPasswordFromURL(t, view.Accounts[0].ProxyURL)
+	code, connA, rdA := openProxyTunnel(t, addr, accountProxyUserPrefix+acctA, tokA, "api.anthropic.com:8443")
+	if code != http.StatusOK || roundTripTunnelLine(t, connA, rdA, "ping") != "node-A:ping" {
+		t.Fatalf("initial tunnel failed (code=%d)", code)
+	}
+
+	// Replace token file with directory so rotate_token fails during disable+rotate.
+	restoreTokenFile := replaceTokenFileWithDirectory(t, s.profile)
+	rec := httptest.NewRecorder()
+	s.setAccountProxy(rec, trustedPluginRequest(s, http.MethodPost, "/api/account-proxy", `{"enabled":false,"rotate_token":true}`))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("expected rotate failure status when token file is a directory, got 200")
+	}
+
+	// Even though rotation failed, persisted enabled=false must have closed both
+	// existing connections and the TCP listener immediately.
+	assertTunnelTerminated(t, connA, rdA)
+	if s.currentRunningAccountProxy() != nil {
+		t.Fatal("accountProxy remained running after enabled=false + failed rotate_token")
+	}
+	if c, dialErr := net.DialTimeout("tcp", addr, time.Second); dialErr == nil {
+		_ = c.Close()
+		t.Fatal("proxy listener kept accepting connections after enabled=false + failed rotate_token")
+	}
+
+	// After restoring the old token file and re-enabling, old tokA must not revive.
+	restoreTokenFile()
+	rec = httptest.NewRecorder()
+	s.setAccountProxy(rec, trustedPluginRequest(s, http.MethodPost, "/api/account-proxy", `{"enabled":true}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("re-enable POST = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var reenabled accountProxyView
+	if err := json.Unmarshal(rec.Body.Bytes(), &reenabled); err != nil {
+		t.Fatal(err)
+	}
+	if got := proxyPasswordFromURL(t, reenabled.Accounts[0].ProxyURL); got == tokA {
+		t.Fatal("re-enabling after failed global rotation revived pre-rotation token")
+	}
+	if s.verifyAccountProxyCredential(acctA, tokA) {
+		t.Fatal("old pre-rotation token was still accepted")
+	}
+}
+
 func TestAccountProxyAPIAndSettingsPreservation(t *testing.T) {
 	profile := t.TempDir()
 	acctA := strings.Repeat("a", 24)
@@ -572,7 +827,7 @@ func TestAccountProxyAPIAndSettingsPreservation(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
 		t.Fatal(err)
 	}
-	if !view.Enabled || len(view.Accounts) != 2 || view.Accounts[0].ProxyURL == "" || view.Accounts[1].ProxyURL == "" {
+	if !view.Enabled || !view.Supported || len(view.Accounts) != 2 || view.Accounts[0].ProxyURL == "" || view.Accounts[1].ProxyURL == "" {
 		t.Fatalf("unexpected enabled view: %+v", view)
 	}
 	firstURLA, firstURLB := view.Accounts[0].ProxyURL, view.Accounts[1].ProxyURL
@@ -636,6 +891,57 @@ func TestAccountProxyAPIAndSettingsPreservation(t *testing.T) {
 	}
 	if !saved.Preferences.AccountProxy {
 		t.Fatalf("proposed overwrote AccountProxy to false")
+	}
+}
+
+func TestAccountProxyUnsupportedInCloudContainer(t *testing.T) {
+	profile := t.TempDir()
+	acctA := strings.Repeat("a", 24)
+	nodeA := strings.Repeat("1", 24)
+
+	s := &Server{
+		profile:    profile,
+		configPath: filepath.Join(profile, "config.json"),
+		token:      randomToken(),
+		origin:     "http://127.0.0.1:17777",
+	}
+	if err := writePrivate(s.configPath, defaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profile, "container.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestAccountProxyStore(t, profile, nodeA)
+	if err := s.saveClaudeAccounts(claudeAccountList{
+		Accounts:   []claudeAccount{{ID: acctA, Number: 1, Name: "alpha", Source: "managed", ProfileID: acctA, ProxyNodeID: nodeA, Enabled: true, Status: "ready"}},
+		Scheduling: (claudeScheduling{}).defaults(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !s.accountDesktopsSupported() {
+		t.Fatal("expected cloud container to keep accountDesktopsSupported=true")
+	}
+	if s.accountNetworksSupported() {
+		t.Fatal("expected cloud container to report accountNetworksSupported=false")
+	}
+	rec := httptest.NewRecorder()
+	s.getAccountProxy(rec, trustedPluginRequest(s, http.MethodGet, "/api/account-proxy", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d", rec.Code)
+	}
+	var view accountProxyView
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Supported || len(view.Accounts) != 1 || view.Accounts[0].ProxyURL != "" {
+		t.Fatalf("cloud container must report unsupported without proxy_url: %+v", view)
+	}
+
+	rec = httptest.NewRecorder()
+	s.setAccountProxy(rec, trustedPluginRequest(s, http.MethodPost, "/api/account-proxy", `{"enabled":true}`))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("cloud container enable POST = %d, want 409", rec.Code)
 	}
 }
 

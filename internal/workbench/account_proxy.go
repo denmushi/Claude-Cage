@@ -24,11 +24,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/miekg/dns"
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/netguard"
+	"github.com/miekg/dns"
 )
 
 const (
@@ -36,6 +37,7 @@ const (
 	accountProxyTokensFile      = "account-proxy-tokens.json"
 	legacyAccountProxyTokenFile = "account-proxy.token"
 	accountProxyUserPrefix      = "acct-"
+	accountProxyAuthRealm       = `Basic realm="account-proxy"`
 	accountProxyMaxConns        = 128
 	accountProxyMaxDNSIPs       = 4
 	accountProxySecretHexLen    = 48
@@ -45,30 +47,17 @@ var (
 	errAccountProxyUnbound  = errors.New("账号尚未绑定专属代理节点")
 	errAccountProxyDisabled = errors.New("账号已停用")
 	errAccountProxyInvalid  = errors.New("代理目标无效")
-
-	accountProxyBlockedIPv4Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),
-		netip.MustParsePrefix("100.64.0.0/10"),
-		netip.MustParsePrefix("192.0.0.0/24"),
-		netip.MustParsePrefix("198.18.0.0/15"),
-		netip.MustParsePrefix("240.0.0.0/4"),
-	}
 )
 
-func isAllowedConnectIPv4(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.Is4In6() || !addr.Is4() {
+// isAllowedConnectIPv4 reuses netguard's public address rules (blocking
+// loopback, private, link-local, documentation/benchmarking/reserved ranges,
+// and host interface addresses) while restricting targets to plain IPv4.
+func isAllowedConnectIPv4(addr netip.Addr, port int) bool {
+	if !addr.IsValid() || addr.Is4In6() || !addr.Is4() || port < 1 || port > 65535 {
 		return false
 	}
-	if !addr.IsGlobalUnicast() || addr.IsLoopback() || addr.IsUnspecified() ||
-		addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
-		return false
-	}
-	for _, prefix := range accountProxyBlockedIPv4Prefixes {
-		if prefix.Contains(addr) {
-			return false
-		}
-	}
-	return true
+	var policy netguard.Policy
+	return policy.Allows("tcp", netip.AddrPortFrom(addr, uint16(port)))
 }
 
 type accountProxy struct {
@@ -80,11 +69,21 @@ type accountProxy struct {
 }
 
 func (p *accountProxy) close() {
-	p.cancel()
-	_ = p.ln.Close()
-	_ = p.server.Close()
-	p.handler.closeActive()
-	<-p.done
+	if p.cancel != nil {
+		p.cancel()
+	}
+	if p.ln != nil {
+		_ = p.ln.Close()
+	}
+	if p.server != nil {
+		_ = p.server.Close()
+	}
+	if p.handler != nil {
+		p.handler.closeActive()
+	}
+	if p.done != nil {
+		<-p.done
+	}
 }
 
 type accountProxyTokenStore struct {
@@ -180,6 +179,25 @@ func (h *accountProxyHandler) unregisterConn(entry *accountProxyConn) {
 	h.mu.Unlock()
 }
 
+func (h *accountProxyHandler) activeAccountSecrets() map[string][]string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.byAccount) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(h.byAccount))
+	for accountID, set := range h.byAccount {
+		secrets := make([]string, 0, len(set))
+		for entry := range set {
+			if entry.secret != "" {
+				secrets = append(secrets, entry.secret)
+			}
+		}
+		out[accountID] = secrets
+	}
+	return out
+}
+
 func closeAccountProxyEntries(entries []*accountProxyConn) {
 	for _, entry := range entries {
 		entry.close()
@@ -209,16 +227,27 @@ func (h *accountProxyHandler) closeActive() {
 	closeAccountProxyEntries(entries)
 }
 
-// reconcile terminates any tracked session whose account was unbound/disabled,
-// switched to another node, or whose credential was rotated/revoked.
+// reconcile terminates any tracked session whose account was unbound/disabled
+// or switched to another node. When tokens is non-nil, it also terminates any
+// session whose credential was rotated or revoked; when tokens is nil (e.g.
+// credential storage failed), authorization and node-binding checks still run
+// so revoked or reassigned sessions always close immediately.
 func (h *accountProxyHandler) reconcile(allowed, tokens map[string]string) {
 	h.mu.Lock()
 	var stale []*accountProxyConn
 	for accountID, set := range h.byAccount {
 		wantNode, okNode := allowed[accountID]
-		wantSecret, okSecret := tokens[accountID]
+		var wantSecret string
+		var okSecret bool
+		if tokens != nil {
+			wantSecret, okSecret = tokens[accountID]
+		}
 		for entry := range set {
-			if !okNode || !okSecret || entry.nodeID != wantNode || subtle.ConstantTimeCompare([]byte(entry.secret), []byte(wantSecret)) != 1 {
+			if !okNode || entry.nodeID != wantNode {
+				stale = append(stale, entry)
+				continue
+			}
+			if tokens != nil && (!okSecret || subtle.ConstantTimeCompare([]byte(entry.secret), []byte(wantSecret)) != 1) {
 				stale = append(stale, entry)
 			}
 		}
@@ -260,7 +289,7 @@ func parseConnectTarget(hostPort string) (host string, port int, isLiteral bool,
 		return "", 0, false, netip.Addr{}, errAccountProxyInvalid
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
-		if !isAllowedConnectIPv4(addr) {
+		if !isAllowedConnectIPv4(addr, p) {
 			return "", 0, false, netip.Addr{}, errors.New("仅允许公网 IPv4 出口连接")
 		}
 		return h, p, true, addr, nil
@@ -307,7 +336,7 @@ func unixNodeHTTPClient(sockPath string) *http.Client {
 	}
 }
 
-func resolveHostViaNode(ctx context.Context, sockPath, hostname string) ([]netip.Addr, int, error) {
+func resolveHostViaNode(ctx context.Context, sockPath, hostname string, port int) ([]netip.Addr, int, error) {
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(hostname), dns.TypeA)
 	wire, err := q.Pack()
@@ -348,7 +377,7 @@ func resolveHostViaNode(ctx context.Context, sockPath, hostname string) ([]netip
 		if !ok {
 			continue
 		}
-		if ip, ok := netip.AddrFromSlice(a.A.To4()); ok && isAllowedConnectIPv4(ip) {
+		if ip, ok := netip.AddrFromSlice(a.A.To4()); ok && isAllowedConnectIPv4(ip, port) {
 			addrs = append(addrs, ip)
 			if len(addrs) >= accountProxyMaxDNSIPs {
 				break
@@ -356,7 +385,7 @@ func resolveHostViaNode(ctx context.Context, sockPath, hostname string) ([]netip
 		}
 	}
 	if len(addrs) == 0 {
-		return nil, http.StatusBadGateway, errors.New("未解析到可用 IPv4 地址")
+		return nil, http.StatusBadGateway, errors.New("未解析到可用公网 IPv4 地址")
 	}
 	return addrs, http.StatusOK, nil
 }
@@ -435,7 +464,7 @@ func (h *accountProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	accountID, secret, authCode := h.authenticate(r)
 	if authCode != 0 {
 		if authCode == http.StatusProxyAuthRequired {
-			w.Header().Set("Proxy-Authenticate", `Basic realm="cage-account-proxy"`)
+			w.Header().Set("Proxy-Authenticate", accountProxyAuthRealm)
 			http.Error(w, "Proxy Authentication Required", http.StatusProxyAuthRequired)
 			return
 		}
@@ -474,7 +503,7 @@ func (h *accountProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	// Re-check credentials and node binding after registering so concurrent
 	// revocation cannot race past in-flight connection setup.
 	if !h.verifyCred(accountID, secret) {
-		w.Header().Set("Proxy-Authenticate", `Basic realm="cage-account-proxy"`)
+		w.Header().Set("Proxy-Authenticate", accountProxyAuthRealm)
 		http.Error(w, "Proxy Authentication Required", http.StatusProxyAuthRequired)
 		return
 	}
@@ -500,7 +529,7 @@ func (h *accountProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		addrs = []netip.Addr{literalAddr}
 	} else {
 		var dnsStatus int
-		addrs, dnsStatus, err = resolveHostViaNode(connCtx, sockPath, hostname)
+		addrs, dnsStatus, err = resolveHostViaNode(connCtx, sockPath, hostname, port)
 		if err != nil {
 			http.Error(w, "DNS failed", dnsStatus)
 			return
@@ -596,6 +625,75 @@ func (s *Server) accountProxyTokensPath() string {
 	return filepath.Join(s.profile, accountProxyTokensFile)
 }
 
+func (s *Server) blacklistAccountProxySecretLocked(accountID, secret string) {
+	if !validClaudeID(accountID) || !validAccountProxySecret(secret) {
+		return
+	}
+	if s.accountProxyRevokedSecrets == nil {
+		s.accountProxyRevokedSecrets = make(map[string]map[string]struct{})
+	}
+	if s.accountProxyRevokedSecrets[accountID] == nil {
+		s.accountProxyRevokedSecrets[accountID] = make(map[string]struct{})
+	}
+	s.accountProxyRevokedSecrets[accountID][secret] = struct{}{}
+}
+
+func (s *Server) isAccountProxySecretBlacklistedLocked(accountID, secret string) bool {
+	if s.accountProxyRevokedSecrets == nil {
+		return false
+	}
+	_, revoked := s.accountProxyRevokedSecrets[accountID][secret]
+	return revoked
+}
+
+func (s *Server) recordAccountProxyRevocationLocked(ids []string, activeSecrets map[string][]string, rotateAll bool) {
+	if s.accountProxyPendingRevoke == nil {
+		s.accountProxyPendingRevoke = make(map[string]struct{})
+	}
+	if rotateAll {
+		s.accountProxyPendingRotateAll = true
+		for id, secret := range s.accountProxyLastTokens {
+			s.accountProxyPendingRevoke[id] = struct{}{}
+			s.blacklistAccountProxySecretLocked(id, secret)
+		}
+		for id, secrets := range activeSecrets {
+			s.accountProxyPendingRevoke[id] = struct{}{}
+			for _, secret := range secrets {
+				s.blacklistAccountProxySecretLocked(id, secret)
+			}
+		}
+		for id := range s.accountProxyKnownIDs {
+			s.accountProxyPendingRevoke[id] = struct{}{}
+		}
+	}
+	for _, id := range ids {
+		if !validClaudeID(id) {
+			continue
+		}
+		s.accountProxyPendingRevoke[id] = struct{}{}
+		if secret := s.accountProxyLastTokens[id]; secret != "" {
+			s.blacklistAccountProxySecretLocked(id, secret)
+		}
+		for _, secret := range activeSecrets[id] {
+			s.blacklistAccountProxySecretLocked(id, secret)
+		}
+	}
+}
+
+func (s *Server) generateFreshAccountProxySecretLocked(accountID, avoid string) (string, error) {
+	for i := 0; i < 8; i++ {
+		tok, err := generateAccountProxySecret()
+		if err != nil {
+			return "", err
+		}
+		if tok == avoid || s.isAccountProxySecretBlacklistedLocked(accountID, tok) {
+			continue
+		}
+		return tok, nil
+	}
+	return "", errors.New("无法生成新的账号代理凭据")
+}
+
 func (s *Server) readAccountProxyTokensLocked() (map[string]string, bool, error) {
 	path := s.accountProxyTokensPath()
 	data, err := os.ReadFile(path)
@@ -603,16 +701,26 @@ func (s *Server) readAccountProxyTokensLocked() (map[string]string, bool, error)
 		return map[string]string{}, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, true, err
 	}
 	var store accountProxyTokenStore
-	if json.Unmarshal(data, &store) != nil {
-		return map[string]string{}, true, nil
+	if err := json.Unmarshal(data, &store); err != nil {
+		return nil, true, err
 	}
 	clean := make(map[string]string, len(store.Tokens))
+	if s.accountProxyKnownIDs == nil {
+		s.accountProxyKnownIDs = make(map[string]struct{})
+	}
+	if s.accountProxyLastTokens == nil {
+		s.accountProxyLastTokens = make(map[string]string)
+	}
 	for id, secret := range store.Tokens {
 		if validClaudeID(id) && validAccountProxySecret(secret) {
 			clean[id] = secret
+			s.accountProxyKnownIDs[id] = struct{}{}
+			if !s.isAccountProxySecretBlacklistedLocked(id, secret) {
+				s.accountProxyLastTokens[id] = secret
+			}
 		}
 	}
 	return clean, true, nil
@@ -656,7 +764,7 @@ func (s *Server) writeAccountProxyTokensLocked(tokens map[string]string) error {
 
 func (s *Server) eligibleAccountProxyNodes(list claudeAccountList) (map[string]string, error) {
 	allowed := make(map[string]string)
-	if !s.accountDesktopsSupported() {
+	if !s.accountNetworksSupported() {
 		return allowed, nil
 	}
 	store, err := managedproxy.Load(s.profile)
@@ -682,21 +790,36 @@ func (s *Server) syncAccountProxyTokens(allowed map[string]string, rotateAccount
 	if err != nil {
 		return nil, err
 	}
+	if s.accountProxyKnownIDs == nil {
+		s.accountProxyKnownIDs = make(map[string]struct{})
+	}
+	rotateAll := rotateAccountID == "*" || s.accountProxyPendingRotateAll
 	next := make(map[string]string, len(allowed))
-	changed := !exists || rotateAccountID == "*"
-	for id := range allowed {
-		rotateThis := rotateAccountID == "*" || rotateAccountID == id
-		if !rotateThis {
-			if tok, ok := existing[id]; ok {
-				next[id] = tok
-				continue
-			}
+	changed := !exists || rotateAll
+	for id, tok := range existing {
+		if _, ok := allowed[id]; !ok {
+			s.blacklistAccountProxySecretLocked(id, tok)
+			changed = true
 		}
-		tok, genErr := generateAccountProxySecret()
+	}
+	for id := range allowed {
+		s.accountProxyKnownIDs[id] = struct{}{}
+		tok, ok := existing[id]
+		_, pending := s.accountProxyPendingRevoke[id]
+		revoked := ok && s.isAccountProxySecretBlacklistedLocked(id, tok)
+		rotateThis := rotateAll || rotateAccountID == id || pending || !ok || revoked
+		if !rotateThis {
+			next[id] = tok
+			continue
+		}
+		if ok {
+			s.blacklistAccountProxySecretLocked(id, tok)
+		}
+		newTok, genErr := s.generateFreshAccountProxySecretLocked(id, tok)
 		if genErr != nil {
 			return nil, genErr
 		}
-		next[id] = tok
+		next[id] = newTok
 		changed = true
 	}
 	if !changed && len(existing) != len(next) {
@@ -712,6 +835,21 @@ func (s *Server) syncAccountProxyTokens(allowed map[string]string, rotateAccount
 			return nil, err
 		}
 	}
+	s.accountProxyLastTokens = maps.Clone(next)
+	if rotateAll {
+		if s.accountProxyPendingRevoke == nil {
+			s.accountProxyPendingRevoke = make(map[string]struct{})
+		}
+		for id := range s.accountProxyKnownIDs {
+			if _, ok := allowed[id]; !ok {
+				s.accountProxyPendingRevoke[id] = struct{}{}
+			}
+		}
+	}
+	for id := range allowed {
+		delete(s.accountProxyPendingRevoke, id)
+	}
+	s.accountProxyPendingRotateAll = false
 	return maps.Clone(next), nil
 }
 
@@ -732,6 +870,14 @@ func (s *Server) verifyAccountProxyCredential(accountID, secret string) bool {
 		return false
 	}
 	s.accountProxyTokensMu.Lock()
+	if s.accountProxyPendingRotateAll || s.isAccountProxySecretBlacklistedLocked(accountID, secret) {
+		s.accountProxyTokensMu.Unlock()
+		return false
+	}
+	if _, pending := s.accountProxyPendingRevoke[accountID]; pending {
+		s.accountProxyTokensMu.Unlock()
+		return false
+	}
 	tokens, exists, err := s.readAccountProxyTokensLocked()
 	s.accountProxyTokensMu.Unlock()
 	if err != nil || !exists {
@@ -745,6 +891,9 @@ func (s *Server) verifyAccountProxyCredential(accountID, secret string) bool {
 }
 
 func (s *Server) resolveAccountProxyNode(accountID string) (string, error) {
+	if !s.accountNetworksSupported() {
+		return "", errUnsupportedAccountNetwork
+	}
 	a, err := s.accountForRoute(accountID)
 	if err != nil {
 		return "", err
@@ -798,15 +947,14 @@ func (s *Server) closeAccountProxyActive() {
 
 // reconcileAccountProxy keeps per-account credentials and active tunnels aligned
 // with the saved registry snapshot (must not lock s.claudeAccounts.mu).
+// Even when reading or writing account-proxy-tokens.json fails, revoked or
+// reassigned connections are still terminated immediately and revoked accounts
+// are marked pending so restored backups cannot revive old credentials.
 func (s *Server) reconcileAccountProxy(list claudeAccountList) {
 	current := s.currentRunningAccountProxy()
-	if current == nil {
-		s.accountProxyTokensMu.Lock()
-		_, exists, _ := s.readAccountProxyTokensLocked()
-		s.accountProxyTokensMu.Unlock()
-		if !exists {
-			return
-		}
+	var activeSecrets map[string][]string
+	if current != nil {
+		activeSecrets = current.handler.activeAccountSecrets()
 	}
 	allowed, err := s.eligibleAccountProxyNodes(list)
 	if err != nil {
@@ -816,9 +964,53 @@ func (s *Server) reconcileAccountProxy(list claudeAccountList) {
 		}
 		return
 	}
-	tokens, err := s.ensureAccountProxyTokens(allowed)
-	if err != nil {
-		diagnostics.Log("warn", "account-proxy", fmt.Sprintf("reconcile error=%v", err))
+
+	s.accountProxyTokensMu.Lock()
+	_, statErr := os.Lstat(s.accountProxyTokensPath())
+	pathPresent := statErr == nil || !os.IsNotExist(statErr)
+	hasTrackedState := current != nil || pathPresent || s.accountProxyPendingRotateAll || len(s.accountProxyPendingRevoke) > 0 || len(s.accountProxyKnownIDs) > 0
+	if !hasTrackedState {
+		s.accountProxyTokensMu.Unlock()
+		return
+	}
+	if s.accountProxyKnownIDs == nil {
+		s.accountProxyKnownIDs = make(map[string]struct{})
+	}
+	revokedSet := make(map[string]struct{})
+	for _, a := range list.Accounts {
+		if !validClaudeID(a.ID) {
+			continue
+		}
+		s.accountProxyKnownIDs[a.ID] = struct{}{}
+		if _, ok := allowed[a.ID]; !ok {
+			revokedSet[a.ID] = struct{}{}
+		}
+	}
+	for id := range activeSecrets {
+		if _, ok := allowed[id]; !ok {
+			revokedSet[id] = struct{}{}
+		}
+	}
+	for id := range s.accountProxyKnownIDs {
+		if _, ok := allowed[id]; !ok {
+			revokedSet[id] = struct{}{}
+		}
+	}
+	if len(revokedSet) > 0 {
+		revokedIDs := make([]string, 0, len(revokedSet))
+		for id := range revokedSet {
+			revokedIDs = append(revokedIDs, id)
+		}
+		s.recordAccountProxyRevocationLocked(revokedIDs, activeSecrets, false)
+	}
+	s.accountProxyTokensMu.Unlock()
+
+	tokens, tokenErr := s.ensureAccountProxyTokens(allowed)
+	if tokenErr != nil {
+		diagnostics.Log("warn", "account-proxy", fmt.Sprintf("reconcile error=%v", tokenErr))
+		if current != nil {
+			current.handler.reconcile(allowed, nil)
+		}
 		return
 	}
 	if current != nil {
@@ -845,7 +1037,7 @@ func (s *Server) prepareAccountProxyForward(ctx context.Context) error {
 }
 
 func (s *Server) ensureAccountProxy() {
-	if s.clientOnly || !s.accountDesktopsSupported() {
+	if !s.accountNetworksSupported() {
 		return
 	}
 	s.accountProxyMu.Lock()
@@ -994,7 +1186,7 @@ func (s *Server) buildAccountProxyView(includeURL bool) (accountProxyView, error
 	view := accountProxyView{
 		Enabled:   enabled,
 		Running:   running,
-		Supported: !s.clientOnly && s.accountDesktopsSupported(),
+		Supported: s.accountNetworksSupported(),
 		Port:      accountProxyPort,
 		Accounts:  []accountProxyAccountView{},
 	}
@@ -1058,7 +1250,7 @@ func (s *Server) setAccountProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "请在受信任的 Cage 窗口更改账号代理设置", http.StatusForbidden)
 		return
 	}
-	if s.clientOnly || !s.accountDesktopsSupported() {
+	if !s.accountNetworksSupported() {
 		http.Error(w, "此环境不支持按账号代理", http.StatusConflict)
 		return
 	}
@@ -1094,29 +1286,70 @@ func (s *Server) setAccountProxy(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		enabled = next.AccountProxy
 	}
+	// Capture active secrets before closing the proxy when rotating so
+	// disabled+rotate failures also blacklist any just-closed session secrets.
+	var preCloseActiveSecrets map[string][]string
 	if body.RotateToken {
+		if pre := s.currentRunningAccountProxy(); pre != nil {
+			preCloseActiveSecrets = pre.handler.activeAccountSecrets()
+		}
+	}
+	// Stop listener and close existing connections immediately once disabled,
+	// before attempting token rotation, so rotation failures cannot leave
+	// the proxy running.
+	if !enabled {
+		s.closeAccountProxy()
+	}
+	if body.RotateToken {
+		current := s.currentRunningAccountProxy()
+		activeSecrets := preCloseActiveSecrets
+		if current != nil {
+			activeSecrets = current.handler.activeAccountSecrets()
+		}
+		s.accountProxyTokensMu.Lock()
+		if targetAccountID == "" {
+			s.recordAccountProxyRevocationLocked(nil, activeSecrets, true)
+		} else {
+			s.recordAccountProxyRevocationLocked([]string{targetAccountID}, activeSecrets, false)
+		}
+		s.accountProxyTokensMu.Unlock()
+
+		terminateTarget := func() {
+			if current == nil {
+				return
+			}
+			if targetAccountID == "" {
+				current.handler.closeActive()
+			} else {
+				current.handler.closeAccount(targetAccountID)
+			}
+		}
+
 		s.claudeAccounts.mu.Lock()
 		list, err := s.loadClaudeAccounts()
 		s.claudeAccounts.mu.Unlock()
 		if err != nil {
+			terminateTarget()
 			requestError(w, err)
 			return
 		}
 		allowed, err := s.eligibleAccountProxyNodes(list)
 		if err != nil {
+			terminateTarget()
 			requestError(w, err)
 			return
 		}
 		tokens, err := s.rotateAccountProxyTokens(allowed, targetAccountID)
 		if err != nil {
+			terminateTarget()
 			requestError(w, err)
 			return
 		}
-		if current := s.currentRunningAccountProxy(); current != nil {
+		if current != nil {
 			current.handler.reconcile(allowed, tokens)
 		}
 	}
-	if ready || !enabled {
+	if ready && enabled {
 		s.ensureAccountProxy()
 	}
 	view, err := s.buildAccountProxyView(true)

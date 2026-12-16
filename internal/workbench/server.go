@@ -133,6 +133,11 @@ type Server struct {
 	accountProxy                                     *accountProxy
 	accountProxyMu                                   sync.Mutex
 	accountProxyTokensMu                             sync.Mutex
+	accountProxyPendingRevoke                        map[string]struct{}
+	accountProxyPendingRotateAll                     bool
+	accountProxyRevokedSecrets                       map[string]map[string]struct{}
+	accountProxyLastTokens                           map[string]string
+	accountProxyKnownIDs                             map[string]struct{}
 	accountProxyPrepareNode                          func(context.Context, string) (string, error)
 	hostMarket                                       hostMarketCache
 	hostMarketStats                                  hostMarketStatsCache
