@@ -1,6 +1,6 @@
 package cage
 
-import "github.com/sylvinus/agent-vm/internal/host"
+import "github.com/Lee-xeo/Claude-Cage/internal/host"
 
 // gateSocketRoom is what each run adds below the base: `\cage-gate-` and up
 // to ten random digits, then `\control.sock` or a node's `\n-` and 24 hex.

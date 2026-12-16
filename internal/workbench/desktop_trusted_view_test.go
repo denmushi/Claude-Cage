@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 )
 
 // launchWindowSession performs /api/launch then /api/session the way a
@@ -122,5 +122,63 @@ func TestDesktopEntryWindowCanManageRemotePlugins(t *testing.T) {
 	}
 	if code := enable(launchWindowSession(t, s, `{"token":"`+s.token+`","trusted_view":true}`)); code != http.StatusOK || forwarded.Load() != 1 {
 		t.Fatalf("desktop window could not enable remote plugins: %d, forwarded=%d", code, forwarded.Load())
+	}
+}
+
+func TestLocalGatewayChecksApprovalWindowBeforeForwarding(t *testing.T) {
+	var forwarded atomic.Int32
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		forwarded.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer stub.Close()
+
+	s := testServer(t)
+	s.desktopEntry = true
+	s.remote = newDesktopGateway(s.profile, &gatewayLocalFixture{endpoint: stub})
+	t.Cleanup(s.remote.close)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	target := &desktopTarget{id: "local-test", mode: "local", ctx: ctx, cancel: cancel, session: &remotehost.Session{
+		Origin: stub.URL, Context: ctx, Transport: stub.Client().Transport,
+	}}
+	s.remote.desktop.active = target
+	s.remote.desktop.generation = target.id
+	browser := launchWindowSession(t, s, `{"token":"`+s.token+`"}`)
+	window := launchWindowSession(t, s, `{"token":"`+s.token+`","trusted_view":true}`)
+
+	for _, path := range []string{"events", "example"} {
+		method := http.MethodGet
+		if path != "events" {
+			method = http.MethodPost
+		}
+		for _, tc := range []struct {
+			name      string
+			cookies   []*http.Cookie
+			initiator string
+			want      int
+		}{
+			{"browser", browser, "", http.StatusForbidden},
+			{"agent", window, jobInitiatorAgent, http.StatusForbidden},
+			{"window", window, "", http.StatusNoContent},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				r := httptest.NewRequest(method, s.origin+"/api/host-tools/approvals/"+path, nil)
+				r.Header.Set("Origin", s.origin)
+				r.Header.Set(connectionHeader, target.id)
+				r.Header.Set(jobInitiatorHeader, tc.initiator)
+				for _, cookie := range tc.cookies {
+					r.AddCookie(cookie)
+				}
+				rec := httptest.NewRecorder()
+				s.handler().ServeHTTP(rec, r)
+				if rec.Code != tc.want {
+					t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+				}
+			})
+		}
+	}
+	if got := forwarded.Load(); got != 2 {
+		t.Fatalf("forwarded %d requests, want only the two window requests", got)
 	}
 }

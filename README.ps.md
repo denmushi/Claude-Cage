@@ -72,7 +72,7 @@ Claude Cage ټرمینل، براوزر، سمونګر، رسمي Claude Desktop
 دا غوښتنه خپل AI اجنټ ته واستوئ (کوډیکس، dsh، کاري ملګري — شاید د کلاډ کوډ نه وي 😁):
 
 ```markdown
-د https://github.com/Lee-xeo/Claude-Cage وروستی سرچینه کوډ راواخله، جوړ، بسته بندي او نصب یې کړه. د نوډ تنظیمات له هغه فایل [د فایل لار] څخه Cage ته وارد کړه چې ما صادر کړی دی. که د پراکسي ځنځیر کاروم، لومړی منځګړی نوډ او بیا د وتلو نوډ تنظیم کړه. وګوره چې د وتلو عامه IP له [تمه شوي IP] سره سمون لري. ټوله پروسه وڅاره، ستونزې سمې کړه او که اړتیا وي د مطابقت د ښه کولو لپاره په پروژه کې issue ثبت کړه.
+Cage د https://claude-cage.com/agent.md له مخې نصب او تنظیم کړه. لومړی د دې پلاتفورم په ډیفالټ ځای کې نصب شوی Cage CLI ومومه، `agent capabilities` وچلوه او په راګرځېدلي JSON کې protocol او operations وګوره. که د کار وړ CLI نه وي، Cage د رسمي Release بستې په مرسته (د SHA256SUMS له تایید سره) نصب یا تازه کړه او بیا یې وګوره. له سرچینه کوډ څخه د جوړولو مخکې زما اجازه واخله. د نوډ تنظیمات له هغه فایل [د فایل لار] څخه Cage ته وارد کړه چې ما صادر کړی دی. که د پراکسي ځنځیر کاروم، لومړی منځګړی نوډ او بیا د وتلو نوډ تنظیم کړه. وګوره چې د وتلو عامه IP له [تمه شوي IP] سره سمون لري. اوسني حسابونه، پروژې او د مجازي ماشین معلومات وساته. د هر هغه ګام مخکې چې د سیستم اجازې ته اړتیا لري، یا په پروژه کې د issue ثبتولو مخکې له ما وپوښته؛ که ستونزه پیدا شوه، لامل یې او وړاندیز شوې حل راته ووایه.
 ```
 
 هغه محلي پته چې Clash/Mihomo یا sing-box پرې اړیکې مني، لکه `127.0.0.1:7890`، د پورته‌لاس نوډ په توګه نشي کارېدلی. [د پراکسي ځنځیر لېږدول](docs/guide/network.md#把原客户端的代理链迁到-cage)
@@ -81,7 +81,7 @@ Claude Cage ټرمینل، براوزر، سمونګر، رسمي Claude Desktop
 
 ## ډاونلوډ او نصب کړئ
 
-Cage د macOS، Windows او Linux ملاتړ کوي: Apple Silicon او Intel Mac له macOS 14+ سره، Windows 10 22H2 / 11 x64 او Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Windows ARM64 او Linux ARM64 لا نه ملاتړ کېږي. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
+Cage د macOS، Windows او Linux ملاتړ کوي: Apple Silicon او Intel Mac له macOS 14+ سره، Windows 10 22H2 / 11 x64 او Debian 12 / Ubuntu 22.04 / 24.04 x86_64. په Ubuntu 24.04 ARM64 کې د Linux د لارښود له مخې د ډیسټاپ بسته له سرچینې کوډ څخه جوړولی شئ. Windows ARM64 لا نه ملاتړ کېږي. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
 
 1. اپلیکیشن ډاونلوډ کړئ: [macOS / Windows / Linux](https://claude-cage.com/ps/#download).
 2. macOS: د نصب کولو کڅوړه خلاص کړئ او ډریګ کړئ **Cage** دننه **غوښتنلیکونه**; بیا یې د غوښتنلیکونو څخه پیل کړئ. Windows: [د نصب لارښود](docs/windows.md#安装并开始工作) · Linux: [د نصب لارښود](docs/linux.md#安装并开始工作).
@@ -133,9 +133,9 @@ macOS او لاسلیک شوې Windows نسخې د ټاکلي پراکسي له 
 
 پروژه په چټکۍ سره وده کوي. د نظر شریکولو لپاره د ټولنې ګروپ کې ګډون وکړئ؛ د ټولنې ساتونکي ښه راغلاست.
 
-| QQ group · 782087179 | WeChat |
+| QQ group · 273237690 | WeChat |
 | :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
 
 [Telegram](https://t.me/claude_cage)
 

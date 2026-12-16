@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,6 +118,18 @@ func writeHostAgentEvent(t *testing.T, path string, status hostagentevents.Statu
 	}
 }
 
+func TestWatchHostAgentEventsStalledBeforeRunning(t *testing.T) {
+	dir := t.TempDir()
+	stdout, stderr := filepath.Join(dir, "ha.stdout.log"), filepath.Join(dir, "ha.stderr.log")
+	begin := time.Now().Add(-time.Second)
+	writeHostAgentEvent(t, stdout, hostagentevents.Status{SSHLocalPort: 60022})
+	ctx := WithWatchHostAgentIdleTimeout(context.Background(), 400*time.Millisecond)
+	err := watchHostAgentEvents(ctx, &limatype.Instance{}, stdout, stderr, begin, true)
+	if !errors.Is(err, ErrBootProgressTimeout) {
+		t.Fatalf("lost pre-running timeout: %v", err)
+	}
+}
+
 // A VM whose cloud-init progress stopped reaching the host keeps sending
 // port forwarding events. The wait must still end after the idle timeout
 // with an error, instead of lasting the overall timeout or reporting success.
@@ -144,7 +157,7 @@ func TestWatchHostAgentEventsStallsDespiteHeartbeats(t *testing.T) {
 	inst := &limatype.Instance{Config: &limatype.LimaYAML{}}
 	started := time.Now()
 	err := watchHostAgentEvents(ctx, inst, stdout, stderr, begin, true)
-	if err == nil || !strings.Contains(err.Error(), "no boot progress") {
+	if err == nil || !strings.Contains(err.Error(), "no boot progress") || errors.Is(err, ErrBootProgressTimeout) {
 		t.Fatalf("stalled cloud-init progress ended with %v", err)
 	}
 	if elapsed := time.Since(started); elapsed > 10*time.Second {

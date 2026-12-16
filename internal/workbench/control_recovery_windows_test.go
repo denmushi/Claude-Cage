@@ -2,13 +2,42 @@ package workbench
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"golang.org/x/sys/windows"
 )
+
+// A launcher can still be reading the previous control.json via os.ReadFile
+// when the new controller acquires control.lock. Go readers on Windows deny
+// deletion for the lifetime of their file handle.
+func TestControllerRetiresStaleRecordAfterReaderCloses(t *testing.T) {
+	profile := t.TempDir()
+	path := filepath.Join(profile, "control.json")
+	if err := writePrivate(path, controlFile{PID: os.Getpid(), Port: controllerFirstPort}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if err := os.Remove(path); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		t.Fatalf("expected a live reader to prevent removal, got %v", err)
+	}
+	closeReader := time.AfterFunc(100*time.Millisecond, func() { reader.Close() })
+	defer closeReader.Stop()
+	if err := removeStaleControlRecord(profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("stale record remains: %v", err)
+	}
+}
 
 func TestDesktopLocalAdministratorOwnedLock(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {

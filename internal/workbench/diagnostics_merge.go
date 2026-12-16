@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 // The desktop entry and selected workload have separate log ownership. Keep

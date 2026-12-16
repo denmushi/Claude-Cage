@@ -62,7 +62,13 @@ func Inspect(ctx context.Context, instName string) (*limatype.Instance, error) {
 	inst.SSHAddress = "127.0.0.1"
 	inst.SSHLocalPort = *y.SSH.LocalPort // maybe 0
 	inst.SSHConfigFile = filepath.Join(instDir, filenames.SSHConfig)
+	// Read the launch record first: the parent removes it only after the
+	// child has published ha.pid. An inspection during handover sees one.
+	launchErr := CheckHostAgentLaunch(instDir)
 	inst.HostAgentPID, err = ReadPIDFile(filepath.Join(instDir, filenames.HostAgentPID))
+	if err == nil && inst.HostAgentPID == 0 {
+		err = launchErr
+	}
 	if err != nil {
 		inst.Status = limatype.StatusBroken
 		inst.Errors = append(inst.Errors, err)

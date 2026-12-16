@@ -209,7 +209,10 @@ final class ConnectionModel: ObservableObject {
             }
         }
     }
-    func leaveWorkspace() {showingWorkspace = false}
+    func leaveWorkspace() {
+        workspaceRevision += 1
+        showingWorkspace = false
+    }
     func openArchivedSessions() {
         if let device = selectedDevice {
             selectDevice(device.id)
@@ -220,6 +223,7 @@ final class ConnectionModel: ObservableObject {
     }
     func selectDevice(_ id: String) {
         guard devices.contains(where: {$0.id == id}) else {return}
+        workspaceRevision += 1
         selectedDeviceID = id; showingWorkspace = true
         session = selectedDevice?.connection
         publishDevices()
@@ -237,7 +241,16 @@ final class ConnectionModel: ObservableObject {
         config.allowsInlineMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.applicationNameForUserAgent = "CageMobile/1"
-        let delegate = WorkspaceNavigation(connection.launchURL)
+        let delegate = WorkspaceNavigation(connection.launchURL, renew: { [weak connection] in
+            connection?.renewLaunchURL()
+        }, unavailable: { [weak self, weak connection] in
+            guard let self, let connection,
+                  self.devices.first(where: {$0.id == id})?.connection === connection else {return}
+            if self.selectedDeviceID == id {self.leaveWorkspace()}
+            self.disconnectDevice(id)
+            self.status = "工作区已失效，请重新连接。"
+        })
+        if didBackground {delegate.suspend()}
         config.userContentController.add(DeviceWebBridge(model: self, id: id, origin: connection.launchURL), name: "cageDevices")
         config.userContentController.addUserScript(WKUserScript(source: deviceScript(id), injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let web = WKWebView(frame: .zero, configuration: config)
@@ -247,14 +260,9 @@ final class ConnectionModel: ObservableObject {
         navigationDelegates[id] = delegate
         devices.append(ConnectedDevice(id: id, name: "已连接电脑", host: host, connection: connection, webView: web))
         selectDevice(id)
-        var launch = connection.launchURL
-        if openArchivedAfterConnect {
-            var parts = URLComponents(url: launch, resolvingAgainstBaseURL: false)!
-            parts.queryItems = (parts.queryItems ?? []) + [URLQueryItem(name: "page", value: "archived")]
-            launch = parts.url!
-            openArchivedAfterConnect = false
-        }
-        web.load(URLRequest(url: launch))
+        let entry = WorkspaceNavigation.entry(connection.launchURL, archived: openArchivedAfterConnect)
+        openArchivedAfterConnect = false
+        web.load(URLRequest(url: entry))
     }
     private var navigationDelegates: [String: WKNavigationDelegate] = [:]
     private func deviceScript(_ current: String) -> String {
@@ -282,6 +290,7 @@ final class ConnectionModel: ObservableObject {
         old.webView.configuration.userContentController.removeScriptMessageHandler(forName: "cageDevices")
         devices.removeAll {$0.id == id}; navigationDelegates.removeValue(forKey: id)
         if selectedDeviceID == id {
+            workspaceRevision += 1
             selectedDeviceID = devices.first?.id; session = selectedDevice?.connection
             if selectedDeviceID == nil {showingWorkspace = false}
         }
@@ -299,6 +308,7 @@ final class ConnectionModel: ObservableObject {
     }
     private var didBackground = false
     private var lifecycleGeneration = 0
+    private var workspaceRevision = 0
     private func connectSavedHost(_ host: Host) {
         guard !connecting,
               let directory = Bundle.main.url(forResource: "mobile-ui", withExtension: nil) else {
@@ -306,6 +316,7 @@ final class ConnectionModel: ObservableObject {
         }
         connecting = true; generation += 1
         let attempt = generation
+        let workspace = workspaceRevision
         status = "正在恢复与电脑的连接…"
         linkQueue.async {
             let result = Result {
@@ -318,6 +329,11 @@ final class ConnectionModel: ObservableObject {
                     return
                 }
                 self.connecting = false
+                guard workspace == self.workspaceRevision else {
+                    if case .success(let old) = result { self.linkQueue.async { old.close() } }
+                    self.status = ""
+                    return
+                }
                 switch result {
                 case .success(let session):
                     self.status = ""
@@ -333,6 +349,7 @@ final class ConnectionModel: ObservableObject {
     func handleBackground() {
         didBackground = true
         lifecycleGeneration += 1
+        for case let delegate as WorkspaceNavigation in navigationDelegates.values {delegate.suspend()}
         let connections = devices.compactMap(\.connection)
         guard !connections.isEmpty else {return}
         var taskID = UIBackgroundTaskIdentifier.invalid
@@ -358,26 +375,39 @@ final class ConnectionModel: ObservableObject {
         lifecycleGeneration += 1
         let lifecycle = lifecycleGeneration
         let snapshot = devices
+        let originallySelectedID = showingWorkspace ? selectedDeviceID : nil
         guard !snapshot.isEmpty else {return}
         linkQueue.async {
+            var results: [(ConnectedDevice, CMConnection, Bool)] = []
+            results.reserveCapacity(snapshot.count)
             for device in snapshot {
                 guard let connection = device.connection else {continue}
-                let ok = connection.resume()
-                DispatchQueue.main.async {
-                    guard self.lifecycleGeneration == lifecycle, !self.didBackground else {return}
+                results.append((device, connection, connection.resume()))
+            }
+            DispatchQueue.main.async {
+                guard self.lifecycleGeneration == lifecycle, !self.didBackground else {return}
+                // Removing the selected device can automatically select a different one.
+                let stillSelected = self.showingWorkspace && self.selectedDeviceID == originallySelectedID
+                var reconnectHost: Host?
+                var anyExpired = false
+                for (device, connection, ok) in results {
                     guard let current = self.devices.first(where: {$0.id == device.id}),
-                          current.connection === connection else {return}
+                          current.connection === connection else {continue}
                     if ok {
-                        current.webView.evaluateJavaScript("window.dispatchEvent(new Event('online'))")
+                        (self.navigationDelegates[device.id] as? WorkspaceNavigation)?.resume(current.webView)
                     } else {
-                        let wasSelected = (self.selectedDeviceID == device.id && self.showingWorkspace)
-                        self.disconnectDevice(device.id)
-                        if wasSelected, let host = device.host, (try? HostKeychain.read(host: host)) != nil {
-                            self.connectSavedHost(host)
-                        } else {
-                            self.status = "部分设备的连接已失效，请重新连接。"
+                        anyExpired = true
+                        if stillSelected && device.id == originallySelectedID {
+                            reconnectHost = device.host
                         }
+                        self.disconnectDevice(device.id)
                     }
+                }
+                guard !self.connecting else {return}
+                if let host = reconnectHost, (try? HostKeychain.read(host: host)) != nil {
+                    self.connectSavedHost(host)
+                } else if anyExpired {
+                    self.status = "部分设备的连接已失效，请重新连接。"
                 }
             }
         }
@@ -398,12 +428,104 @@ final class ConnectionModel: ObservableObject {
 
 private final class WorkspaceNavigation: NSObject, WKNavigationDelegate {
     let origin: URL
-    init(_ origin: URL) {self.origin = origin}
+    private let renew: () -> URL?
+    private let unavailable: () -> Void
+    private var suspended = false
+    private enum Destination { case workspace, archived }
+    private var pending: Destination?
+    private var recovery: WKNavigation?
+    private var generation = 0
+
+    init(_ origin: URL, renew: @escaping () -> URL?, unavailable: @escaping () -> Void) {
+        self.origin = origin
+        self.renew = renew
+        self.unavailable = unavailable
+    }
+    static func entry(_ launch: URL, archived: Bool) -> URL {
+        archived ? launch.appending(queryItems: [URLQueryItem(name: "page", value: "archived")]) : launch
+    }
+    private func local(_ url: URL) -> Bool {
+        url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port &&
+            url.user == nil && url.password == nil
+    }
+    private func workspace(_ url: URL?) -> Bool {
+        guard let url, local(url) else {return false}
+        return url.path == "/" || url.path == "/mobile.html"
+    }
+    func suspend() {
+        suspended = true
+        generation += 1
+    }
+    func resume(_ webView: WKWebView) {
+        suspended = false
+        if let pending {
+            recovery = nil
+            restore(webView, destination: pending)
+            return
+        }
+        if let url = webView.url, local(url), url.path == "/link-bootstrap", !webView.isLoading {
+            restore(webView)
+            return
+        }
+        guard workspace(webView.url), !webView.isLoading, recovery == nil else {return}
+        let current = generation
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self, weak webView] cookies in
+            guard let self, let webView, webView.navigationDelegate === self,
+                  self.generation == current, !webView.isLoading, self.workspace(webView.url) else {return}
+            // This view has its own non-persistent store and only one local session.
+            if cookies.contains(where: {$0.isHTTPOnly && $0.domain == self.origin.host && $0.path == "/"}) {
+                webView.evaluateJavaScript("window.dispatchEvent(new Event('online'))")
+            } else {
+                self.restore(webView)
+            }
+        }
+    }
+    private func restore(_ webView: WKWebView, destination: Destination? = nil) {
+        generation += 1
+        let target = destination ?? (webView.url?.query == "page=archived" ? .archived : .workspace)
+        pending = target
+        guard !suspended else {return}
+        // Only retry once until a workspace document has loaded successfully.
+        guard recovery == nil, let launch = renew(), local(launch),
+              let next = webView.load(URLRequest(url: Self.entry(launch, archived: target == .archived))) else {
+            unavailable()
+            return
+        }
+        recovery = next
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        restore(webView)
+    }
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if response.isForMainFrame, workspace(response.response.url),
+           (response.response as? HTTPURLResponse)?.statusCode == 401 {
+            decisionHandler(.cancel)
+            restore(webView, destination: response.response.url?.query == "page=archived" ? .archived : .workspace)
+            return
+        }
+        decisionHandler(.allow)
+    }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        // The bootstrap replaces itself with a new workspace navigation.
+        if recovery != nil {recovery = navigation}
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if workspace(webView.url) && navigation === recovery {
+            recovery = nil
+            pending = nil
+        }
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        // Cancelling the original 401 also reports a failure, after restore() has started.
+        if let recovery, navigation === recovery, !suspended, (error as NSError).code != NSURLErrorCancelled {
+            unavailable()
+        }
+    }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url, action.targetFrame?.isMainFrame == true,
-              url.scheme == origin.scheme, url.host == origin.host, url.port == origin.port,
-              url.user == nil, url.password == nil else {decisionHandler(.cancel); return}
+              local(url) else {decisionHandler(.cancel); return}
         decisionHandler(.allow)
     }
 }
@@ -774,7 +896,7 @@ struct CageMobileApp: App {
             NavigationStack {
                 Group {
                     if model.showingWorkspace, let device = model.selectedDevice {
-                        Workspace(webView: device.webView).id(device.id)
+                        Workspace(webView: device.webView).id(ObjectIdentifier(device.webView))
                     } else {
                         home
                     }
@@ -813,6 +935,10 @@ struct CageMobileApp: App {
                         }
                         Button {pairing = true} label: {
                             ActionLabel(title: "连接电脑", symbol: "desktopcomputer", height: 60)
+                        }
+                        if !model.status.isEmpty {
+                            Text(model.status).font(.footnote).foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
                         }
                     }.frame(maxWidth: 276).padding(.top, 32)
                     Spacer(minLength: 12)

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/bashref"
-	"github.com/sylvinus/agent-vm/internal/state"
+	"github.com/Lee-xeo/Claude-Cage/internal/bashref"
+	"github.com/Lee-xeo/Claude-Cage/internal/state"
 )
 
 // Each sequence of env and project-env commands gives the same output,

@@ -11,7 +11,9 @@ import Base64 from "./base64.js";
 import { toSigned32bit } from './util/int.js';
 
 export default class Display {
-    constructor(target) {
+    constructor(target, onFirstFrame) {
+        this._onFirstFrame = onFirstFrame;
+        this._hasPixels = false;
         this._drawCtx = null;
 
         this._renderQ = [];  // queue drawing actions for in-oder rendering
@@ -228,7 +230,12 @@ export default class Display {
     }
 
     // Track what parts of the visible canvas that need updating
-    _damage(x, y, w, h) {
+    _damage(x, y, w, h, pixels = false) {
+        // Resize and CopyRect can redraw an empty buffer. Only count pixels
+        // written by a decoder, including an all-black or static image.
+        if (pixels && w > 0 && h > 0) {
+            this._hasPixels = true;
+        }
         if (x < this._damageBounds.left) {
             this._damageBounds.left = x;
         }
@@ -284,6 +291,11 @@ export default class Display {
                 this._targetCtx.drawImage(this._backbuffer,
                                           x, y, w, h,
                                           vx, vy, w, h);
+                if (this._onFirstFrame && this._hasPixels) {
+                    const notify = this._onFirstFrame;
+                    this._onFirstFrame = null;
+                    notify();
+                }
             }
 
             this._damageBounds.left = this._damageBounds.top = 65535;
@@ -321,7 +333,7 @@ export default class Display {
         } else {
             this._setFillColor(color);
             this._drawCtx.fillRect(x, y, width, height);
-            this._damage(x, y, width, height);
+            this._damage(x, y, width, height, true);
         }
     }
 
@@ -408,7 +420,7 @@ export default class Display {
                                              width * height * 4);
             let img = new ImageData(data, width, height);
             this._drawCtx.putImageData(img, x, y);
-            this._damage(x, y, width, height);
+            this._damage(x, y, width, height, true);
         }
     }
 
@@ -417,10 +429,10 @@ export default class Display {
 
         if (args.length <= 4) {
             const [x, y] = args;
-            this._damage(x, y, img.width, img.height);
+            this._damage(x, y, img.width, img.height, true);
         } else {
             const [,, sw, sh, dx, dy] = args;
-            this._damage(dx, dy, sw, sh);
+            this._damage(dx, dy, sw, sh, true);
         }
     }
 

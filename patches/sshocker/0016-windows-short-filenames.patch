@@ -1,0 +1,35 @@
+diff --git a/pkg/reversesshfs/rooted_test.go b/pkg/reversesshfs/rooted_test.go
+--- a/pkg/reversesshfs/rooted_test.go
++++ b/pkg/reversesshfs/rooted_test.go
+@@ -145,7 +145,7 @@ func TestRootedAllowsNormalOperations(t *testing.T) {
+ 	if err := c.Rename(p("dir/renamed.go"), p("src/main.go")); err == nil {
+ 		t.Fatal("Rename must not replace an existing file")
+ 	}
+-	names := []string{"dir/hardlink", "dir/renamed.go"}
++	names := []string{"dir/链", "dir/renamed.go"}
+ 	statName, wantPerm := "dir/renamed.go", os.FileMode(0o666) // Windows keeps only the owner write bit
+ 	if runtime.GOOS != "windows" {
+ 		if err := c.Symlink("renamed.go", p("dir/link")); err != nil {
+@@ -164,7 +164,7 @@ func TestRootedAllowsNormalOperations(t *testing.T) {
+ 	if fi.Size() != 2 || fi.Mode().Perm() != wantPerm || !fi.ModTime().Equal(mtime) {
+ 		t.Fatalf("unexpected stat: size=%d mode=%v mtime=%v", fi.Size(), fi.Mode(), fi.ModTime())
+ 	}
+-	if err := c.Link(p("dir/renamed.go"), p("dir/hardlink")); err != nil {
++	if err := c.Link(p("dir/renamed.go"), p("dir/链")); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	entries, err := c.ReadDir(p("dir"))
+diff --git a/pkg/reversesshfs/rooted_windows.go b/pkg/reversesshfs/rooted_windows.go
+--- a/pkg/reversesshfs/rooted_windows.go
++++ b/pkg/reversesshfs/rooted_windows.go
+@@ -540,7 +540,9 @@ func setName(src windows.Handle, class, flags uint32, dir windows.Handle, name s
+ 	info.RootDirectory = dir
+ 	info.FileNameLength = uint32(len(name16) * 2)
+ 	copy(unsafe.Slice(&info.FileName[0], len(name16)), name16)
+-	return windows.NtSetInformationFile(src, &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&buf[0])), uint32(size), class)
++	// NT requires the full aligned structure even for a one-unit name.
++	// FileNameLength above excludes the buffer's trailing padding.
++	return windows.NtSetInformationFile(src, &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&buf[0])), uint32(len(buf)*8), class)
+ }
+
+ // fileBasicInformation is FILE_BASIC_INFORMATION. Zero values are left unchanged.

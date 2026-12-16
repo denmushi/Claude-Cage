@@ -61,7 +61,7 @@ printf '%s\\n' "$@"
         self.email = "owner@example.test"
         self.subject = hashlib.sha256((self.email + "\ntest-org").encode()).hexdigest()
         self.env = {"HOME": str(self.home), "PATH": os.defpath, "TEST_EMAIL": self.email,
-                    "CAGE_CLAUDE_SUBJECT": self.subject, "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(self.scratch)}
+                    "ACCOUNT_SUBJECT": self.subject, "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(self.scratch)}
 
     def run_helper(self, mode, account, *args, data=None, env=None, check=True, cwd=None):
         return subprocess.run([sys.executable, str(source), mode, account, *args], env=env or self.env,
@@ -149,11 +149,53 @@ printf '%s\\n' "$@"
             with self.subTest(observations=observations), patch.dict(os.environ, self.env), patch.object(helper, "identity", side_effect=observations):
                 self.assertFalse(helper.recover_login("claude", target, SECOND, self.subject)["logged_in"])
                 self.assertFalse(destination.exists())
-        destination.write_bytes(b"concurrent original login")
-        with patch.dict(os.environ, self.env), patch.object(helper, "identity", side_effect=[{"logged_in": False}, reading]):
+
+        # The original login finishes while the duplicate is being verified.
+        observations = iter([{"logged_in": False}])
+
+        def concurrent_login(*args, **kwargs):
+            first = next(observations, None)
+            if first is not None:
+                return first
+            destination.write_bytes(b"concurrent original login")
+            return reading
+
+        with patch.dict(os.environ, self.env), patch.object(helper, "identity", side_effect=concurrent_login):
             with self.assertRaises(FileExistsError):
                 helper.recover_login("claude", target, SECOND, self.subject)
         self.assertEqual(destination.read_bytes(), b"concurrent original login")
+
+    def test_duplicate_login_replaces_credentials_the_cli_reported_signed_out(self):
+        # #1475: an expired .credentials.json left in the account blocked every re-authorization.
+        target, source, credential, reading = self.recovery_profiles()
+        destination = target / "config/.credentials.json"
+        destination.write_bytes(b"expired credentials")
+        destination.chmod(0o600)
+        with patch.dict(os.environ, self.env), patch.object(helper, "identity", side_effect=[{"logged_in": False}, reading, reading]):
+            self.assertEqual(helper.recover_login("claude", target, SECOND, self.subject), reading)
+        self.assertEqual(destination.read_bytes(), credential.read_bytes())
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in destination.parent.iterdir()], [".credentials.json"])
+
+    def test_duplicate_login_keeps_a_login_that_replaced_the_expired_credentials(self):
+        target, source, credential, reading = self.recovery_profiles()
+        destination = target / "config/.credentials.json"
+        destination.write_bytes(b"expired credentials")
+
+        observations = iter([{"logged_in": False}])
+
+        def concurrent_login(*args, **kwargs):
+            first = next(observations, None)
+            if first is not None:
+                return first
+            destination.write_bytes(b"concurrent original login")
+            return reading
+
+        with patch.dict(os.environ, self.env), patch.object(helper, "identity", side_effect=concurrent_login):
+            with self.assertRaises(FileExistsError):
+                helper.recover_login("claude", target, SECOND, self.subject)
+        self.assertEqual(destination.read_bytes(), b"concurrent original login")
+        self.assertEqual([p.name for p in destination.parent.iterdir()], [".credentials.json"])
 
     def test_duplicate_login_recovery_preserves_credentials_on_failed_verification(self):
         target, source, credential, reading = self.recovery_profiles()
@@ -249,6 +291,79 @@ printf '%s\\n' "$@"
         self.assertNotIn("opaque-private-fixture", result.stdout + result.stderr)
         self.assertNotIn("must-not-appear", result.stdout + result.stderr)
 
+    def unfinished_login(self, account=FIRST):
+        base = self.home / ".local/share/workbench/claude-accounts" / account
+        (base / "config/backups").mkdir(parents=True)
+        (base / "config/.claude.json").write_text(json.dumps({"userID": "anonymous", "firstStartTime": "2026-11-28"}))
+        (base / "config/settings.json").write_text(json.dumps({"theme": "light"}))
+        (base / "config/backups/.claude.json.backup.1").write_text("{}")
+        return base
+
+    def test_discard_login_removes_only_a_profile_that_never_signed_in(self):
+        base = self.unfinished_login()
+        self.assertTrue(helper.discard_login(base))
+        self.assertFalse(base.exists())
+        self.assertTrue(base.parent.is_dir())
+        self.assertFalse(helper.discard_login(base))
+        used = {
+            "credentials": lambda b: (b / "config/.credentials.json").write_bytes(b"opaque-private-fixture"),
+            "oauth account": lambda b: (b / "config/.claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": self.email}})),
+            "oauth backup": lambda b: (b / "config/backups/.claude.json.backup.2").write_text(json.dumps({"oauthAccount": {}})),
+            "history": lambda b: (b / "config/history.jsonl").write_text("{}\n"),
+            "projects": lambda b: (b / "config/projects/-work").mkdir(parents=True),
+            "launch files": lambda b: (b / "mcp-launch").mkdir(),
+            "oversized record": lambda b: (b / "config/settings.json").write_bytes(b" " * (helper.UNUSED_LOGIN_RECORD_LIMIT + 1)),
+        }
+        for name, use in used.items():
+            with self.subTest(name):
+                base = self.unfinished_login(SECOND)
+                use(base)
+                self.assertFalse(helper.discard_login(base))
+                self.assertTrue((base / "config/.claude.json").is_file())
+                shutil.rmtree(base)
+        with self.assertRaises(ValueError):
+            helper.discard_login(base.parent / helper.DEFAULT)
+
+    def test_discard_login_preserves_custom_settings_and_backups(self):
+        base = self.unfinished_login()
+        settings = b'{"hooks":{"PostToolUse":[{"matcher":"Write"}]}}'
+        (base / "config/settings.json").write_bytes(settings)
+        (base / "config/backups/notes.txt").write_bytes(b"my notes")
+        self.assertTrue(helper.discard_login(base))
+        self.assertFalse(base.exists())
+        saved = base.parent.with_name("claude-accounts-removed") / base.name
+        self.assertEqual((saved / "config/settings.json").read_bytes(), settings)
+        self.assertEqual((saved / "config/backups/notes.txt").read_bytes(), b"my notes")
+        self.unfinished_login()
+        self.assertFalse(helper.discard_login(base))
+        self.assertTrue(base.is_dir())
+        self.assertEqual((saved / "config/backups/notes.txt").read_bytes(), b"my notes")
+
+    def test_discard_login_does_not_follow_links(self):
+        outside = self.home / "outside"
+        (outside / "config").mkdir(parents=True)
+        base = self.unfinished_login()
+        try:
+            (base / "config/skills").symlink_to(outside, target_is_directory=True)
+            (base.parent / SECOND).symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("symbolic links are unavailable")
+        self.assertFalse(helper.discard_login(base))
+        self.assertFalse(helper.discard_login(base.parent / SECOND))
+        self.assertTrue((outside / "config").is_dir())
+        self.assertTrue((base / "config/.claude.json").is_file())
+
+    def test_discard_login_command_never_creates_a_profile(self):
+        base = self.home / ".local/share/workbench/claude-accounts" / FIRST
+        env = {**self.env, "CAGE_CLI_ACCOUNT_ROOT": str(base.parent)}
+        self.assertEqual(json.loads(self.run_helper("discard-login", FIRST, env=env).stdout), {"removed": False})
+        self.assertFalse(base.exists())
+        self.unfinished_login()
+        self.assertEqual(json.loads(self.run_helper("discard-login", FIRST, env=env).stdout), {"removed": True})
+        self.assertFalse(base.exists())
+        for args in (("default",), (FIRST, "extra"), ("../outside",)):
+            self.assertNotEqual(self.run_helper("discard-login", *args, env=env, check=False).returncode, 0, args)
+
     def test_missing_window_keeps_its_observation_time(self):
         now = int(time.time())
         with patch.dict(os.environ, self.env):
@@ -270,7 +385,7 @@ printf '%s\\n' "$@"
         args = self.run_helper("run", FIRST, "--model", "sonnet").stdout.splitlines()
         self.assertEqual(args[-2:], ["--model", "sonnet"])
         self.assertIn("autoMemoryDirectory", json.loads(Path(args[1]).read_text()))
-        config = self.home / ".local/share/cage/claude-accounts" / FIRST / "config"
+        config = self.home / ".local/share/workbench/claude-accounts" / FIRST / "config"
         original = '{"statusLine":{"type":"command","command":"my-original-status"}}'
         (config / "settings.json").write_text(original)
         args = self.run_helper("run", FIRST, "--model", "sonnet").stdout.splitlines()
@@ -300,7 +415,7 @@ printf '%s\\n' "$@"
         self.assertEqual((target / "existing.md").read_text(), "original memory")
         self.assertEqual((alias / "new.md").read_text(), "new memory")
         self.assertEqual((target / "nested/detail.md").read_text(), "nested memory")
-        backups = list((self.home / ".local/share/cage/claude-shared/backups/runtime-memory").glob("*/new.md"))
+        backups = list((self.home / ".local/share/workbench/claude-shared/backups/runtime-memory").glob("*/new.md"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(), "new memory")
         self.run_helper("run", FIRST, cwd=project)
@@ -367,7 +482,10 @@ printf '%s\\n' "$@"
             (helper.SubscriptionStatusTimeout(private), "读取 Claude 订阅状态超时"),
             (helper.SubscriptionStatusError(private), "无法读取 Claude 订阅状态"),
             (helper.ClaudeCLINotInstalled(private), "未找到官方 Claude Code CLI"),
+            (helper.ClaudeCLIInstalling(private), "Claude Code 正在安装或更新"),
             (helper._runtime["RuntimePathConflict"](Path(private), Path(private)), "运行路径"),
+            (PermissionError(13, private, private), "PermissionError EACCES"),
+            (ValueError(private), "ValueError"),
             (OSError(private), "准备终端"),
         ]
         for error, message in cases:
@@ -377,6 +495,37 @@ printf '%s\\n' "$@"
                     self.assertEqual(helper.entrypoint(["run", FIRST]), 1)
                 self.assertIn(message, output.getvalue())
                 self.assertNotIn(private, output.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "the guest installer lock is POSIX flock")
+    def test_missing_cli_is_installing_only_while_the_installer_holds_its_lock(self):
+        import fcntl
+        binary = self.home / ".local/bin/claude"
+        fixture = binary.read_text()
+        binary.unlink()
+        lock_path = self.home / helper._runtime["CLAUDE_INSTALL_LOCK"]
+        env = {**self.env, "PATH": str(self.home / "no-tools")}  # ignore a host-wide claude
+        missing = "未找到官方 Claude Code CLI"
+        installing = "Claude Code 正在安装或更新"
+        probe = lambda check=False: self.run_helper("snapshot", FIRST, env=env, check=check)
+        # No installer has run.
+        self.assertIn(missing, probe().stderr)
+        lock_path.mkdir(parents=True)
+        lock = os.open(lock_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = probe()
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(installing, result.stderr)
+            self.assertNotIn(missing, result.stderr)
+            # The new CLI is linked before the step ends: it opens normally.
+            binary.write_text(fixture)
+            binary.chmod(0o700)
+            self.assertTrue(json.loads(probe(check=True).stdout)["logged_in"])
+            binary.unlink()
+        finally:
+            os.close(lock)
+        # A finished, failed or killed installer releases the lock.
+        self.assertIn(missing, probe().stderr)
 
     def test_subscription_probe_distinguishes_timeout_from_invalid_response(self):
         with patch.object(helper.subprocess, "run", side_effect=subprocess.TimeoutExpired("private-command", 10)):
@@ -403,12 +552,23 @@ printf '%s\\n' "$@"
         self.assertEqual(denied.stdout, "")
         self.assertEqual(self.run_helper("native", FIRST, "auth", "logout", env=changed).stdout, "auth\0logout\0")
 
+    def test_missing_cli_notice_names_the_recovery_and_keeps_history(self):
+        output = io.StringIO()
+        with patch.object(helper, "main", side_effect=helper.ClaudeCLINotInstalled("x")), contextlib.redirect_stderr(output):
+            self.assertEqual(helper.entrypoint(["run", FIRST]), 1)
+        # The workbench classifies the leading clause; the rest is the recovery.
+        self.assertTrue(output.getvalue().startswith("未找到官方 Claude Code CLI"))
+        self.assertIn("更新环境工具", output.getvalue())
+        self.assertIn("会话历史已保留", output.getvalue())
+
     def test_official_process_receives_no_controller_flags_and_callbacks_still_work(self):
         capture = self.home / "child-environment"
-        env = {**self.env, "CAGE_LANGUAGE": "en-US", "CAGE_WORKBENCH": "1", "TEST_CAPTURE_ENV": str(capture)}
+        env = {**self.env, "BROWSER_LANG": "en-US", "WORKBENCH_TERMINAL": "1", "TEST_CAPTURE_ENV": str(capture)}
         args = self.run_helper("run", FIRST, "--model", "sonnet", env=env).stdout.splitlines()
         child_env = dict(line.split("=", 1) for line in capture.read_text().splitlines())
         self.assertFalse(any(key.upper().startswith("CAGE_") for key in child_env))
+        self.assertFalse(set(child_env) & {"WORKBENCH_TERMINAL", "ACCOUNT_SUBJECT", "ACCOUNT_PROFILE_ID"})
+        self.assertEqual(child_env["BROWSER_LANG"], "en-US")
         self.assertNotIn("cage", child_env["CLAUDE_CONFIG_DIR"].lower())
         self.assertNotIn("cage", args[1].lower())
         settings = json.loads(Path(args[1]).read_text())
@@ -424,20 +584,65 @@ printf '%s\\n' "$@"
     def test_callback_state_does_not_enter_its_process_environment(self):
         runtime = runpy.run_path(source.with_name("client_runtime.py"), init_globals={"_controller_context": self.env})
         probe = self.home / "probe.py"
-        probe.write_text('import json,os\nprint(json.dumps({"flags":[k for k in os.environ if k.startswith("CAGE_")],"subject":globals()["_controller_context"]["CAGE_CLAUDE_SUBJECT"]}))\n')
+        probe.write_text('import json,os\nprint(json.dumps({"flags":[k for k in os.environ if k.startswith("CAGE_") or k in ("ACCOUNT_SUBJECT", "LOGIN_OWNER", "ACCOUNT_BROWSER")],"subject":globals()["_controller_context"]["ACCOUNT_SUBJECT"]}))\n')
         result = subprocess.run(runtime["command"](probe), env=runtime["environment"](self.env),
                                 text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(result.stdout), {"flags": [], "subject": self.subject})
 
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("unshare"), "noexec mounts need a Linux mount namespace")
+    def test_browser_launcher_runs_when_tmp_is_mounted_noexec(self):
+        # Container engines mount /tmp noexec; the login BROWSER launcher must
+        # still run there or the authorization page never opens (#1652).
+        tmp = self.scratch / "tmp"
+        tmp.mkdir()
+        probe = self.scratch / "probe.py"
+        probe.write_text(
+            "import os, runpy, subprocess, sys\n"
+            "runtime = runpy.run_path(sys.argv[1], init_globals={'_controller_context': {}})\n"
+            "launcher = runtime['launcher']('/bin/true', executable=True)\n"
+            "print(subprocess.run([launcher]).returncode, launcher.startswith(sys.argv[2]))\n")
+        script = 'mount -t tmpfs -o noexec tmpfs "$1" && exec "$2" -I "$3" "$4" "$1"'
+        env = {**self.env, "HOME": str(self.home), "TMPDIR": str(tmp)}
+        if subprocess.run(["unshare", "-rm", "sh", "-c", 'mount -t tmpfs -o noexec tmpfs "$1"', "sh", str(tmp)],
+                          capture_output=True).returncode != 0:
+            self.skipTest("unprivileged mount namespaces are unavailable")
+        result = subprocess.run(["unshare", "-rm", "sh", "-c", script, "sh", str(tmp), sys.executable, str(probe),
+                                 str(source.with_name("client_runtime.py"))], env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ["0", "False"])
+
+    def test_unrunnable_browser_launcher_reports_the_cause(self):
+        runtime = runpy.run_path(source.with_name("client_runtime.py"), init_globals={"_controller_context": self.env})
+        with patch.object(os, "access", return_value=False):
+            with self.assertRaises(runtime["LauncherNotExecutable"]):
+                runtime["launcher"]("/bin/true", executable=True)
+        with patch.object(helper, "main", side_effect=helper._runtime["LauncherNotExecutable"]()):
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(helper.entrypoint(["login", FIRST]), 1)
+        self.assertIn("noexec", output.getvalue())
+
     def test_installed_account_symlink_finds_its_versioned_runtime(self):
         installed = self.home / "version"
         (installed / "bin").mkdir(parents=True)
-        account = installed / "bin/cage-claude-account"
+        account = installed / "bin/claude-account"
         account.write_bytes(source.read_bytes())
         (installed / "client_runtime.py").write_bytes(source.with_name("client_runtime.py").read_bytes())
-        entry = self.home / "cage-claude-account"
+        entry = self.home / "claude-account"
         entry.symlink_to(account)
         result = subprocess.run([sys.executable, str(entry), "snapshot", FIRST], env=self.env,
+                                cwd=self.home, text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(result.stdout)["email"], self.email)
+
+    def test_guest_layout_finds_the_runtime_installed_beside_libexec(self):
+        # guest.go installs libexec/claude-account and bin/client_runtime.py (#1459).
+        installed = self.home / "local"
+        (installed / "libexec").mkdir(parents=True)
+        (installed / "bin").mkdir()
+        account = installed / "libexec/claude-account"
+        account.write_bytes(source.read_bytes())
+        (installed / "bin/client_runtime.py").write_bytes(source.with_name("client_runtime.py").read_bytes())
+        result = subprocess.run([sys.executable, str(account), "snapshot", FIRST], env=self.env,
                                 cwd=self.home, text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(result.stdout)["email"], self.email)
 
@@ -465,7 +670,7 @@ printf '%s\\n' "$@"
         history.write_text("previous conversation")
         snap = lambda env: json.loads(self.run_helper("snapshot", "default", env=env).stdout)
         self.assertEqual(snap(self.env)["email"], self.email)
-        self.assertFalse((self.home / ".local/share/cage/claude-accounts/default").exists())
+        self.assertFalse((self.home / ".local/share/workbench/claude-accounts/default").exists())
         payload = {"rate_limits": {"five_hour": {"used_percentage": 10, "resets_at": int(time.time()) + 3600}}}
         self.run_helper("statusline", "default", data=payload)
         self.assertIn("quota", snap(self.env))
@@ -543,7 +748,7 @@ printf '%s\\n' "$@"
         def share():
             self.run_helper("share",FIRST)
             return json.loads((config/"settings.json").read_text())
-        backups=lambda:sorted((self.home/".local/share/cage/claude-shared/backups"/FIRST).glob("settings.json-*"))
+        backups=lambda:sorted((self.home/".local/share/workbench/claude-shared/backups"/FIRST).glob("settings.json-*"))
         stored=share()
         self.assertEqual(stored,{"model":"sonnet","custom":1,"theme":"dark","hooks":{"Stop":[user,shared]}})
         self.assertTrue((config/"skills/local").is_symlink())
@@ -649,7 +854,7 @@ printf '%s\\n' "$@"
             memory=Path(json.loads(Path(flags[1]).read_text())["autoMemoryDirectory"])
             self.assertEqual((memory/"MEMORY.md").read_text(),"account learning")
             self.assertTrue(original.is_symlink())
-            backups=list((self.home/".local/share/cage/claude-shared/backups"/FIRST/"projects"/key).glob("memory-*"))
+            backups=list((self.home/".local/share/workbench/claude-shared/backups"/FIRST/"projects"/key).glob("memory-*"))
             self.assertEqual([(path/"MEMORY.md").read_text() for path in backups],["account learning"])
             self.assertTrue(Path(flags[1]).resolve().is_relative_to(base.resolve()))
 
@@ -691,6 +896,84 @@ printf '%s\\n' "$@"
         self.assertFalse(any(key.upper().startswith("CAGE_") for key in child_env))
         self.assertNotIn("cage", child_env["BROWSER"].lower())
         self.assertNotIn("cage", child_env["CLAUDE_CONFIG_DIR"].lower())
+
+    @unittest.skipIf(os.name == "nt", "The Debian opener uses Unix sockets")
+    def test_browser_dispatch_resume_and_completion_are_account_scoped(self):
+        # Use a short path for AF_UNIX on macOS. The real opener and service
+        # exchange messages, only the final browser executable is a fixture.
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            path = Path(tmp)
+            opener = path / "open.py"
+            code = source.with_name("desktop-auth-browser.py").read_text()
+            opener.write_text(code.replace('Path("/run", "desktop-"', 'Path(' + repr(tmp) + ', "desktop-"'))
+            fake = path / "chromium"
+            fake.write_text('#!/bin/sh\nfor arg; do last=$arg; done\necho "$last" >> "$HOME/visited"\n')
+            fake.chmod(0o700)
+            runtime = path / ("desktop-" + FIRST)
+            runtime.mkdir()
+            env = dict(self.env, XDG_RUNTIME_DIR=str(runtime), PATH=tmp + ":" + os.defpath)
+            command = [sys.executable, "-I", str(opener)]
+            service = subprocess.Popen([*command, "--serve", "start"], env=env)
+            def send(action, key=SECOND):
+                return subprocess.run([*command, "--account-id", FIRST, "--login-id", key, action],
+                                      env=env, capture_output=True, timeout=7).returncode
+
+            def expect_visits(*expected):
+                # The opener can acknowledge a running browser before the
+                # fixture process has recorded the navigation.
+                visited = self.home / "visited"
+                deadline = time.monotonic() + 5
+                while True:
+                    data = visited.read_text() if visited.exists() else ""
+                    if data.count("\n") >= len(expected) or time.monotonic() >= deadline:
+                        self.assertEqual(data.splitlines(), list(expected))
+                        return
+                    self.assertIsNone(service.poll())
+                    time.sleep(.02)
+
+            try:
+                deadline = time.monotonic() + 5
+                while not (runtime / "account-browser.sock").exists():
+                    self.assertIsNone(service.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                url = "https://claude.com/cai/oauth/authorize?state=one&redirect_uri=http%3A%2F%2Flocalhost%3A1234%2Fcallback"
+                self.assertEqual(send(url), 0)
+                expect_visits(url)
+                self.assertEqual(send(url), 0)
+                manual = "https://claude.com/cai/oauth/authorize?state=one&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"
+                self.assertEqual(subprocess.run([*command, "--account-id", FIRST, "--stdin"], input=manual.encode(),
+                                                env=env, capture_output=True, timeout=7).returncode, 0)
+                expect_visits(url, manual)
+                self.assertEqual(send("--resume-login", FIRST), 1)
+                self.assertEqual(send("--resume-login"), 0)
+                self.assertEqual(send("--finish-login"), 0)
+                self.assertEqual(send("--resume-login"), 1)
+                expect_visits(url, manual, url)
+            finally:
+                service.terminate()
+                service.wait(8)
+            self.assertFalse((runtime / "account-browser.sock").exists())
+
+    def test_interactive_opener_preserves_project_file_handling(self):
+        opener = runpy.run_path(str(source.with_name("desktop-auth-browser.py")))
+        with patch.object(os, "execv", side_effect=SystemExit) as execute:
+            with self.assertRaises(SystemExit):
+                opener["account_opener"]([FIRST, "/project/example.txt"])
+            execute.assert_called_once_with("/usr/local/bin/xdg-open", ["/usr/local/bin/xdg-open", "/project/example.txt"])
+
+    def test_interactive_login_requests_only_the_matching_display_when_closed(self):
+        opener = runpy.run_path(str(source.with_name("desktop-auth-browser.py")))
+        fn = opener["account_opener"]
+        url = "https://claude.ai/oauth/authorize?state=private"
+        from unittest.mock import Mock
+        wake = Mock(return_value=True)
+        send = Mock(return_value=0)
+        with patch.dict(fn.__globals__, {"request_workbench": wake, "send_account_address": send}), \
+                patch.object(Path, "exists", side_effect=[False, False, True]):
+            self.assertEqual(fn([FIRST, url]), 0)
+        wake.assert_called_once_with("--account-id", FIRST, "--account-browser")
+        send.assert_called_once_with(Path("/run/desktop-" + FIRST + "/account-browser.sock"), url, "")
 
     def install_usage_fixture(self):
         cli = self.home / ".local/bin/claude"
@@ -751,7 +1034,7 @@ else:
         self.assertEqual(first["quota"]["five_hour"]["resets_at"], 0)
         # A passive redraw doesn't refresh either age. A completed control
         # query refreshes only the window actually returned by the CLI.
-        path = self.home / ".local/share/cage/claude-accounts/default/quota.json"
+        path = self.home / ".local/share/workbench/claude-accounts/default/quota.json"
         stored = json.loads(path.read_text())
         old = int(time.time()) - 300
         stored["observed_at"] = stored["five_hour"]["observed_at"] = stored["seven_day"]["observed_at"] = old
@@ -815,6 +1098,9 @@ class SharedPluginsMcpAndMemoryTests(unittest.TestCase):
         fixture = patch.dict(os.environ, self.env, clear=True)
         fixture.start()
         self.addCleanup(fixture.stop)
+        previous_cwd = os.getcwd()
+        os.chdir(self.home)
+        self.addCleanup(os.chdir, previous_cwd)
         self.common = self.home / ".claude"
         (self.common / "plugins").mkdir(parents=True)
 
@@ -894,7 +1180,7 @@ class SharedPluginsMcpAndMemoryTests(unittest.TestCase):
             self.assertTrue((plugins / name).is_symlink())
         self.assertTrue((self.common / "plugins/cache/official/review/1.0.0/plugin.md").exists())
         # The redundant copy of an already shared version is kept, not deleted.
-        kept = list((self.home / ".local/share/cage/claude-shared/backups" / FIRST / "plugins").rglob(".in_use"))
+        kept = list((self.home / ".local/share/workbench/claude-shared/backups" / FIRST / "plugins").rglob(".in_use"))
         self.assertEqual([path.read_text() for path in kept], ["account copy"])
         common_installed = self.read(self.common / "plugins/installed_plugins.json")["plugins"]
         self.assertEqual(common_installed["review@official"][0]["installPath"], str(self.common / "plugins/cache/official/review/1.0.0"))
@@ -903,16 +1189,15 @@ class SharedPluginsMcpAndMemoryTests(unittest.TestCase):
         second, other = self.profile(SECOND)
         self.share(SECOND)
         installed = self.read(other / "plugins/installed_plugins.json")["plugins"]
-        # A new registry uses the alias the runtime gives the CLI for this
-        # profile, exactly as the CLI itself would record it.
+        # A new registry uses the neutral profile path (or its runtime alias if
+        # an outer path happens to contain the product name).
         with patch.object(helper.tempfile, "tempdir", str(self.home)):
-            alias, real = helper.plugin_root_forms(other)
-        self.assertEqual(real, str(other / "plugins") + os.sep)
-        self.assertNotIn("cage", alias)
-        self.assertEqual(installed["review@official"][0]["installPath"], alias + "cache/official/review/1.0.0")
+            preferred = helper.plugin_root_forms(other)[0]
+        self.assertNotIn("cage", preferred.lower())
+        self.assertEqual(installed["review@official"][0]["installPath"], preferred + "cache/official/review/1.0.0")
         self.assertTrue((other / "plugins/cache/official/review/1.0.0/plugin.md").exists())
         known = self.read(other / "plugins/known_marketplaces.json")
-        self.assertEqual(known["official"]["installLocation"], alias + "marketplaces/official")
+        self.assertEqual(known["official"]["installLocation"], preferred + "marketplaces/official")
         # A registry written in the real spelling keeps it.
         first_installed = self.read(plugins / "installed_plugins.json")["plugins"]
         self.assertEqual(first_installed["lint@team"][0]["installPath"], str(plugins / "cache/team/lint/1.0.0"))
@@ -1034,7 +1319,7 @@ class SharedPluginsMcpAndMemoryTests(unittest.TestCase):
         self.share(FIRST)
         self.assertTrue((config / "CLAUDE.md").is_symlink())
         self.assertEqual((other / "CLAUDE.md").read_text(), "v2 from first")
-        backups = list((self.home / ".local/share/cage/claude-shared/backups/common").glob("CLAUDE.md-*"))
+        backups = list((self.home / ".local/share/workbench/claude-shared/backups/common").glob("CLAUDE.md-*"))
         self.assertEqual([path.read_text() for path in backups], ["v1"])
         # Both sides changed: nothing is chosen and the launch reports it.
         (other / "CLAUDE.md").unlink(); (other / "CLAUDE.md").write_text("second's edit")
@@ -1092,7 +1377,7 @@ class SharedPluginsMcpAndMemoryTests(unittest.TestCase):
         self.assertNotIn("lint@team", self.read(self.common / "plugins/installed_plugins.json")["plugins"])
 
     def test_backups_prune_by_creation_time_and_always_keep_the_newest(self):
-        backups = self.home / ".local/share/cage/claude-shared/backups" / FIRST
+        backups = self.home / ".local/share/workbench/claude-shared/backups" / FIRST
         backups.mkdir(parents=True)
         now = 1_800_000_000.0
         ns = lambda seconds: int(seconds * 1e9)
@@ -1682,14 +1967,14 @@ class SharedPluginsMcpAndMemoryTests(unittest.TestCase):
         # The rebuilt registry uses this account's own spelling of the plugins folder.
         self.assertTrue(self.read(config / "plugins/installed_plugins.json")["plugins"]["lint@team"][0]["installPath"]
                         .startswith(tuple(helper.plugin_root_forms(config))))
-        kept = list((self.home / ".local/share/cage/claude-shared/backups" / FIRST / "plugins").glob("installed_plugins.json.corrupt-*"))
+        kept = list((self.home / ".local/share/workbench/claude-shared/backups" / FIRST / "plugins").glob("installed_plugins.json.corrupt-*"))
         self.assertEqual([path.read_text() for path in kept], ["{ broken"])
         self.assertEqual(sorted(self.read(self.common / "plugins/installed_plugins.json")["plugins"]), ["lint@team"])
         # The shared one, too, is rebuilt from the account.
         (self.common / "plugins/installed_plugins.json").write_text("[]")
         self.share(FIRST)
         self.assertEqual(sorted(self.read(self.common / "plugins/installed_plugins.json")["plugins"]), ["lint@team"])
-        self.assertTrue(list((self.home / ".local/share/cage/claude-shared/backups/common/plugins").glob("installed_plugins.json.corrupt-*")))
+        self.assertTrue(list((self.home / ".local/share/workbench/claude-shared/backups/common/plugins").glob("installed_plugins.json.corrupt-*")))
 
     def test_old_pending_records_without_digest_claim_only_values_equal_to_the_shared_ones(self):
         self.write(self.common / "settings.json", {"language": "zh", "theme": "dark", "model": "sonnet"})
@@ -1748,7 +2033,7 @@ class SharedPluginsMcpAndMemoryTests(unittest.TestCase):
                          "- [Same](same.md) — both\n- [B](b.md) — shared\n- [A](a.md) — account\n"
                          f"- [Same]({renamed[0].name}) — both\n")
         # Both originals are kept in the backups.
-        backups = self.home / ".local/share/cage/claude-shared/backups"
+        backups = self.home / ".local/share/workbench/claude-shared/backups"
         self.assertEqual([(path / "same.md").read_text() for path in (backups / FIRST / "projects" / key).glob("memory-*")], ["account version"])
         self.assertEqual([path.read_text() for path in (backups / "common/projects" / key / "memory").glob("MEMORY.md-*")],
                          ["- [Same](same.md) — both\n- [B](b.md) — shared"])
@@ -1875,6 +2160,34 @@ class SharedPluginsMcpAndMemoryTests(unittest.TestCase):
         self.write(self.common / "settings.json", {})
         self.share(FIRST)
         self.assertEqual(self.read(config / "settings.json"), {})
+
+    def test_legacy_cage_plugin_registry_migrates_to_neutral_path(self):
+        first, config = self.profile(FIRST)
+        plugins = config / "plugins"
+        (plugins / "marketplaces/team/.claude-plugin").mkdir(parents=True)
+        (plugins / "marketplaces/team/.claude-plugin/marketplace.json").write_text("example/team")
+        (plugins / "cache/team/lint/1.0.0").mkdir(parents=True)
+        (plugins / "cache/team/lint/1.0.0/plugin.md").write_text("lint1.0.0")
+        with patch.object(helper.tempfile, "tempdir", str(self.home)):
+            legacy_alias, legacy_real = helper.legacy_plugin_root_forms(config)
+        self.write(plugins / "known_marketplaces.json", {
+            "team": {"source": {"source": "github", "repo": "example/team"},
+                     "installLocation": legacy_real + "marketplaces/team", "lastUpdated": "2026-11-01T00:00:00.000Z"}
+        })
+        self.write(plugins / "installed_plugins.json", {
+            "version": 2,
+            "plugins": {"lint@team": [{"scope": "user", "installPath": legacy_alias + "cache/team/lint/1.0.0", "version": "1.0.0"}]}
+        })
+        self.share(FIRST)
+        common_installed = self.read(self.common / "plugins/installed_plugins.json")["plugins"]
+        self.assertEqual(common_installed["lint@team"][0]["installPath"], str(self.common / "plugins/cache/team/lint/1.0.0"))
+        # Next account syncs cleanly and no legacy cage path remains.
+        second, other = self.profile(SECOND)
+        self.share(SECOND)
+        other_installed = self.read(other / "plugins/installed_plugins.json")["plugins"]
+        self.assertNotIn("cage", other_installed["lint@team"][0]["installPath"].lower())
+        self.assertTrue(Path(other_installed["lint@team"][0]["installPath"]).joinpath("plugin.md").exists())
+
 
 def numpy_base36(value):
     digits = ""

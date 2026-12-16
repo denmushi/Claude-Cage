@@ -2,12 +2,14 @@ package proxyimport
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 func writeConfig(t *testing.T, root, name, data string) {
@@ -239,6 +241,83 @@ func TestLocationsUsePlatformDataRoots(t *testing.T) {
 		if loc.Client == "Clash Verge" && loc.Directory != filepath.Join("/custom/config", "clash-verge") {
 			t.Fatal(loc)
 		}
+	}
+}
+
+func TestScanWindowsClashMiProfiles(t *testing.T) {
+	const index = `{"current_id":%q,"profiles":[
+  {"id":"1.yaml","remark":"机场 A","url":"https://sub.example/a?token=private-sub-token"},
+  {"id":"2.yaml","remark":"","url":""},
+  {"id":"..\\secret.yaml","remark":"escape"},
+  {"id":"../secret.yaml","remark":"escape"},
+  {"id":"setting.json","remark":"settings"},
+  {"id":"missing.yaml","remark":"missing"}]}`
+	scan := func(t *testing.T, current string) map[string]Config {
+		t.Helper()
+		data := t.TempDir()
+		root := filepath.Join(data, "clashmi", "clashmi")
+		writeConfig(t, root, "profiles.json", fmt.Sprintf(index, current))
+		writeConfig(t, root, "profiles/1.yaml", testNode)
+		writeConfig(t, root, "profiles/2.yaml", testNode)
+		writeConfig(t, root, "secret.yaml", testNode)
+		writeConfig(t, root, "setting.json", `{"proxies":[{"name":"not a profile","type":"socks5","server":"node.example.com","port":1080}]}`)
+		entries := Scan(Locations("windows", t.TempDir(), data, ""), []byte("session"))
+		got := map[string]Config{}
+		for _, e := range entries {
+			if e.Client != "Clash Mi" || e.Error != "" || e.Nodes != 1 {
+				t.Fatalf("unexpected Clash Mi entry: %s", mustJSON(t, entries))
+			}
+			got[e.Name] = e
+		}
+		if len(entries) != 2 || !got["机场 A"].Refreshable || got["机场 A"].URL != "https://sub.example/a?token=private-sub-token" || got["已保存的配置"].Refreshable {
+			t.Fatalf("expected the two profiles inside profiles/: %s", mustJSON(t, entries))
+		}
+		view := mustJSON(t, entries)
+		for _, secret := range []string{"private-sub-token", root} {
+			if strings.Contains(view, secret) {
+				t.Fatalf("display metadata leaked %q", secret)
+			}
+		}
+		return got
+	}
+	for _, test := range []struct{ name, current, want string }{
+		{"current id", "2.yaml", "已保存的配置"},
+		{"no current id", "", "机场 A"},
+		{"unknown id", "9.yaml", "机场 A"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for name, e := range scan(t, test.current) {
+				if e.Current != (name == test.want) {
+					t.Fatalf("%s current=%v, want current %q", name, e.Current, test.want)
+				}
+			}
+		})
+	}
+	for _, platform := range []string{"windows", "darwin", "linux"} {
+		found := false
+		for _, loc := range Locations(platform, "/home/person", "", "") {
+			if loc.Client == "Clash Mi" {
+				found = loc.Layout == ClashMi && loc.Directory == filepath.Join("/home/person", "AppData", "Roaming", "clashmi", "clashmi")
+			}
+		}
+		if found != (platform == "windows") {
+			t.Fatal("Clash Mi location on", platform, found)
+		}
+	}
+}
+
+func TestScanClashMiIncludesCurrentBeyondScanLimit(t *testing.T) {
+	root := t.TempDir()
+	var profiles []string
+	for i := 1; i <= 65; i++ {
+		filename := fmt.Sprintf("%d.yaml", i)
+		profiles = append(profiles, fmt.Sprintf(`{"id":%q,"remark":%q}`, filename, filename))
+		writeConfig(t, root, filepath.Join("profiles", filename), testNode)
+	}
+	writeConfig(t, root, "profiles.json", `{"current_id":"65.yaml","profiles":[`+strings.Join(profiles, ",")+`]}`)
+	configs := Scan([]Location{{Client: "Clash Mi", Directory: root, Layout: ClashMi}}, []byte("session"))
+	if len(configs) != 64 || !configs[0].Current || configs[0].Name != "65.yaml" || configs[0].Nodes != 1 {
+		t.Fatalf("expected the current profile among 64 scanned entries, got %s", mustJSON(t, configs))
 	}
 }
 
@@ -899,4 +978,144 @@ func TestScanAbsoluteProviderPaths(t *testing.T) {
 			t.Fatalf("provider cache read through escaping link: %s", mustJSON(t, c))
 		}
 	})
+}
+
+func TestPlainScanKeepsCurrentConfigsWithinLimit(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 40; i++ {
+		writeConfig(t, root, fmt.Sprintf("A%02d.yaml", i), testNode)
+	}
+	current := []string{"config.json", "config.yaml", "gui-config.json"}
+	if runtime.GOOS == "windows" {
+		current = []string{"Config.YAML", "Gui-Config.JSON", "config.json"}
+	}
+	for _, name := range current {
+		writeConfig(t, root, name, testNode)
+	}
+	got := Scan([]Location{{Client: "Clash", Directory: root, Layout: Plain}}, []byte("test"))
+	if len(got) != 32 {
+		t.Fatalf("got %d entries; want 32", len(got))
+	}
+	for i, c := range got {
+		want := ""
+		if i < len(current) {
+			want = current[i]
+		} else {
+			want = fmt.Sprintf("A%02d.yaml", i-len(current))
+		}
+		if c.Name != want || c.Current != (i < len(current)) || c.Nodes != 1 || c.Error != "" {
+			t.Fatalf("entry %d: name=%q current=%t nodes=%d error=%q, want %q", i, c.Name, c.Current, c.Nodes, c.Error, want)
+		}
+	}
+}
+
+// #1599: 飞鸟加速 keeps nodes in clash/config.yaml. The sibling clashExtra
+// directory is a second core, and its config.yaml is a runtime copy.
+func TestScanFeiNiaoOnMacOS(t *testing.T) {
+	home := t.TempDir()
+	base := filepath.Join(home, "Library", "Application Support", "com.fnjs.clash")
+	writeConfig(t, filepath.Join(base, "clash"), "config.yaml", `proxies:
+  - {name: Example, type: vless, server: proxy.example, port: 443, uid: fixture-user-id}
+`)
+	writeConfig(t, base, "config.yaml", `proxies:
+  - {name: Parent, type: ss, server: parent.example, port: 443, cipher: aes-128-gcm, password: parent-secret}
+`)
+	writeConfig(t, filepath.Join(base, "clashExtra"), "config.yaml", `proxies:
+  - {name: Extra, type: ss, server: extra.example, port: 443, cipher: aes-128-gcm, password: extra-secret}
+`)
+	wantDir := filepath.Join(home, "Library", "Application Support", "com.fnjs.clash", "clash")
+	var dirs []string
+	for _, loc := range Locations("darwin", home, "", "") {
+		if loc.Client == "飞鸟加速" {
+			if loc.Layout != Plain {
+				t.Fatalf("layout = %v", loc.Layout)
+			}
+			dirs = append(dirs, loc.Directory)
+		}
+	}
+	if strings.Join(dirs, "|") != wantDir {
+		t.Fatalf("directories = %q, want %q", dirs, wantDir)
+	}
+	for _, platform := range []string{"linux", "windows"} {
+		for _, loc := range Locations(platform, home, "", "") {
+			if loc.Client == "飞鸟加速" {
+				t.Fatalf("%s offers 飞鸟加速: %+v", platform, loc)
+			}
+		}
+	}
+	entries := Scan(Locations("darwin", home, "", ""), []byte("key"))
+	if len(entries) != 1 || entries[0].Client != "飞鸟加速" || entries[0].Name != "config.yaml" || !entries[0].Current || entries[0].Nodes != 1 || entries[0].Error != "" {
+		t.Fatalf("飞鸟加速 config: %s", mustJSON(t, entries))
+	}
+	view := mustJSON(t, entries)
+	for _, secret := range []string{"fixture-user-id", "parent-secret", "extra-secret", "extra.example", "parent.example"} {
+		if strings.Contains(view, secret) {
+			t.Fatalf("display metadata leaked %s", secret)
+		}
+	}
+	for _, secret := range []string{"extra.example", "extra-secret", "parent.example", "parent-secret"} {
+		if strings.Contains(string(entries[0].Data), secret) {
+			t.Fatal("imported a config outside clash/")
+		}
+	}
+	nodes, err := managedproxy.Parse(entries[0].Data, "feiniao")
+	if err != nil || len(nodes) != 1 || nodes[0].Type != "vless" || nodes[0].Config["uuid"] != "fixture-user-id" || nodes[0].Config["uid"] != nil {
+		t.Fatalf("discovered node was not normalized: %v %+v", err, nodes)
+	}
+}
+
+func TestMacVortexSharedCacheNotice(t *testing.T) {
+	home := t.TempDir()
+	locs := Locations("darwin", home, "", "")
+	key := []byte("test")
+	if got := Scan(locs, key); len(got) != 0 {
+		t.Fatalf("unexpected initial entries: %d", len(got))
+	}
+	dir := filepath.Join(home, ".config", "com.vortex.helper")
+	for _, content := range []string{"fixture-private-token", testNode} {
+		writeConfig(t, dir, "config.yaml", content)
+		got := Scan(locs, key)
+		if len(got) != 1 || !got[0].MigrationGuide || got[0].Error == "" || got[0].Nodes != 0 || len(got[0].Data) != 0 || got[0].Refreshable || strings.Contains(mustJSON(t, got), "fixture-private-token") {
+			t.Fatalf("unexpected notice: %s", mustJSON(t, got))
+		}
+	}
+	if got := Scan(Locations("windows", home, "", ""), key); len(got) != 0 {
+		t.Fatal("macOS cache reported on Windows")
+	}
+}
+
+func TestLocalClashJSONSurrogatePairsInConfigAndCache(t *testing.T) {
+	root := t.TempDir()
+	writeConfig(t, root, "cache.yaml", `{"payload":[{"name":"\ud83e\uddea B","type":"http","server":"b.example","port":443}]}`)
+	data := []byte(`{"proxies":[{"name":"\ud83e\uddea A","type":"http","server":"a.example","port":443}],"proxy-providers":{"p":{"path":"cache.yaml"}}}`)
+	out, warning, err := nodeData(root, "", data)
+	if err != nil || warning != "" {
+		t.Fatal(warning, err)
+	}
+	nodes, err := managedproxy.Parse(out, "test")
+	if err != nil || len(nodes) != 2 || nodes[0].Name != "🧪 A" || nodes[1].Name != "🧪 B" {
+		t.Fatalf("unexpected imported nodes %v, %v", nodes, err)
+	}
+}
+
+func TestScanClashInlineProviderNameOverride(t *testing.T) {
+	root := t.TempDir()
+	writeConfig(t, root, "clash-verge.yaml", `proxy-providers:
+  sg:
+    type: inline
+    override: {additional-prefix: "SG | "}
+    payload: [{name: node, type: http, server: sg.example, port: 443}]
+  filtered:
+    type: inline
+    exclude-filter: blocked
+    payload: [{name: blocked, type: http, server: test.example, port: 80}]
+`)
+	configs := Scan([]Location{{"Clash Verge Rev", root, Verge, ""}}, []byte("session"))
+	if len(configs) != 1 || configs[0].Nodes != 1 || configs[0].Skipped != 1 {
+		t.Fatalf("unexpected preview: %s", mustJSON(t, configs))
+	}
+	nodes, err := managedproxy.Parse(configs[0].Data, "test")
+	if err != nil || len(nodes) != 1 || nodes[0].Name != "SG | node" {
+		t.Fatalf("unexpected nodes %v, %v", nodes, err)
+	}
 }

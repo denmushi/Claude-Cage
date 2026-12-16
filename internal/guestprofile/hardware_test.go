@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 func TestAudioCatalogAndGeneratedDevice(t *testing.T) {
@@ -69,7 +71,12 @@ func TestLegacyProfileWithoutNewFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
+	// Records are written private to the user; on Windows a plain
+	// os.WriteFile inherits access that Load rightly refuses.
 	if err = os.WriteFile(filepath.Join(dir, Filename), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = host.ProtectFile(filepath.Join(dir, Filename)); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := Load(dir)

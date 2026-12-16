@@ -4,6 +4,9 @@ cd "$(dirname "$0")/.."
 [[ -f /.dockerenv && $(id -u) == 0 ]] || { echo 'Run this destructive package test as root in a disposable Docker container.' >&2; exit 2; }
 [[ $# == 1 && -f "$1" ]] || { echo 'Usage: test-linux-install.sh /path/to/Cage-linux-amd64.deb' >&2; exit 2; }
 package=$(realpath "$1")
+# Ubuntu 22.04 aptdaemon requires this field even when apt accepts the package.
+installed_size=$(dpkg-deb -f "$package" Installed-Size)
+[[ "$installed_size" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: package Installed-Size is not a positive integer: '$installed_size'" >&2; exit 1; }
 test_user=cage-package-test
 id "$test_user" >/dev/null 2>&1 || useradd -m -s /bin/bash "$test_user"
 test_home=$(getent passwd "$test_user" | cut -d: -f6)

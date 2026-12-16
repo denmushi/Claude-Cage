@@ -1,6 +1,22 @@
 export const systemUIFont =
-  '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif';
-export const systemCodeFont = '"SF Mono", Menlo, Consolas, monospace';
+  '-apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+export const systemCodeFont =
+  '"SF Mono", Menlo, "Cascadia Mono", Consolas, "PingFang SC", "Microsoft YaHei UI", monospace';
+export function appearanceSurface({ isMac = false, opaqueWindows = false, fontSmoothing = false } = {}) {
+  // Only macOS hosts a native translucent backdrop (NSVisualEffectView) and
+  // expects -webkit-font-smoothing: antialiased. Windows WebView2 and Linux
+  // GTK3/WebKitGTK render on opaque surfaces where sidebar backdrop-filter
+  // and grayscale font smoothing degrade subpixel text clarity.
+  return {
+    translucent: Boolean(isMac && !opaqueWindows),
+    fontSmoothing: Boolean(isMac && fontSmoothing),
+  };
+}
+export function uiFontSuggestionsForPlatform({ isWindows = false, isLinux = false } = {}) {
+  if (isWindows) return ["Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Arial"];
+  if (isLinux) return ["system-ui", "Noto Sans CJK SC", "Ubuntu", "Cantarell", "DejaVu Sans"];
+  return ["system-ui", "PingFang SC", "Helvetica Neue", "Arial"];
+}
 import { presets } from "./appearance-presets.mjs";
 export {
   presets,

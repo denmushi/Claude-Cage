@@ -59,7 +59,98 @@ function Start-Fixture([string]$Executable, [string]$Profile, [string[]]$Argumen
     foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
     return [Diagnostics.Process]::Start($start)
 }
+function Open-RegistrationKey([System.Security.AccessControl.RegistryRights]$Rights, [switch]$Writable) {
+    # SetAccessControl rejects a key opened without ReadWriteSubTree, even when
+    # the access mask includes ChangePermissions. Do not also request SetValue:
+    # the deny rule below must still leave this handle open for unlock.
+    $check = if ($Writable) { [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree } else { [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(
+        'Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCage', $check, $Rights)
+    if ($null -eq $key) { throw 'The fixture uninstall key is missing.' }
+    return $key
+}
+function Lock-RegistrationValues {
+    $rights = [System.Security.AccessControl.RegistryRights]::ReadPermissions -bor [System.Security.AccessControl.RegistryRights]::ChangePermissions
+    $key = Open-RegistrationKey $rights -Writable
+    try {
+        $acl = $key.GetAccessControl()
+        $rule = [System.Security.AccessControl.RegistryAccessRule]::new(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
+            [System.Security.AccessControl.RegistryRights]::SetValue,
+            [System.Security.AccessControl.InheritanceFlags]::None,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Deny)
+        $acl.AddAccessRule($rule)
+        $key.SetAccessControl($acl)
+    } finally { $key.Dispose() }
+}
+function Unlock-RegistrationValues {
+    if (!(Test-Path -LiteralPath $registration)) { return }
+    $rights = [System.Security.AccessControl.RegistryRights]::ReadPermissions -bor [System.Security.AccessControl.RegistryRights]::ChangePermissions
+    $key = Open-RegistrationKey $rights -Writable
+    try {
+        $acl = $key.GetAccessControl()
+        $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        foreach ($rule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+            if ($rule.AccessControlType -eq 'Deny' -and $rule.IdentityReference -eq $user) {
+                [void]$acl.RemoveAccessRule($rule)
+            }
+        }
+        $key.SetAccessControl($acl)
+    } finally { $key.Dispose() }
+}
+function Run-Uninstaller([string]$Uninstaller) {
+    $start = [Diagnostics.ProcessStartInfo]::new($Uninstaller)
+    $start.UseShellExecute = $false
+    $start.Arguments = '/S'
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        Check ($process.WaitForExit(120000)) 'Uninstall timed out.'
+        Check ($process.ExitCode -eq 0) "Uninstall exited $($process.ExitCode)."
+    } finally { $process.Dispose() }
+}
+function Assert-PreservedData([hashtable]$Personal, [string]$Profile, [string]$Target) {
+    Check ((Get-Content -LiteralPath (Join-Path $Target 'my-project/work.txt') -Raw) -eq 'original project') 'Update, reinstall, or uninstall lost the project file.'
+    Check ((Get-Content -LiteralPath (Join-Path $Target 'CageData/state/persistent.img') -Raw) -eq 'existing-disk') 'Persistent data in the installation directory changed.'
+    Check ((Get-Item -LiteralPath (Join-Path $Target 'linked-project')).LinkType -eq 'Junction') 'The project junction was replaced.'
+    Check ((Get-Content -LiteralPath (Join-Path $Target 'linked-project/file.txt') -Raw) -eq 'outside-project') 'The project junction target changed.'
+    foreach ($entry in $Personal.GetEnumerator()) {
+        Check ((Get-Content -LiteralPath (Join-Path $Profile $entry.Key) -Raw) -eq $entry.Value) "Personal data changed: $($entry.Key)"
+    }
+}
+function Wait-InstallationIdle {
+    # NSIS may still hold Global\Cage.Installation after the launching process
+    # has exited, while its copied uninstaller finishes.
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    do {
+        $mutex = $null
+        try {
+            $mutex = [Threading.Mutex]::OpenExisting('Global\Cage.Installation')
+        } catch [Threading.WaitHandleCannotBeOpenedException] {
+            return
+        } finally {
+            if ($mutex) { $mutex.Dispose() }
+        }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'The installation lock was still held.'
+}
+function Run-LegacyUpdate([string]$Installer, [string]$Target, [string]$Diagnostic) {
+    Wait-InstallationIdle
+    # An already installed helper only sends /S /UPDATE. It does not pass the
+    # registration switch, and it treats every non-zero installer exit as rollback.
+    $start = [Diagnostics.ProcessStartInfo]::new($Installer)
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = $root
+    $start.Arguments = '/S /UPDATE /DIAGNOSTICS="' + $Diagnostic + '" /D=' + $Target
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        Check ($process.WaitForExit(180000)) 'The legacy update installer timed out.'
+        Check ($process.ExitCode -eq 0) "An older helper would roll back exit $($process.ExitCode)."
+    } finally { $process.Dispose() }
+}
 function Run-Installer([string]$Installer, [string]$Target, [string]$Diagnostic) {
+    Wait-InstallationIdle
     $start = [Diagnostics.ProcessStartInfo]::new($Installer)
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $root
@@ -121,8 +212,9 @@ try {
     Write-Host 'Building signed old and new fixture packages.'
     $old = Build-Package '0.1.7'
     $new = Build-Package '0.1.8'
-    foreach ($mode in @('success','cli-success','cli-active','installer-failure','startup-failure','signature-failure','digest-failure')) {
-        $success = $mode -in @('success','cli-success')
+    foreach ($mode in @('success','cli-success','cli-active','installer-failure','startup-failure','signature-failure','digest-failure','registration-incomplete','legacy-registration')) {
+        $success = $mode -in @('success','cli-success','registration-incomplete','legacy-registration')
+        $lockedRegistration = $false
         Write-Host "Running Windows update transaction: $mode"
         $scenario = Join-Path $root $mode
         $target = Join-Path $scenario 'installed application'
@@ -148,6 +240,17 @@ try {
                 'credentials/private.txt' = 'existing-login'; 'config.json' = 'existing-config'
             }
             foreach ($entry in $personal.GetEnumerator()) { Write-Text (Join-Path $profile $entry.Key) $entry.Value }
+            if ($mode -eq 'success') {
+                # A historical installer removed its stage after a failed rollback
+                # finalization. The installed updater must recover before handoff.
+                $staleStage = Join-Path $scenario 'cancelled-upgrade'
+                Copy-Item -LiteralPath $target -Destination $staleStage -Recurse
+                $staleReceipt = $target + '.cage-installation.json'
+                $fileHelper = Join-Path $repository 'packaging/windows/installation-files.ps1'
+                Run-Tool 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',$fileHelper,'-Operation','prepare','-Source',$target,'-Target',$staleStage,'-Backup',(Join-Path $scenario 'unused-backup'),'-Receipt',$staleReceipt,'-KeepInPlace','CageData')
+                $staleHash = (Get-FileHash -LiteralPath $staleReceipt).Hash
+                Remove-Item -LiteralPath $staleStage -Recurse -Force
+            }
             Write-Text (Join-Path $target 'my-project/work.txt') 'original project'
             Write-Text (Join-Path $target 'CageData/state/persistent.img') 'existing-disk'
             Write-Text (Join-Path $scenario 'outside-project/file.txt') 'outside-project'
@@ -159,6 +262,39 @@ try {
                 # CageData stays in place, so the open disk must not block it (#108).
                 $disk = [IO.File]::Open((Join-Path $target 'CageData/state/persistent.img'), 'Open', 'Read', 'Read')
             }
+            if ($mode -in @('registration-incomplete','legacy-registration')) {
+                # The uninstall value can still be read. SetValue is denied, which
+                # is the update form of a read-only HKCU uninstall key.
+                Lock-RegistrationValues
+                $lockedRegistration = $true
+                $readable = Open-RegistrationKey ([System.Security.AccessControl.RegistryRights]::ReadKey)
+                try { Check ($readable.GetValue('InstallLocation') -eq $target) 'The read-only uninstall key hid InstallLocation.' }
+                finally { $readable.Dispose() }
+                $writable = $null
+                $denied = $false
+                try {
+                    $writable = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCage', $true)
+                    if ($null -eq $writable) { throw 'The uninstall key disappeared.' }
+                    $writable.SetValue('CageRegistrationProbe', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+                } catch [System.UnauthorizedAccessException] {
+                    $denied = $true
+                } catch [System.Security.SecurityException] {
+                    # RegOpenKeyEx maps a denied SetValue to "Requested registry access is not allowed."
+                    $denied = $true
+                } finally {
+                    if ($writable) { $writable.Dispose() }
+                }
+                Check $denied 'The uninstall key still accepted a value write.'
+            }
+            if ($mode -eq 'legacy-registration') {
+                Run-LegacyUpdate $new.setup $target $updateDiagnostic
+                $legacyReport = Read-InstallerDiagnostic $updateDiagnostic
+                Check ($legacyReport.phase -eq 'registering_installation' -and $legacyReport.status -eq 'failed') 'An older helper did not keep the failed registration diagnostic.'
+                Check ($legacyReport.helperExit -like 'install_location*') "Legacy update did not name InstallLocation: $($legacyReport.helperExit)"
+                Unlock-RegistrationValues
+                $lockedRegistration = $false
+                $rejected = $false
+            } else {
             if ($mode -eq 'installer-failure') {
                 $holder = Start-Fixture (Join-Path $old.app 'Cage.exe') $profile @('--hold-directory', $target)
                 $null = Wait-File (Join-Path $profile 'held.json')
@@ -194,13 +330,20 @@ try {
                 if ($helper) { Check ($helper.WaitForExit(180000)) 'The updater helper did not exit.' }
                 $result = Wait-File (Join-Path $profile 'updates/last-result.json')
                 Check ([bool]$result.success -eq $success) "Unexpected installation result: $($result.message)"
-                $expectedInstallerStatus = if ($mode -eq 'installer-failure') { 'failed' } else { 'success' }
+                $expectedInstallerStatus = if ($mode -in @('installer-failure','registration-incomplete')) { 'failed' } else { 'success' }
                 Check ((Read-InstallerDiagnostic $updateDiagnostic).status -eq $expectedInstallerStatus) "The update installer did not record $expectedInstallerStatus."
                 Check ($finished.exit -eq $(if ($success) { 0 } else { 1 })) 'The helper result and transaction return value disagreed.'
                 if ($helper) { Check ($helper.ExitCode -eq $finished.exit) "The helper process exit ($($helper.ExitCode)) disagreed with the transaction result ($($finished.exit))." }
             }
+            }
             if ($success) {
-                $null = Wait-File (Join-Path $profile 'active.json')
+                if ($mode -eq 'success') {
+                    $archived = @(Get-ChildItem -LiteralPath $scenario -Filter 'installed application.cage-installation.json.*.bak')
+                    Check ($archived.Count -eq 1 -and (Get-FileHash -LiteralPath $archived[0].FullName).Hash -eq $staleHash) 'Automatic update failed to archive the original stranded receipt.'
+                }
+                if ($mode -ne 'legacy-registration') {
+                    $null = Wait-File (Join-Path $profile 'active.json')
+                }
                 if ($mode -eq 'cli-success') {
                     $handoff = Wait-File (Join-Path $profile 'cli-handoff.json')
                     Check ($handoff.confirmed -and $handoff.waited) 'The installer ran before the confirmed terminal caller released its installed executable.'
@@ -219,8 +362,36 @@ try {
             Check ((Get-Item -LiteralPath (Join-Path $target 'linked-project')).LinkType -eq 'Junction') 'Update or rollback replaced the project junction.'
             Check ((Get-Content -LiteralPath (Join-Path $target 'linked-project/file.txt') -Raw) -eq 'outside-project') 'The project junction target changed.'
             foreach ($entry in $personal.GetEnumerator()) { Check ((Get-Content -LiteralPath (Join-Path $profile $entry.Key) -Raw) -eq $entry.Value) "Personal data changed: $($entry.Key)" }
+            if ($mode -eq 'registration-incomplete') {
+                $registrationReport = Read-InstallerDiagnostic $updateDiagnostic
+                Check ($registrationReport.phase -eq 'registering_installation') 'A read-only uninstall key was reported as a completed update.'
+                Check ($registrationReport.helperExit -like 'install_location*') "Registration failure did not name InstallLocation: $($registrationReport.helperExit)"
+                Check ($registrationReport.helperExit -notlike '*terminal_path*') "PATH registration failed as well: $($registrationReport.helperExit)"
+                Check ($result.message -like '*注册未完成*') 'The updater did not report that registration remained incomplete.'
+                if ($disk) { $disk.Dispose(); $disk = $null }
+                Write-Text (Join-Path $profile 'release.json') '{}'
+                $candidate = Get-Content -LiteralPath (Join-Path $profile 'candidate.json') -Raw | ConvertFrom-Json
+                $running = Get-Process -Id $candidate.pid -ErrorAction SilentlyContinue
+                if ($running) {
+                    try { Check ($running.WaitForExit(30000)) 'The updated fixture kept running after release.' }
+                    finally { $running.Dispose() }
+                }
+                Unlock-RegistrationValues
+                $lockedRegistration = $false
+                $reinstallDiagnostic = Join-Path $profile 'reinstall-installer.json'
+                Run-Installer $new.setup $target $reinstallDiagnostic
+                Check ((Read-InstallerDiagnostic $reinstallDiagnostic).status -eq 'success') 'Reinstall after a read-only uninstall key did not record success.'
+                Assert-PreservedData $personal $profile $target
+                Run-Uninstaller (Join-Path $target 'Uninstall.exe')
+                $deadline = [DateTime]::UtcNow.AddSeconds(120)
+                while ((Test-Path -LiteralPath (Join-Path $target 'Cage.exe')) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+                Check (!(Test-Path -LiteralPath (Join-Path $target 'Cage.exe'))) 'Uninstall left the updated program in place.'
+                Assert-PreservedData $personal $profile $target
+            }
             Check (!(Test-Path -LiteralPath ($target + '.cage-installation.json'))) 'A completed failure left a blocking recovery receipt.'
-            Check (@(Get-ChildItem -LiteralPath (Join-Path $profile 'updates') -Directory -Filter 'previous-*').Count -eq 0) 'A finished transaction retained an unnecessary program backup.'
+            if ($mode -ne 'legacy-registration') {
+                Check (@(Get-ChildItem -LiteralPath (Join-Path $profile 'updates') -Directory -Filter 'previous-*').Count -eq 0) 'A finished transaction retained an unnecessary program backup.'
+            }
             if ($mode -eq 'installer-failure') {
                 Check (!(Test-Path -LiteralPath (Join-Path $profile 'handoff-0.1.8.json'))) 'An untouched original was treated as an installed candidate.'
                 Check (@(Get-ChildItem -LiteralPath $scenario -Directory -Filter '*.restore-*').Count -eq 0) 'Installer rejection created an unnecessary rollback tree.'
@@ -244,6 +415,7 @@ try {
             Write-Host "Windows installer diagnostics ($mode): $($diagnostics | ConvertTo-Json -Depth 6 -Compress)"
             throw
         } finally {
+            if ($lockedRegistration) { Unlock-RegistrationValues }
             if ($disk) { $disk.Dispose() }
             Write-Text (Join-Path $profile 'release.json') '{}'
             foreach ($owned in @($parent, $helper, $holder)) {

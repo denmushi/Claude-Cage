@@ -12,6 +12,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 func normalizeShell(raw string) (string, error) {
@@ -300,6 +303,52 @@ func runWindowsPythonProbe(ctx context.Context, program string, prefix []string,
 // application has no console for it to share.
 func hideWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+}
+
+// An unnamed accounting job follows descendants even after an intermediate
+// shell exits. Allow explicit breakaway, impose no resource limits and never
+// terminate members on close. Children created before assignment may be missed.
+func observeCommandGroup(shell *os.Process) func() bool {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return nil
+	}
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK
+	_, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
+	if err != nil {
+		windows.CloseHandle(job)
+		return nil
+	}
+	var assigned bool
+	err = shell.WithHandle(func(handle uintptr) {
+		assigned = windows.AssignProcessToJobObject(job, windows.Handle(handle)) == nil
+	})
+	if err != nil || !assigned {
+		windows.CloseHandle(job)
+		return nil
+	}
+	return func() bool {
+		defer windows.CloseHandle(job)
+		// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (no names or command lines).
+		var accounting struct {
+			Times                                                            [4]int64
+			PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses uint32
+		}
+		active := func() bool {
+			err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
+				uintptr(unsafe.Pointer(&accounting)), uint32(unsafe.Sizeof(accounting)), nil)
+			return err == nil && accounting.ActiveProcesses > 0
+		}
+		if !active() {
+			return false
+		}
+		// The console host can briefly outlive a finished shell. Recheck the
+		// same job once without inspecting or terminating any of its members.
+		time.Sleep(25 * time.Millisecond)
+		return active()
+	}
 }
 
 func killTree(cmd *exec.Cmd) {

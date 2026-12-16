@@ -76,8 +76,10 @@ try {
   assert.equal(await hint.isVisible(), false, "Pointer exit must not revive dismissed focus state");
   await button.focus();
   assert.equal(await hint.isVisible(), false, "Script focus after a click must keep the hint hidden");
-  await page.keyboard.press("Tab");
-  await page.keyboard.press("Shift+Tab");
+  // macOS WebKit uses Option+Tab to include buttons in keyboard navigation.
+  const tab = process.platform === "darwin" && process.env.CAGE_TEST_BROWSER === "webkit" ? "Alt+Tab" : "Tab";
+  await page.keyboard.press(tab);
+  await page.keyboard.press("Shift+" + tab);
   assert.equal(await button.evaluate(el => document.activeElement === el), true);
   assert.equal(await hint.isVisible(), true, "Keyboard focus must still reveal the hint after dismissal");
   await page.keyboard.press("Escape");

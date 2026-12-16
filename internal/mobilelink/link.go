@@ -17,9 +17,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/relay"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
 	"github.com/gorilla/websocket"
-	"github.com/sylvinus/agent-vm/internal/relay"
-	"github.com/sylvinus/agent-vm/internal/remotelink"
 	"golang.org/x/net/http2"
 )
 
@@ -53,6 +53,10 @@ type retryableError struct{ error }
 // ErrNoInvitation covers offline, occupied, and unknown pairings equally.
 var ErrNoInvitation = errors.New("no available room for the saved device")
 
+// ErrRoomGone means the relay retired a room before the WebSocket upgrade.
+// No peer authentication or application request has started.
+var ErrRoomGone = retryableError{errors.New("relay room is no longer available")}
+
 func Retryable(err error) bool {
 	var transient retryableError
 	return errors.As(err, &transient)
@@ -72,10 +76,10 @@ func relayNetworkError(ctx context.Context, err error) error {
 	return retryableError{errors.New("could not connect to relay")}
 }
 
-func relayHTTPError(status int, missingIsTransient bool) error {
+func relayHTTPError(status int) error {
 	err := fmt.Errorf("relay returned HTTP %d", status)
 	if status == http.StatusConflict || status == http.StatusTooManyRequests || status == http.StatusRequestTimeout ||
-		status >= 500 || (missingIsTransient && status == http.StatusNotFound) {
+		status >= 500 {
 		return retryableError{err}
 	}
 	return err
@@ -115,7 +119,7 @@ func relayRequest(ctx context.Context, base, method, path, token string, payload
 		if path == "/v1/invitation" && res.StatusCode == http.StatusNotFound {
 			return nil, ErrNoInvitation
 		}
-		return nil, relayHTTPError(res.StatusCode, path == "/v1/invitation")
+		return nil, relayHTTPError(res.StatusCode)
 	}
 	return limited(res.Body, 4096)
 }
@@ -195,7 +199,10 @@ func join(ctx context.Context, base, roomID, role, token string) (*websocket.Con
 	if err != nil {
 		if res != nil {
 			res.Body.Close()
-			return nil, relayHTTPError(res.StatusCode, true)
+			if res.StatusCode == http.StatusNotFound {
+				return nil, ErrRoomGone
+			}
+			return nil, relayHTTPError(res.StatusCode)
 		}
 		return nil, relayNetworkError(ctx, err)
 	}

@@ -95,6 +95,20 @@ func legacyIPv4(host string) netip.Addr {
 	return netip.AddrFrom4(raw)
 }
 
+// Enforce the local-address restriction on every declared server, even
+// the inactive top-level address of a WireGuard node with peers.
+func (local *localServers) containsNode(top string, servers []string) bool {
+	if local.contains(top) {
+		return true
+	}
+	for _, server := range servers {
+		if server != top && local.contains(server) {
+			return true
+		}
+	}
+	return false
+}
+
 // BlockedNodes also covers imported dialer dependencies. Retain the original
 // records and IDs so that a user can inspect and replace their saved routes.
 func (s Store) BlockedNodes() map[string]string {
@@ -103,9 +117,14 @@ func (s Store) BlockedNodes() map[string]string {
 	dependents := map[string][]string{}
 	var queue []string
 	for _, src := range s.Sources {
+		for id, relay := range src.Relays {
+			for _, member := range relay.NodeIDs {
+				dependents[member] = append(dependents[member], id)
+			}
+		}
 		for _, n := range src.Nodes {
-			server, _ := n.Config["server"].(string)
-			if local.contains(server) {
+			top, _ := n.Config["server"].(string)
+			if local.containsNode(top, nodeServers(n.Config)) {
 				blocked[n.ID] = ErrLocalProxyNode.Error()
 				queue = append(queue, n.ID)
 			}

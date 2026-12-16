@@ -24,7 +24,7 @@ function hasNewPairing(baseline, list) {
   return false;
 }
 
-export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm }) {
+export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm, onOpenWakeSettings }) {
   const tr = useTranslation();
   const [custom, setCustom] = useState(Boolean(relay));
   const [token, setToken] = useState("");
@@ -33,6 +33,7 @@ export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm }) {
   const [loaded, setLoaded] = useState(false);
   const [maxDevices, setMaxDevices] = useState(8);
   const [power, setPower] = useState(null);
+  const [wakeMode, setWakeMode] = useState("");
   const [mobileAccessBlocked, setMobileAccessBlocked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -52,6 +53,7 @@ export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm }) {
         if (typeof state.max_devices === "number" && state.max_devices > 0) {
           setMaxDevices(state.max_devices);
         }
+        setWakeMode(state.keep_awake_mode || "");
         setPower(nextDevices.length > 0 ? state.keep_awake ?? null : null);
         setMobileAccessBlocked(Boolean(state.mobile_access_blocked));
         if (code && hasNewPairing(pairBaseline.current, nextDevices)) {
@@ -187,7 +189,11 @@ export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm }) {
             {tr("打开手机 Cage，选择「连接电脑」，用「扫码连接」扫描二维码，或选择「使用配对码」粘贴电脑上复制的配对码。")}
           </p>
         )}
-        {paired && power?.active && <p className="note">{tr("远程待机已请求主机保持运行，屏幕可正常熄灭。移除配对或结束后台服务后恢复原系统休眠策略。")}</p>}
+        {paired && power?.active && <p className="note">{tr("已配对手机正在让主机保持唤醒，屏幕可正常熄灭。")}</p>}
+        {paired && wakeMode === "activity" && <p className="note">{tr("手机配对")} · {tr("仅在 Agent 工作时")}</p>}
+        {paired && wakeMode && onOpenWakeSettings && <button type="button" className="text-button" onClick={onOpenWakeSettings}>
+          {tr("Agent 工作时保持唤醒")} · {tr("环境与恢复")}
+        </button>}
         {paired && power?.error && <p role="alert">{tr("主机防休眠未生效：")}{tr(power.error)}</p>}
         {code && (
           <div className="remote-pair-code">
@@ -256,6 +262,9 @@ export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm }) {
             <h4>{tr("中继服务")}</h4>
             <p className="field-help">
               {tr("通过中继连接手机与电脑，可使用官方或自建服务。")}
+            </p>
+            <p className="field-help">
+              {tr("生成配对码时，电脑会经本机网络连接所选中继；中继能看到连接地址、时间和流量大小，电脑与手机之间的内容经过加密。")}
             </p>
           </div>
           <div

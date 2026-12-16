@@ -20,6 +20,7 @@ func macInspection(goarch string, hv uint32, probeErr error) Inspection {
 		return r
 	}
 	if probeErr != nil {
+		r.Undetermined = true
 		target := "macOS 系统虚拟化"
 		if goarch == "amd64" {
 			target = "Intel Mac 硬件虚拟化"

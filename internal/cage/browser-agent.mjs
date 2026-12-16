@@ -5,13 +5,15 @@ const runFile = promisify(execFile);
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, constants } from "node:fs";
 import { open } from "node:fs/promises";
 import http from "node:http";
-import { auditBrowser } from "./browser-audit.mjs";
+import { auditBrowser, classifyAuditFailure, waitUntilTabOpenSettles } from "./browser-audit.mjs";
+import { browserLauncher, separateBrowserGroup, stopFailedBrowser } from "./browser-launch.mjs";
+import { saveHomepage } from "./browser-homepage.mjs";
 import { BrowserVault } from "./browser-vault.mjs";
-import { LoginBrowser, formatCDPDiagnostic, isClaudeSignIn } from "./browser-login.mjs";
+import { LoginBrowser, formatCDPDiagnostic, isClaudeSignIn, magicLinkPage, verificationStatus } from "./browser-login.mjs";
 import { PrivateBrowser } from "./browser-private.mjs";
 import { browserCookies, AccountLoginCookies } from "./browser-cookies.mjs";
 import { BrowserExtensions, extensionUploadLimit } from "./browser-extensions.mjs";
-import { BrowserHistory } from "./browser-history.mjs";
+import { BrowserHistory, navigationEntry } from "./browser-history.mjs";
 import { BrowserClipboard } from "./browser-clipboard.mjs";
 import { BrowserVisibility, rememberOpener, targetAfterClose } from "./browser-visibility.mjs";
 import { BrowserWheel, createActivitySignal, createPointerProbe } from "./browser-wheel.mjs";
@@ -22,7 +24,7 @@ import { UploadManager, uploadLimit } from "./browser-uploads.mjs";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 
 const config = JSON.parse(
-  readFileSync("/etc/claude-cage/browser-control.json", "utf8"),
+  readFileSync("/etc/workbench/browser-control.json", "utf8"),
 );
 const displayScale = config.display_scale === 1.5 ? 1.5 : 2;
 const themeFile = "/home/cage-browser/theme.json";
@@ -32,7 +34,7 @@ try {
   if (saved === "light" || saved === "dark") browserTheme = saved;
 } catch {}
 // Started before Chromium, which then opens at this density.
-const displaySettings = createDisplaySettings({ file: "/home/cage-browser/.cache/cage-display/xsettings.conf", initial: displayScale, initialTheme: browserTheme });
+const displaySettings = createDisplaySettings({ file: "/home/cage-browser/.cache/display/xsettings.conf", initial: displayScale, initialTheme: browserTheme });
 process.on("exit", () => displaySettings.close());
 const selectionFile = "/home/cage-browser/workbench-state.json";
 const homepageFile = "/home/cage-browser/homepage.json";
@@ -46,7 +48,7 @@ try {
 } catch {}
 function rememberSelection() {
   const tab = targets.get(activeId);
-  if (tab && !tab.login && !tab.incognito && !tab.routeScoped)
+  if (tab && !tab.login && !tab.incognito && !tab.routeScoped && !magicLinkPage(tab.url))
     try {
       writeFileSync(selectionFile, JSON.stringify({ url: tab.url }), {
         mode: 0o600,
@@ -55,7 +57,8 @@ function rememberSelection() {
 }
 const downloadPath = "/home/cage-browser/Downloads";
 mkdirSync(downloadPath, { recursive: true });
-const browserBinary = "/usr/bin/chromium";
+const launchBrowser = browserLauncher();
+const startup = new AbortController();
 const splitDirectory = "/usr/local/lib/cage-split";
 const extensionId = createHash("sha256").update(splitDirectory).digest("hex").slice(0, 32)
   .replace(/./g, c => String.fromCharCode(97 + parseInt(c, 16)));
@@ -63,7 +66,7 @@ const splitURL = `chrome-extension://${extensionId}/control.html`;
 const settingsURL = `chrome-extension://${extensionId}/settings.html`;
 const extensionRepairURL = "chrome://extensions/?cage-browser-controller";
 const isSettingsTab = tab => tab.url === settingsURL || tab.url.startsWith(settingsURL + "#");
-const publicURL = tab => isSettingsTab(tab) ? "cage://settings" + new URL(tab.url).hash : tab.url;
+const publicURL = tab => isSettingsTab(tab) ? "cage://settings" + new URL(tab.url).hash : magicLinkPage(tab.url) || tab.url;
 let splitView = null, splitSession, splitTarget, splitOpening, resizeTimer;
 const favicons = new Map(), faviconRequests = new Map(), documents = new Map();
 
@@ -92,14 +95,13 @@ const flags = [
   "--disable-session-crashed-bubble",
   "--window-size=1440,900",
   ...(displaySettings.available ? [] : [`--force-device-scale-factor=${displayScale}`]),
-  `--lang=${process.env.CAGE_LANGUAGE || "en-US"}`,
-  `--accept-lang=${process.env.CAGE_LANGUAGE || "en-US"}`,
+  // The languages offered to websites come from the profile preferences
+  // written before this service starts.
+  `--lang=${process.env.BROWSER_LANG || "en-US"}`,
 ];
 const freshProfile = !existsSync("/home/cage-browser/profile/Default/Sessions");
 if (freshProfile) flags.push("about:blank");
-const chrome = spawn(browserBinary, flags, {
-  stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
-});
+let chrome;
 let sequence = 0,
   buffer = Buffer.alloc(0),
   activeId = "",
@@ -124,7 +126,7 @@ const isNativeNewTab = url => /^chrome:\/\/(newtab|new-tab-page|new-tab-page-thi
 // Developer tools share the window with the page they inspect, or cover it.
 const inspectors = new Set();
 const pointerProbe = createPointerProbe();
-const displayActivity = createActivitySignal({ path: "/home/cage-browser/.cache/cage-display/activity.sock" });
+const displayActivity = createActivitySignal({ path: "/home/cage-browser/.cache/display/activity.sock" });
 process.on("exit", () => { pointerProbe.close(); displayActivity.close(); });
 // A scrolled distance goes to the one page that fills the window. Two panes,
 // developer tools and a hidden window keep the wheel steps of the display.
@@ -194,15 +196,16 @@ const downloads = new DownloadManager({
   save: async (id, name) => {
     let output;
     try {
-      output = (await runFile("/usr/bin/sudo", ["/usr/local/bin/cage-save-download", id, name], { maxBuffer: 16384 })).stdout;
+      output = (await runFile("/usr/bin/sudo", ["/usr/local/libexec/save-download", id, name], { maxBuffer: 16384 })).stdout;
     } catch (error) {
       output = error.stdout || '{"ok":false,"error":"下载保存未完成，请检查共享目录后重试。"}';
     }
     return JSON.parse(output);
   },
 });
-const uploadDirectory = "/home/cage-browser/.cage-uploads";
+const uploadDirectory = "/home/cage-browser/.uploads";
 rmSync(uploadDirectory, { recursive: true, force: true });
+rmSync("/home/cage-browser/.cage-uploads", { recursive: true, force: true });
 const uploadSessions = new Map();
 const uploads = new UploadManager({ directory: uploadDirectory, cdp, changed: () => broadcastState() });
 function cdp(method, params = {}, sessionId, timeout = 4500) {
@@ -273,7 +276,7 @@ async function auditCDP(method, params, ...args) {
     complete();
   }
 }
-chrome.stdio[4].on("data", (chunk) => {
+function receiveCDP(chunk) {
   buffer = Buffer.concat([buffer, chunk]);
   let end;
   while ((end = buffer.indexOf(0)) >= 0) {
@@ -285,6 +288,7 @@ chrome.stdio[4].on("data", (chunk) => {
     } catch {
       continue;
     }
+    if (!event || typeof event !== "object") continue;
     if (event.id) {
       const call = pending.get(event.id);
       if (!call) continue;
@@ -299,16 +303,16 @@ chrome.stdio[4].on("data", (chunk) => {
     const p = event.params || {};
     browserClipboard.event(event);
     if (event.sessionId === splitSession && event.method === "Runtime.bindingCalled" &&
-        p.name === "cageFaviconChanged") refreshFavicon(p.payload);
+        p.name === "paneFaviconChanged") refreshFavicon(p.payload);
     if (event.sessionId === splitSession && event.method === "Runtime.bindingCalled" &&
-        p.name === "cagePaneActivated" && splitView &&
+        p.name === "paneActivated" && splitView &&
         [splitView.left, splitView.right].includes(p.payload) && p.payload !== activeId) {
       activeId = p.payload;
       rememberSelection();
       broadcastState(true);
     }
     if (event.sessionId === splitSession && event.method === "Runtime.bindingCalled" &&
-        p.name === "cagePaneSeparated" && splitView && [splitView.left, splitView.right].includes(p.payload)) {
+        p.name === "paneSeparated" && splitView && [splitView.left, splitView.right].includes(p.payload)) {
       splitView = null;
       broadcastState();
     }
@@ -377,7 +381,7 @@ chrome.stdio[4].on("data", (chunk) => {
     if (uploadTab && event.method === "Page.frameNavigated" && !p.frame?.parentId)
       uploads.cancelTab(uploadTab);
   }
-});
+}
 // systemd restarts the controller after an unexpected error. Record its kind
 // and source line only: error messages can carry page addresses.
 const fatal = kind => error => {
@@ -387,23 +391,49 @@ const fatal = kind => error => {
 };
 process.on("uncaughtException", fatal("uncaught exception"));
 process.on("unhandledRejection", fatal("unhandled rejection"));
-chrome.on("exit", (code, signal) => {
-  // Record only how Chromium ended; never page addresses or contents.
-  if (!shuttingDown) console.error(`Chromium exited unexpectedly: code=${code} signal=${signal}`);
-  ready = false;
-  for (const p of pending.values()) {
-    clearTimeout(p.timer);
-    p.reject(new Error("Browser stopped"));
-  }
-  pending.clear();
-  process.exit(shuttingDown ? 0 : 1);
-});
-for (const channel of chrome.stdio.slice(3))
-  channel.on("error", (error) => {
-    if (shuttingDown) return;
-    console.error(`Chromium control pipe failed: ${error?.code || error?.name || "unknown"}`);
-    process.exit(1);
+async function startDesktop(browserBinary) {
+  const detached = separateBrowserGroup(browserBinary);
+  const child = chrome = spawn(browserBinary, flags, {
+    stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"], detached,
   });
+  let starting = true;
+  const disconnected = diagnostic => {
+    if (chrome !== child) return;
+    ready = false;
+    for (const p of pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error("Browser stopped"));
+    }
+    pending.clear();
+    if (starting) return;
+    if (!shuttingDown) console.error(diagnostic);
+    process.exit(shuttingDown ? 0 : 1);
+  };
+  const abort = () => disconnected();
+  startup.signal.addEventListener("abort", abort, { once: true });
+  child.on("error", error => disconnected(`Chromium process failed: ${error.code}`));
+  child.once("exit", (code, signal) => disconnected(`Chromium exited unexpectedly: code=${code} signal=${signal}`));
+  try {
+    if (!child.pid) throw new Error("Chromium could not start");
+    for (const channel of child.stdio.slice(3))
+      channel.on("error", error => disconnected(`Chromium control pipe failed: ${error.code || error.name}`));
+    child.stdio[4].on("data", receiveCDP);
+    // After startup let Chromium finish flushing its profile before exiting.
+    child.stdio[4].once("end", () => { if (starting) disconnected(); });
+    // Keep the cold-start allowance separate from ordinary command timeouts.
+    const version = await cdp("Browser.getVersion", {}, undefined, 30000);
+    if (!version?.protocolVersion || !version.product) throw new Error("Invalid browser handshake");
+    starting = false;
+  } catch (error) {
+    chrome = undefined;
+    child.stdio[4]?.off("data", receiveCDP);
+    buffer = Buffer.alloc(0);
+    await stopFailedBrowser(child, detached);
+    throw error;
+  } finally {
+    startup.signal.removeEventListener("abort", abort);
+  }
+}
 async function applyTabColorScheme(sessionId) {
   await cdp("Emulation.setEmulatedMedia", {
     features: [{ name: "prefers-color-scheme", value: browserTheme }],
@@ -439,8 +469,7 @@ function scheduleSplitMeasure() {
         const [metrics, history] = await Promise.all([
           cdp("Page.getLayoutMetrics", {}, sid), cdp("Page.getNavigationHistory", {}, sid),
         ]);
-        return { width: metrics.cssLayoutViewport.clientWidth, back: history.currentIndex > 0,
-          forward: history.currentIndex < history.entries.length - 1 };
+        return { width: metrics.cssLayoutViewport.clientWidth, ...navigationState(history) };
       }));
       if (pair !== splitView) return;
       const fraction = pages[0].width / (pages[0].width + pages[1].width);
@@ -482,12 +511,12 @@ async function openSplitController() {
   try {
     const { sessionId } = await cdp("Target.attachToTarget", { targetId, flatten: true });
     await cdp("Runtime.enable", {}, sessionId);
-    await cdp("Runtime.addBinding", { name: "cagePaneActivated" }, sessionId);
-    await cdp("Runtime.addBinding", { name: "cagePaneSeparated" }, sessionId);
-    await cdp("Runtime.addBinding", { name: "cageFaviconChanged" }, sessionId);
+    await cdp("Runtime.addBinding", { name: "paneActivated" }, sessionId);
+    await cdp("Runtime.addBinding", { name: "paneSeparated" }, sessionId);
+    await cdp("Runtime.addBinding", { name: "paneFaviconChanged" }, sessionId);
     const loaded = await cdp("Runtime.evaluate", { awaitPromise: true, returnByValue: true,
       expression: `new Promise(resolve => {
-        const ready = () => resolve(typeof setCageSplit === "function");
+        const ready = () => resolve(typeof setSplitPanes === "function");
         document.readyState !== "complete" ? addEventListener("DOMContentLoaded", ready, { once: true }) : ready();
       })` }, sessionId);
     if (!loaded.result.value) throw new Error("Split controller unavailable");
@@ -506,7 +535,7 @@ function refreshFavicon(id) {
   const request = {};
   faviconRequests.set(id, request);
   void cdp("Runtime.evaluate", {
-    expression: `readCageFavicon(${JSON.stringify(id)})`, awaitPromise: true, returnByValue: true,
+    expression: `readPaneFavicon(${JSON.stringify(id)})`, awaitPromise: true, returnByValue: true,
   }, splitSession).then(({ result }) => {
     if (faviconRequests.get(id) !== request) return;
     const icon = result.value;
@@ -531,7 +560,7 @@ async function setSplit({ left, right, id }) {
     throw new Error("设置页请在单个浏览器窗格内使用");
   const sid = await splitController();
   const result = await cdp("Runtime.evaluate", { awaitPromise: true, returnByValue: true,
-    expression: `setCageSplit(${JSON.stringify(left || "")}, ${JSON.stringify(right || "")})`,
+    expression: `setSplitPanes(${JSON.stringify(left || "")}, ${JSON.stringify(right || "")})`,
   }, sid);
   splitView = null;
   if (result.exceptionDetails) {
@@ -562,6 +591,9 @@ async function activate(id, focus = false) {
     await cdp("Target.activateTarget", { targetId: id }).catch(() => {});
   }
   await session(id);
+  // A download popup can close during session attachment. Its opener is
+  // still active, or targetDestroyed has already selected a live tab.
+  if (!targets.has(id)) throw new Error("Tab no longer exists");
   activeId = id;
   void refreshNavigation();
   rememberSelection();
@@ -661,7 +693,7 @@ async function editor(workspace = config.workspace, reload = false) {
   return newTab(editorURL);
 }
 async function restartEditor(workspace) {
-  await runFile("/usr/bin/sudo", ["/usr/bin/systemctl", "restart", "cage-editor.service"], { timeout: 18000, maxBuffer: 4096 });
+  await runFile("/usr/bin/sudo", ["/usr/bin/systemctl", "restart", "code-editor.service"], { timeout: 18000, maxBuffer: 4096 });
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     try {
@@ -683,6 +715,9 @@ async function tabState() {
   await refreshNavigation();
   return publicState();
 }
+function navigationState(history) {
+  return { back: !!navigationEntry(history, -1), forward: !!navigationEntry(history, 1) };
+}
 async function refreshNavigation() {
   const id = activeId, sequence = ++navigationSequence;
   if (!targets.has(id)) return;
@@ -690,11 +725,7 @@ async function refreshNavigation() {
     const history = await cdp("Page.getNavigationHistory", {}, await session(id));
     // A slow response for an earlier navigation must not replace newer state.
     if (id !== activeId || sequence !== navigationSequence || !targets.has(id)) return;
-    navigation = {
-      id,
-      back: history.currentIndex > 0,
-      forward: history.currentIndex < history.entries.length - 1,
-    };
+    navigation = { id, ...navigationState(history) };
     broadcastState();
   } catch {
     // Keep the last confirmed state while the browser is temporarily unavailable.
@@ -702,7 +733,7 @@ async function refreshNavigation() {
 }
 function displayTitle(tab) {
   if (isSettingsTab(tab)) return "设置";
-  if (tab.login) return "账号授权";
+  if (tab.login || magicLinkPage(tab.url)) return "账号授权";
   if (tab.url === "about:blank") return "新标签页";
   const title = tab.title;
   if (
@@ -730,6 +761,8 @@ function publicState() {
       id: t.targetId,
       incognito: Boolean(t.incognito),
       login: Boolean(t.login),
+      emailVerification: t.emailVerification || Boolean(magicLinkPage(t.url)) || undefined,
+      resumeAuthorization: t.resumeAuthorization || undefined,
       title: displayTitle(t),
       url: publicURL(t),
       document: documents.get(t.targetId) || "",
@@ -762,7 +795,7 @@ async function resizeDisplay(width, height, density) {
   )
     throw new Error("Invalid display size");
   const result = { ok: true, ...(displaySettings.available ? { scale: displaySettings.set(scale) } : {}) };
-  const name = `cage-${width}x${height}`;
+  const name = `mode-${width}x${height}`;
   if (displaySize === name) {
     // A viewer attaching at an unchanged size still restores the full rate.
     // A display that restarted no longer has this mode and is set up again,
@@ -796,7 +829,7 @@ async function resizeDisplay(width, height, density) {
   }
   await runFile("/usr/bin/xrandr", ["--output", "VNC-0", "--mode", name]);
   displaySize = name;
-  for (const old of stdout.matchAll(/^\s+(cage-\d+x\d+)/gm))
+  for (const old of stdout.matchAll(/^\s+((?:mode|cage)-\d+x\d+)/gm))
     if (old[1] !== name) {
       await runFile("/usr/bin/xrandr", ["--delmode", "VNC-0", old[1]]).catch(
         () => {},
@@ -817,7 +850,7 @@ function pasteImage(png) {
   const data = Buffer.from(png, "base64");
   if (!data.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) throw new Error("Invalid PNG");
   return new Promise((resolve, reject) => {
-    const child = spawn("/usr/local/bin/cage-image-input", ["paste"], {
+    const child = spawn("/usr/local/libexec/image-input", ["paste"], {
       stdio: ["pipe", "ignore", "ignore"], timeout: 15000,
     });
     child.on("error", reject);
@@ -908,18 +941,46 @@ const server = http.createServer(async (req, res) => {
     if (["/phone-browser/open", "/phone-browser/action", "/phone-browser/frame", "/phone-browser/close", "/phone-browser/history"].includes(req.url)) {
       // Load only for a phone operation, keeping desktop startup independent.
       const { PhoneBrowser } = await import("./browser-phone.mjs");
-      phoneBrowser ??= new PhoneBrowser({ binary: browserBinary });
+      phoneBrowser ??= new PhoneBrowser({ launchBrowser });
+      const op = req.url.slice("/phone-browser/".length);
+      const controller = op === "open" ? new AbortController() : null;
+      const cancel = () => controller.abort();
+      if (controller) {
+        if (res.destroyed) return;
+        res.once("close", cancel);
+      }
       try {
-        const op = req.url.slice("/phone-browser/".length);
-        res.end(JSON.stringify(op === "history" ? await phoneBrowser.history(input) : await phoneBrowser.run(op, input)));
+        res.end(JSON.stringify(op === "history" ? await phoneBrowser.history(input) : await phoneBrowser.run(op, input, controller?.signal)));
       } catch (error) {
         res.writeHead([403, 409, 410, 503].includes(error.status) ? error.status : 400);
         res.end(JSON.stringify({ error: error.message }));
-      }
+      } finally { res.off("close", cancel); }
       return;
     }
     if (req.url === "/desktop-focus") {
       broadcastState(false, true);
+      res.end('{"ok":true}');
+      return;
+    }
+    if (req.url === "/account-browser") {
+      // Only the display ID crosses the event stream. OAuth URLs stay local.
+      if (!/^[a-f0-9]{24}$/.test(input.account) || !events.size) {
+        res.writeHead(409);
+        res.end("{}");
+        return;
+      }
+      for (const stream of events) stream.write("event: account-browser\ndata: " + JSON.stringify({ id: input.account }) + "\n\n");
+      res.end('{"ok":true}');
+      return;
+    }
+    if (req.url === "/desktop-update") {
+      if (events.size === 0) {
+        res.writeHead(409);
+        res.end('{"error":"no workbench connected"}');
+        return;
+      }
+      const payload = "event: desktop-update\ndata: {}\n\n";
+      for (const stream of events) stream.write(payload);
       res.end('{"ok":true}');
       return;
     }
@@ -943,7 +1004,18 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.url === "/audit") {
-      if (typeof input.timezone !== "string" || input.timezone.length > 128) throw new Error("诊断时区无效");
+      if (typeof input?.timezone !== "string" || !input.timezone || input.timezone.length > 128)
+        throw new Error("诊断时区无效");
+      // Settings-only monitoring reads the profile. It does not need to run
+      // while a user tab is still being created; that race is what times the
+      // sample out and looks like a timezone failure.
+      if (input.network !== true) {
+        const stillOpening = await waitUntilTabOpenSettles(
+          () => openingTargets > 0,
+          (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        );
+        if (stillOpening) throw Object.assign(new Error("tab open"), { code: "browser_busy" });
+      }
       res.end(JSON.stringify(await auditBrowser(auditCDP, auditExclusions, input.network === true, input.timezone, input.device === true)));
       return;
     }
@@ -955,14 +1027,13 @@ const server = http.createServer(async (req, res) => {
       const accountHome = input.account && (input.url === "https://claude.ai" || input.url === "https://claude.ai/");
       if (req.url === "/login-open" || (req.url === "/new" && (input.route || accountHome || isClaudeSignIn(input.url)))) {
         const external = req.url === "/new" && !isClaudeSignIn(input.url);
-        const privateLogin = !external && !existsSync("/etc/claude-cage/login-browser-mode");
         openingTargets++;
         try {
           return await loginBrowser.open(input.login || randomUUID(), input.url, async tab => {
             targets.set(tab.targetId, loginBrowser.tab(tab));
             await activate(tab.targetId, true);
             return session(tab.targetId);
-          }, { private: privateLogin, route: input.route, account: input.account, external });
+          }, { private: false, route: input.route, account: input.account, external });
         } finally {
           openingTargets--;
         }
@@ -974,7 +1045,7 @@ const server = http.createServer(async (req, res) => {
       if (req.url === "/homepage") {
         const url = checkedURL(input.url);
         if (url === "about:blank") throw new Error("Homepage must be an HTTP(S) URL");
-        writeFileSync(homepageFile, JSON.stringify({ url }), { mode: 0o600 });
+        saveHomepage(homepageFile, url);
         homeURL = url;
         for (const tab of targets.values()) {
           if (tab.url === "about:blank" || isNativeNewTab(tab.url)) {
@@ -986,6 +1057,11 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.url === "/split") return setSplit(input);
       if (req.url === "/settings") return browserSettings(input.mode || "general");
+      if (req.url === "/login-status") {
+        const tab = targets.get(input.id);
+        if (!tab || !(tab.emailVerification || magicLinkPage(tab.url))) return {};
+        return verificationStatus(cdp, await session(input.id));
+      }
       if (req.url === "/info") {
         const { product, protocolVersion } = await cdp("Browser.getVersion");
         return { product, protocolVersion };
@@ -1105,6 +1181,10 @@ const server = http.createServer(async (req, res) => {
             await session(id),
           );
           break;
+        case "/resume-authorization":
+          if (!targets.get(input.id)?.resumeAuthorization) throw new Error("授权页面已关闭");
+          await loginBrowser.resumeAuthorization(input.id, session);
+          break;
         case "/reload":
           await cdp("Page.reload", {}, await session(id));
           break;
@@ -1112,7 +1192,7 @@ const server = http.createServer(async (req, res) => {
         case "/forward": {
           const sid = await session(id),
             h = await cdp("Page.getNavigationHistory", {}, sid),
-            entry = h.entries[h.currentIndex + (req.url === "/back" ? -1 : 1)];
+            entry = navigationEntry(h, req.url === "/back" ? -1 : 1);
           if (entry)
             await cdp(
               "Page.navigateToHistoryEntry",
@@ -1128,15 +1208,30 @@ const server = http.createServer(async (req, res) => {
     });
     res.end(JSON.stringify(result));
   } catch (error) {
+    if (req.url === "/homepage" && error.code === "ENOSPC") {
+      res.writeHead(507);
+      res.end(JSON.stringify({ code: "disk_full" }));
+      return;
+    }
+    // Readiness and body parsing can fail before the audit route is reached.
+    // Do not echo JSON parse errors: they may quote part of the request.
+    const failure = classifyAuditFailure(error);
+    if (req.url === "/audit" || (req.url === "/health" && !ready) || failure.code === "cdp_timeout") {
+      res.writeHead(failure.status);
+      res.end(JSON.stringify({ error: failure.error, stage: failure.stage, code: failure.code }));
+      return;
+    }
     res.writeHead(400);
     res.end(JSON.stringify({ error: error.message }));
   }
 });
+// The workbench keeps its connections for 30 seconds between requests and
+// each new one costs it an SSH session. Node's default of 5 seconds closed
+// them first, also in the middle of a request that had just been sent.
+server.keepAliveTimeout = 45000;
 server.listen(18500, "127.0.0.1");
 (async () => {
-  // A cold guest can spend several seconds initializing the sandbox and fonts.
-  // Keep ordinary commands bounded separately from this initial handshake.
-  await cdp("Browser.getVersion", {}, undefined, 30000);
+  await launchBrowser(startDesktop, startup.signal);
   await cdp("Target.setDiscoverTargets", { discover: true });
   const { targetInfos } = await cdp("Target.getTargets");
   for (const t of targetInfos) {
@@ -1161,11 +1256,13 @@ server.listen(18500, "127.0.0.1");
     await cdp("Page.navigate", { url: homeURL }, await session(activeId));
   ready = true;
 })().catch(error => {
+  if (shuttingDown) process.exit(0);
   console.error("Browser startup failed:", error.message);
   process.exit(1);
 });
 process.on("SIGTERM", () => {
   shuttingDown = true;
+  startup.abort();
   server.close();
   void phoneBrowser?.dispose();
   void loginBrowser.shutdown().finally(() => cdp("Browser.close")).catch(() => {});

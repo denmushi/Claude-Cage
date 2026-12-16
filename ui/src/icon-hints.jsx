@@ -16,6 +16,9 @@ export function IconHints() {
     let focused = null;
     let touchTimer;
     let longPressed = null;
+    // A control can stay under the pointer while its label changes, including
+    // when another window hides account names.
+    const labelObserver = new MutationObserver(dismiss);
 
     function candidate(node) {
       const element = node instanceof Element ? node.closest('button, a[href], [role="button"], [role="img"][aria-label], svg[aria-label]') : null;
@@ -33,12 +36,14 @@ export function IconHints() {
     }
 
     function hide() {
+      labelObserver.disconnect();
       if (current && savedTitle !== null && !current.hasAttribute("title")) current.setAttribute("title", savedTitle);
       if (current && temporaryLabel && current.getAttribute("aria-label") === savedTitle) current.removeAttribute("aria-label");
       current = null;
       savedTitle = null;
       temporaryLabel = false;
       hint.hidden = true;
+      hint.textContent = "";
     }
     function show(element) {
       if (!element?.isConnected) { hide(); return; }
@@ -51,6 +56,7 @@ export function IconHints() {
         if (!element.hasAttribute("aria-label")) { element.setAttribute("aria-label", savedTitle); temporaryLabel = true; }
         element.removeAttribute("title");
       }
+      labelObserver.observe(element, { attributeFilter: ["title", "aria-label"] });
       (element.closest("dialog[open]") || document.body).append(hint);
       hint.hidden = false;
       const box = element.getBoundingClientRect();

@@ -6,7 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 // SeedWindowsInstallerChoice imports an explicit installer selection without

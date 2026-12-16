@@ -23,7 +23,10 @@ internal static class WindowLayout
         else
         {
             var scale = Math.Min(work.Width * .85 / 1280, work.Height * .85 / 850);
-            width = (int)Math.Round(1280 * scale); height = (int)Math.Round(850 * scale);
+            var dpiWidth = Math.Min((int)Math.Round(work.Width * .94), (int)Math.Round(1280 * dpi / 96.0));
+            var dpiHeight = Math.Min((int)Math.Round(work.Height * .94), (int)Math.Round(850 * dpi / 96.0));
+            width = Math.Max((int)Math.Round(1280 * scale), dpiWidth);
+            height = Math.Max((int)Math.Round(850 * scale), dpiHeight);
             x = work.Left + (work.Width - width) / 2;
             y = work.Top + (work.Height - height) / 2;
         }

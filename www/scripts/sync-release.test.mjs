@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { releaseAssets, checksumFor, releaseMetadata, platformMetadata, resolvePlatforms, request, publicManifestRelease } from './sync-release.mjs';
 
@@ -225,6 +225,32 @@ test('unsigned Windows fallback retains its version and unsigned status', async 
   assert.equal(platforms.windows.unsigned, true);
 });
 
+test('website CLI syncs a complete tag from its public manifest when release history is rate limited', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cage-complete-tag-'));
+  const release = versionedFixture('0.2.5', [0, 1, 2, 3, 4]);
+  const manifest = sums(release);
+  const mock = join(directory, 'limited-fetch.mjs');
+  writeFileSync(mock, `
+    globalThis.fetch = async (url, options) => {
+      if (options.headers.Authorization) throw new Error('Unexpected credentials');
+      if (url.startsWith('https://api.github.com/')) {
+        return new Response('', { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
+      }
+      if (url.endsWith('/SHA256SUMS')) return new Response(${JSON.stringify(manifest)});
+      if (options.method === 'HEAD') return new Response(null, { headers: { 'content-length': '100' } });
+      throw new Error('Unexpected request: ' + url);
+    };
+  `);
+  try {
+    const output = join(directory, 'release.json');
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, fileURLToPath(new URL('./sync-release.mjs', import.meta.url)), '--tag', release.tag_name, '--output', output], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const metadata = JSON.parse(readFileSync(output, 'utf8'));
+    assert.deepEqual(metadata.platforms, platformMetadata(release, manifest));
+    assert.equal(Object.keys(metadata.platforms).length, 5);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('website CLI discovers paginated releases and pins fallbacks to the requested release or older', () => {
   const directory = mkdtempSync(join(tmpdir(), 'cage-platform-fallback-'));
   const latest = versionedFixture('0.3.0', [0]); latest.published_at = '2026-11-14T00:00:00Z';
@@ -251,7 +277,7 @@ test('website CLI discovers paginated releases and pins fallbacks to the request
   try {
     for (const tag of [undefined, latest.tag_name, older.tag_name]) {
       const output = join(directory, 'release.json');
-      const result = spawnSync(process.execPath, ['--import', mock, fileURLToPath(new URL('./sync-release.mjs', import.meta.url)), '--output', output, ...(tag ? ['--tag', tag] : [])], { encoding: 'utf8' });
+      const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, fileURLToPath(new URL('./sync-release.mjs', import.meta.url)), '--output', output, ...(tag ? ['--tag', tag] : [])], { encoding: 'utf8' });
       assert.equal(result.status, 0, result.stderr);
       const metadata = JSON.parse(readFileSync(output, 'utf8'));
       assert.equal(metadata.platforms.android.version, '0.2.0');
@@ -312,7 +338,7 @@ test('archive-directory downloads the verified Android APK through the shipped C
   `);
   try {
     const output = join(directory, 'release.json'), downloads = join(directory, 'downloads');
-    const result = spawnSync(process.execPath, ['--import', mock, fileURLToPath(new URL('./sync-release.mjs', import.meta.url)), '--tag', release.tag_name, '--output', output, '--archive-directory', downloads], { encoding: 'utf8' });
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, fileURLToPath(new URL('./sync-release.mjs', import.meta.url)), '--tag', release.tag_name, '--output', output, '--archive-directory', downloads], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     const apk = release.assets.at(-1);
     assert.deepEqual(readFileSync(join(downloads, apk.name)), Buffer.from(payloads[apk.browser_download_url], 'base64'));
@@ -345,7 +371,10 @@ test('same-version unsigned Windows uses the version release and preserves the s
   assert.ok(!releaseMetadata(release, sums(fixture())).windowsPreview);
 });
 
-test('macOS verification checks all owned archives without requiring other-platform source files', () => {
+test('macOS verification checks all owned archives without requiring other-platform source files', {
+  // This shell integration test uses a POSIX PATH and an executable codesign stub.
+  skip: process.platform === 'win32' && 'requires a POSIX shell environment',
+}, () => {
   const directory = mkdtempSync(join(tmpdir(), 'cage-release-check-'));
   const script = new URL('../../scripts/verify-macos-release.sh', import.meta.url);
   const nativeReached = join(directory, 'native-check-reached');
@@ -362,7 +391,9 @@ test('macOS verification checks all owned archives without requiring other-platf
     return spawnSync('bash', [fileURLToPath(script), directory], { encoding: 'utf8', env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, CAGE_TEST_NATIVE_MARKER: nativeReached } });
   };
   try {
-    assert.equal(run(valid + extra).status, 42, 'unrelated release assets blocked macOS checksum verification');
+    const checked = run(valid + extra);
+    assert.equal(checked.status, 42, checked.error?.message || checked.stderr ||
+      'unrelated release assets blocked macOS checksum verification');
     assert.ok(existsSync(nativeReached));
     const missingSource = valid.split('\n').filter(line => !line.includes(owned[1])).join('\n');
     for (const invalid of [extra, valid + valid, missingSource, valid.replace(/^[a-f0-9]{64}/, '0'.repeat(64))]) {

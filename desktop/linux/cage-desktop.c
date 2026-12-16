@@ -11,6 +11,7 @@
 #include <math.h>
 #include "native-input.h"
 #include "media-plugins.h"
+#include "shared-clipboard.h"
 
 #ifndef CAGE_VERSION
 #define CAGE_VERSION "development"
@@ -195,31 +196,48 @@ static gboolean command_timeout(gpointer data) {
     g_subprocess_force_exit(command->process);
     return G_SOURCE_REMOVE;
 }
+static void bootstrapped(JsonObject *object, const GError *error, gpointer data);
+#define DESKTOP_OUTPUT_ERROR (g_quark_from_static_string("desktop-output-error"))
+
+static GError *desktop_output_error(GSubprocess *process, gsize length) {
+    if (g_subprocess_get_if_signaled(process))
+        return g_error_new(DESKTOP_OUTPUT_ERROR, 0, "signal=%d", g_subprocess_get_term_sig(process));
+    int status = g_subprocess_get_exit_status(process);
+    if (status) return g_error_new(DESKTOP_OUTPUT_ERROR, 0, "exit=%d", status);
+    return g_error_new_literal(DESKTOP_OUTPUT_ERROR, 0, length ? "stdout=invalid-json" : "stdout=empty");
+}
 static void command_finished(GObject *source, GAsyncResult *result, gpointer data) {
     Command *command = data;
     GError *error = NULL;
-    char *output = NULL;
+    GBytes *bytes = NULL;
     JsonParser *parser = json_parser_new();
     JsonObject *object = NULL;
     if (command->deadline) g_source_remove(command->deadline);
     app.backend_commands--;
     if (clipboard_sends) g_ptr_array_remove(clipboard_sends, command);
-    if (g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result, &output, NULL, &error)) {
-        if (!output || strlen(output) > command->output_limit || !json_parser_load_from_data(parser, output, -1, NULL) ||
-            !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
-            g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Cage 后台未返回有效状态，请查看私有配置中的 logs/。");
-        } else {
+    if (g_subprocess_communicate_finish(G_SUBPROCESS(source), result, &bytes, NULL, &error)) {
+        gsize length = 0;
+        const char *output = bytes ? g_bytes_get_data(bytes, &length) : NULL;
+        if (length && length <= command->output_limit && g_utf8_validate(output, length, NULL) &&
+            json_parser_load_from_data(parser, output, length, NULL) && JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
             object = json_node_get_object(json_parser_get_root(parser));
-            if (!g_subprocess_get_successful(command->process)) {
-                const char *message = text_member(object, "message");
-                g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                    *message ? message : "Cage 后台操作失败，请查看 logs/。");
-            }
+
+        gboolean success = g_subprocess_get_successful(command->process);
+        const char *message = text_member(object, "message");
+        if (command->callback == bootstrapped) {
+            const char *status = text_member(object, "status");
+            if (!strcmp(status, "error") ? !*message : !success || !*status)
+                error = desktop_output_error(command->process, length);
+        } else if (!object) {
+            g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Cage 后台未返回有效状态，请查看私有配置中的 logs/。");
+        } else if (!success) {
+            g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                *message ? message : "Cage 后台操作失败，请查看 logs/。");
         }
     }
     command->callback(object, error, command->data);
     g_clear_error(&error);
-    g_free(output);
+    g_clear_pointer(&bytes, g_bytes_unref);
     g_object_unref(parser);
     g_object_unref(command->process);
     g_object_unref(command->cancel);
@@ -250,7 +268,7 @@ static Command *backend_arguments_limited(const char *const *args, guint seconds
     command->output_limit = output_limit;
     command->deadline = g_timeout_add_seconds(seconds, command_timeout, command);
     app.backend_commands++;
-    g_subprocess_communicate_utf8_async(process, NULL, command->cancel, command_finished, command);
+    g_subprocess_communicate_async(process, NULL, command->cancel, command_finished, command);
     return command;
 }
 static Command *backend_arguments(const char *const *args, guint seconds, BackendCallback callback, gpointer data) {
@@ -284,6 +302,40 @@ static void focus_changed(GObject *object, GParamSpec *spec, gpointer data) {
     (void)object; (void)spec; (void)data;
     publish_focus();
 }
+/* On Linux X11, fractional scaling via Xft.dpi (e.g. 120/144/168 DPI) leaves
+ * GTK3's integer scale_factor (and WebKitGTK's devicePixelRatio) at 1. Expose
+ * the Xft DPI multiplier so remote guest displays render at host DPI while
+ * keeping a 1:1 physical framebuffer. When scale_factor > 1, devicePixelRatio
+ * already carries the window scale and gtk-xft-dpi varies between X11/Wayland,
+ * so leave the extra multiplier at 1. */
+static double linux_display_scale_factor(int scale_factor, int xft_dpi) {
+    if (scale_factor > 1 || xft_dpi <= 96 * 1024) return 1.0;
+    double factor = (double)xft_dpi / (96.0 * 1024.0);
+    if (!isfinite(factor) || factor < 1.0) return 1.0;
+    return factor > 4.0 ? 4.0 : factor;
+}
+static double current_display_scale(void) {
+    int scale_factor = app.web ? gtk_widget_get_scale_factor(GTK_WIDGET(app.web))
+        : app.window ? gtk_widget_get_scale_factor(app.window) : 1;
+    gint xft_dpi = -1;
+    GtkSettings *settings = gtk_settings_get_default();
+    if (settings) g_object_get(settings, "gtk-xft-dpi", &xft_dpi, NULL);
+    return linux_display_scale_factor(scale_factor, xft_dpi);
+}
+static void publish_display_scale(void) {
+    if (!app.window) return;
+    char buf[G_ASCII_DTOSTR_BUF_SIZE];
+    g_ascii_dtostr(buf, sizeof buf, current_display_scale());
+    char *code = g_strdup_printf(
+        "window.cageHostDisplayScale=%s;window.dispatchEvent(new Event('cage-display-scale'));",
+        buf);
+    script(code);
+    g_free(code);
+}
+static void display_scale_changed(GObject *object, GParamSpec *spec, gpointer data) {
+    (void)object; (void)spec; (void)data;
+    publish_display_scale();
+}
 static void publish_visibility(void) {
     GdkWindow *window = gtk_widget_get_window(app.window);
     gboolean visible = gtk_widget_get_visible(app.window) && window &&
@@ -309,11 +361,14 @@ static gboolean quit_idle(gpointer data) {
     g_application_quit(G_APPLICATION(app.application));
     return G_SOURCE_REMOVE;
 }
-static void show_error(const char *message) {
-    diagnostic_event(message);
+static void display_error(const char *message) {
     gtk_label_set_text(GTK_LABEL(app.status), ui_text(message));
     gtk_stack_set_visible_child_name(GTK_STACK(app.stack), "status");
     gtk_widget_show(app.retry);
+}
+static void show_error(const char *message) {
+    diagnostic_event(message);
+    display_error(message);
 }
 static void reply_json(WebKitScriptMessageReply *reply, JSCContext *context, const char *json) {
     JSCValue *value = jsc_value_new_from_json(context, json);
@@ -353,7 +408,7 @@ static char *choose_file(GtkFileChooserAction kind, const char *title, const cha
     app.picker_open = FALSE;
     return path;
 }
-typedef struct { WebKitScriptMessageReply *reply; JSCContext *context; gboolean sync, defer_files; guint64 revision, generation; char *connection; GPtrArray *clipboard_paths; } PendingReply;
+typedef struct { WebKitScriptMessageReply *reply; JSCContext *context; gboolean sync, defer_files, clipboard_spreadsheet; guint64 revision, generation; char *connection; GPtrArray *clipboard_paths; } PendingReply;
 static PendingReply *pending_reply(WebKitScriptMessageReply *reply, JSCContext *context) {
     PendingReply *pending = g_new0(PendingReply, 1);
     pending->reply = webkit_script_message_reply_ref(reply);
@@ -664,21 +719,32 @@ static void clipboard_content_image(GtkClipboard *clipboard, GdkPixbuf *image, g
     pending_free(pending);
 }
 static void clipboard_rich_text(GtkClipboard *clipboard, const gchar *text, gpointer data) {
-    if (text && *text) clipboard_content_text(clipboard, text, data);
-    else gtk_clipboard_request_image(clipboard, clipboard_content_image, data);
+    PendingReply *pending = data;
+    if (text && *text) clipboard_content_text(clipboard, text, pending);
+    else if (pending->clipboard_spreadsheet) clipboard_content_text(clipboard, "", pending);
+    else gtk_clipboard_request_image(clipboard, clipboard_content_image, pending);
 }
 /* Word processors and spreadsheets publish a rendered picture next to the
    text they copied. Such a copy is text: sharing the picture would replace
    the text with an image on both sides. */
 static void clipboard_content_targets(GtkClipboard *clipboard, GdkAtom *targets, gint count, gpointer data) {
-    gboolean rich = FALSE;
-    for (gint index = 0; targets && index < count && !rich; index++) {
+    PendingReply *pending = data;
+    gboolean spreadsheet = FALSE, rich = FALSE;
+    for (gint index = 0; targets && index < count; index++) {
         char *name = gdk_atom_name(targets[index]);
-        rich = name && (!strcmp(name, "text/rtf") || !strcmp(name, "application/rtf") || !strcmp(name, "text/richtext"));
+        if (clipboard_is_spreadsheet_target(name)) spreadsheet = TRUE;
+        else if (clipboard_is_rich_text_target(name)) rich = TRUE;
         g_free(name);
     }
-    if (rich && gtk_targets_include_text(targets, count)) gtk_clipboard_request_text(clipboard, clipboard_rich_text, data);
-    else gtk_clipboard_request_image(clipboard, clipboard_content_image, data);
+    pending->clipboard_spreadsheet = spreadsheet;
+    if (spreadsheet) {
+        if (gtk_targets_include_text(targets, count)) gtk_clipboard_request_text(clipboard, clipboard_rich_text, pending);
+        else clipboard_content_text(clipboard, "", pending);
+    } else if (rich && gtk_targets_include_text(targets, count)) {
+        gtk_clipboard_request_text(clipboard, clipboard_rich_text, pending);
+    } else {
+        gtk_clipboard_request_image(clipboard, clipboard_content_image, pending);
+    }
 }
 static void file_selection_free(gpointer data) {
     FileSelection *selection = data;
@@ -783,6 +849,53 @@ static void clipboard_sync_reply(PendingReply *pending, gboolean superseded) {
     while (g_main_context_iteration(NULL, FALSE)) { }
     char *json = g_strdup_printf("{\"revision\":%lu,\"superseded\":%s}", (unsigned long)clipboard_current_revision(), superseded ? "true" : "false");
     reply_json(pending->reply, pending->context, json); g_free(json); pending_free(pending);
+}
+typedef struct {
+    PendingReply *pending;
+    char *text;
+    gboolean has_spreadsheet, has_rich;
+} ClipboardTextWrite;
+static void clipboard_sync_write_finish(GtkClipboard *clipboard, const gchar *existing, ClipboardTextWrite *op) {
+    PendingReply *pending = op->pending;
+    char *text = op->text;
+    gboolean has_spreadsheet = op->has_spreadsheet;
+    gboolean has_rich = op->has_rich;
+    g_free(op);
+    if (pending->generation != clipboard_generation || pending->revision != clipboard_current_revision()) {
+        g_free(text);
+        clipboard_sync_reply(pending, TRUE);
+        return;
+    }
+    if (!clipboard_should_preserve_host_rich_text(has_spreadsheet, has_rich, existing, text)) {
+        gtk_clipboard_set_text(clipboard, text, -1);
+        clipboard_revision++;
+    }
+    g_free(text);
+    clipboard_sync_reply(pending, FALSE);
+}
+static void clipboard_sync_write_text(GtkClipboard *clipboard, const gchar *existing, gpointer data) {
+    clipboard_sync_write_finish(clipboard, existing, data);
+}
+static void clipboard_sync_write_targets(GtkClipboard *clipboard, GdkAtom *targets, gint count, gpointer data) {
+    ClipboardTextWrite *op = data;
+    if (op->pending->generation != clipboard_generation || op->pending->revision != clipboard_current_revision()) {
+        PendingReply *pending = op->pending;
+        g_free(op->text);
+        g_free(op);
+        clipboard_sync_reply(pending, TRUE);
+        return;
+    }
+    for (gint index = 0; targets && index < count; index++) {
+        char *name = gdk_atom_name(targets[index]);
+        if (clipboard_is_spreadsheet_target(name)) op->has_spreadsheet = TRUE;
+        else if (clipboard_is_rich_text_target(name)) op->has_rich = TRUE;
+        g_free(name);
+    }
+    if ((op->has_spreadsheet || op->has_rich) && gtk_targets_include_text(targets, count)) {
+        gtk_clipboard_request_text(clipboard, clipboard_sync_write_text, op);
+        return;
+    }
+    clipboard_sync_write_finish(clipboard, NULL, op);
 }
 static void clipboard_cache_command(const char *action, const char *id, BackendCallback callback, gpointer data) {
     char *quoted = quote(id ? id : "");
@@ -1036,7 +1149,7 @@ static gboolean start_smoke(gpointer data) {
         "stage='status';const stateResponse=await fetch('/api/status',scoped);const state=await stateResponse.json();"
         "stage='settings';const settingsResponse=await fetch('/api/settings',scoped);await settingsResponse.json();"
         "const root=document.getElementById('root');"
-        "const rendered=!!root&&root.innerText.trim().length>40&&root.querySelectorAll('button').length>3;"
+        "const rendered=window.devicePixelRatio>0&&window.innerWidth>0&&window.innerHeight>0&&!!root&&root.innerText.trim().length>40&&root.querySelectorAll('button').length>3;"
         "const success=rendered&&accountResponse.ok&&account.unlocked===true&&stateResponse.ok&&settingsResponse.ok&&native.supported===false&&update.phase==='manual'&&unauthenticatedBridgeDenied&&storageMarkerMatched;"
         "return {success,nativeBridgeReady:true,authenticated:accountResponse.ok,accountUnlocked:account.unlocked===true,"
         "workbenchRendered:rendered,workbenchReadyAcknowledged:true,statusReceived:stateResponse.ok,settingsReceived:settingsResponse.ok,unauthenticatedBridgeDenied,"
@@ -1103,7 +1216,8 @@ static gboolean bridge_received(WebKitUserContentManager *manager, JSCValue *val
     } else if (!strcmp(name, "appReference")) {
         const char *kind = text_member(request, "kind");
         const char *uri = !strcmp(kind, "source") ? "https://github.com/Lee-xeo/Claude-Cage/commits/main"
-            : !strcmp(kind, "releases") ? "https://github.com/Lee-xeo/Claude-Cage/releases" : NULL;
+            : !strcmp(kind, "releases") ? "https://github.com/Lee-xeo/Claude-Cage/releases"
+            : !strcmp(kind, "proxy-migration") ? "https://github.com/Lee-xeo/Claude-Cage/blob/main/docs/guide/network.md#%E4%BB%8E%E6%9C%AC%E6%9C%BA%E4%BB%A3%E7%90%86%E8%BD%AF%E4%BB%B6%E5%AF%BC%E5%85%A5" : NULL;
         if (!uri) reply_error(reply, "未知的项目页面");
         else {
             GError *error = NULL;
@@ -1226,7 +1340,10 @@ static gboolean bridge_received(WebKitUserContentManager *manager, JSCValue *val
             if (loader) g_object_unref(loader);
             g_free(bytes);
         } else if (json_object_has_member(request,"text") && strlen(text_member(request,"text")) <= MAX_MESSAGE) {
-            gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),text_member(request,"text"),-1); clipboard_revision++; clipboard_sync_reply(pending,FALSE);
+            ClipboardTextWrite *op = g_new0(ClipboardTextWrite, 1);
+            op->pending = pending;
+            op->text = g_strdup(text_member(request, "text"));
+            gtk_clipboard_request_targets(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), clipboard_sync_write_targets, op);
         } else { reply_error(reply,"剪贴板内容格式或大小无效。"); pending_free(pending); }
     } else if (!strcmp(name, "clipboardReadContent")) {
         gtk_clipboard_request_uris(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), clipboard_file_uris, pending_reply(reply, context));
@@ -1360,8 +1477,16 @@ static gboolean bridge_received(WebKitUserContentManager *manager, JSCValue *val
         else if (strlen(connection_id) > 128) reply_error(reply, "通知连接标识无效。");
         else notification_send(reply, context, title, body, terminal_id, connection_id,
             !sound || !JSON_NODE_HOLDS_VALUE(sound) || json_node_get_value_type(sound) != G_TYPE_BOOLEAN || json_node_get_boolean(sound));
+    } else if (!strcmp(name, "focusWindow")) {
+        if (app.window) {
+            gtk_widget_show(app.window);
+            gtk_window_deiconify(GTK_WINDOW(app.window));
+            gtk_window_present(GTK_WINDOW(app.window));
+            publish_visibility();
+        }
+        reply_json(reply, context, "true");
     } else if (!strcmp(name, "refreshLanguage")) {
-        const char *args[] = {"interface-language", "--json", NULL};
+        const char *args[] = {app.backend, "interface-language", "--json", NULL};
         backend_arguments_limited(args, 4, 64 * 1024, language_refreshed, pending_reply(reply, context));
     } else if (!strcmp(name, "refreshSession")) {
         backend("desktop", app.needs_update ? "--existing" : NULL, session_refreshed, pending_reply(reply, context));
@@ -1382,14 +1507,16 @@ static void install_bridge(void) {
     g_free(app.token);
     app.token = g_uuid_string_random();
     char *token = quote(app.token);
+    char scale_buf[G_ASCII_DTOSTR_BUF_SIZE];
+    g_ascii_dtostr(scale_buf, sizeof scale_buf, current_display_scale());
     char *code = g_strdup_printf(
         "(()=>{'use strict';window.cageLinuxBridgeInit='injected';if(window!==window.top||location.protocol!=='http:'||location.hostname!=='localhost'||location.port!=='%d')return;"
-        "window.cageLinuxBridgeInit='origin-valid';window.cageNativeIMEAvailable=true;try{"
+        "window.cageLinuxBridgeInit='origin-valid';window.cageNativeIMEAvailable=true;window.cageHostDisplayScale=%s;try{"
         "const transport=window.webkit.messageHandlers.cageTransport;const token=%s;"
         "const cage=Object.freeze({postMessage(request){return transport.postMessage({token,request});}});"
         "Object.defineProperty(window,'cageNativeBridge',{value:cage,writable:false,configurable:false});"
         "window.cageLinuxBridgeInit='ready';}catch(error){window.cageLinuxBridgeInit=error.name;}"
-        "})();", app.port, token);
+        "})();", app.port, scale_buf, token);
     /* The host allowlist narrows injection; the script and native receiver
      * both enforce the exact controller port. */
     char *origin = g_strdup("http://localhost/*");
@@ -1406,21 +1533,20 @@ static void bootstrapped(JsonObject *object, const GError *error, gpointer data)
     app.bootstrapping = FALSE;
     gtk_widget_set_sensitive(app.retry, TRUE);
     if (error) {
-        diagnostic_event(error->message);
-        gboolean chinese = FALSE;
-        for (const char *p = error->message; *p; p = g_utf8_next_char(p)) {
-            gunichar value = g_utf8_get_char(p);
-            if (value >= 0x4E00 && value <= 0x9FFF) { chinese = TRUE; break; }
+        if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            show_error("启动工作台失败：等待本机后台响应超时。请点击“重试连接”；仍失败时请保留此提示并反馈给维护者。");
+            return;
         }
-        if (chinese) show_error(error->message);
-        else {
-            char *code = g_strdup_printf("%d", error->code);
-            char *message = ui_format("启动工作台失败：本机后台未返回可识别的原因（错误代码 {0}）。请点击“重试连接”；仍失败时请保留此提示并反馈给维护者。", code);
-            show_error(message); g_free(message); g_free(code);
-        }
+        char *code = error->domain == DESKTOP_OUTPUT_ERROR ? g_strdup(error->message) : g_strdup_printf("launch=%d", error->code);
+        char *message = ui_format("启动工作台失败：本机后台未返回可识别的原因（错误代码 {0}）。请点击“重试连接”；仍失败时请保留此提示并反馈给维护者。", code);
+        show_error(message); g_free(message); g_free(code);
         return;
     }
     const char *status = text_member(object, "status");
+    if (!strcmp(status, "error")) {
+        display_error(text_member(object, "message"));
+        return;
+    }
     app.needs_update = strcmp(status, "ready") != 0;
     if (!strcmp(status, "upgrade_pending")) {
         gtk_label_set_text(GTK_LABEL(app.status), text_member(object, "message"));
@@ -1503,6 +1629,7 @@ static void load_changed(WebKitWebView *web, WebKitLoadEvent event, gpointer dat
         gtk_stack_set_visible_child_name(GTK_STACK(app.stack), "web");
         gtk_widget_grab_focus(GTK_WIDGET(web));
         publish_visibility();
+        publish_display_scale();
     }
 }
 static gboolean load_failed(WebKitWebView *web, WebKitLoadEvent event, const char *uri, GError *error, gpointer data) {
@@ -1673,6 +1800,9 @@ static void update_menu(void) {
 }
 static void create_window(void) {
     app.window = gtk_application_window_new(app.application);
+    /* The layout owns its menu bar. Global menu modules may publish it back
+     * to GtkApplication; rendering that model again recurses on Wayland. */
+    gtk_application_window_set_show_menubar(GTK_APPLICATION_WINDOW(app.window), FALSE);
     gtk_window_set_title(GTK_WINDOW(app.window), "Cage");
     gtk_window_set_default_size(GTK_WINDOW(app.window), 1280, 850);
     gtk_widget_set_size_request(app.window, 820, 580);
@@ -1682,7 +1812,19 @@ static void create_window(void) {
     g_signal_connect(app.window, "map-event", G_CALLBACK(visibility_changed), NULL);
     g_signal_connect(app.window, "unmap-event", G_CALLBACK(visibility_changed), NULL);
     g_signal_connect(app.window, "notify::is-active", G_CALLBACK(focus_changed), NULL);
-    g_object_get(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", &app.initial_dark, NULL);
+    g_signal_connect(app.window, "notify::scale-factor", G_CALLBACK(display_scale_changed), NULL);
+    GtkSettings *gtk_settings = gtk_settings_get_default();
+    g_object_get(gtk_settings, "gtk-application-prefer-dark-theme", &app.initial_dark, NULL);
+    /* Without XSettings, WebKitGTK can use the negative "unset" DPI as
+     * a device scale. Keep any existing desktop or screen resolution. */
+    gint xft_dpi = -1;
+    g_object_get(gtk_settings, "gtk-xft-dpi", &xft_dpi, NULL);
+    GdkScreen *screen = gtk_widget_get_screen(app.window);
+    if (xft_dpi <= 0 && screen && gdk_screen_get_resolution(screen) <= 0) {
+        g_object_set(gtk_settings, "gtk-xft-dpi", 96 * 1024, NULL);
+        gdk_screen_set_resolution(screen, 96.0);
+    }
+    g_signal_connect(gtk_settings, "notify::gtk-xft-dpi", G_CALLBACK(display_scale_changed), NULL);
     GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(app.window), layout);
     app.menu = g_menu_new();
@@ -1789,7 +1931,15 @@ static int self_test(void) {
     g_assert_false(valid_workbench("file:///tmp/workbench.html", 0, FALSE));
     g_assert_false(valid_workbench("javascript:alert(1)", 0, FALSE));
     g_assert_false(valid_workbench("http://localhost:80/#secret", 0, TRUE));
-    g_print("Linux desktop origin policy: 11 checks passed.\n");
+    g_assert_true(fabs(linux_display_scale_factor(1, -1) - 1.0) < 1e-6);
+    g_assert_true(fabs(linux_display_scale_factor(1, 96 * 1024) - 1.0) < 1e-6);
+    g_assert_true(fabs(linux_display_scale_factor(1, 120 * 1024) - 1.25) < 1e-6);
+    g_assert_true(fabs(linux_display_scale_factor(1, 144 * 1024) - 1.5) < 1e-6);
+    g_assert_true(fabs(linux_display_scale_factor(1, 168 * 1024) - 1.75) < 1e-6);
+    g_assert_true(fabs(linux_display_scale_factor(1, 192 * 1024) - 2.0) < 1e-6);
+    g_assert_true(fabs(linux_display_scale_factor(1, 500 * 1024) - 4.0) < 1e-6);
+    g_assert_true(fabs(linux_display_scale_factor(2, 192 * 1024) - 1.0) < 1e-6);
+    g_print("Linux desktop origin and display scale policy: 19 checks passed.\n");
     return 0;
 }
 int main(int argc, char **argv) {

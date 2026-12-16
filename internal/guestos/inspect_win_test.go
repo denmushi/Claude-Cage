@@ -21,7 +21,13 @@ func TestWindowsInspectionReportsDebianWorkbench(t *testing.T) {
 	if r := windowsInspection("amd64", 19044, unused); r.Guest != Debian13 || r.WorkbenchSupport != "unsupported-host" || r.HostCheckPassed {
 		t.Fatalf("Windows 10 21H2: %+v", r)
 	}
-	if r := windowsInspection("arm64", 26200, unused); r.Guest != Debian13 || r.WorkbenchSupport != "unsupported-host" {
-		t.Fatalf("Windows on ARM: %+v", r)
+	if r := windowsInspection("arm64", 26100, pass); r.Guest != Debian13 || r.WorkbenchSupport != "supported" || !r.HostCheckPassed {
+		t.Fatalf("Windows ARM64 24H2: %+v", r)
+	}
+	if r := windowsInspection("arm64", 26099, unused); r.Guest != Debian13 || r.WorkbenchSupport != "unsupported-host" {
+		t.Fatalf("Windows ARM64 before 24H2: %+v", r)
+	}
+	if r := windowsInspection("386", 26200, unused); r.Guest != Debian13 || r.WorkbenchSupport != "unsupported-host" {
+		t.Fatalf("32-bit Windows: %+v", r)
 	}
 }

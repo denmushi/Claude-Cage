@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   derivePluginDesktopAppState,
+  pluginNavigation,
   isDesktopAppSessionAllowedDuringJob,
   isOwnDesktopAppJob,
   isVMLifecycleJobRunning,
@@ -117,4 +118,19 @@ test("legacy jobs without target only match when tracked by jobID and fail close
   assert.equal(isOwnDesktopAppJob(untargeted, "antigravity", "antigravity", ""), false);
   assert.equal(isOwnDesktopAppJob(untargeted, "antigravity", "antigravity", "old-1"), true);
   assert.equal(isDesktopAppSessionAllowedDuringJob(untargeted, "antigravity", "antigravity"), false);
+});
+
+test("container desktops remain visible but cannot open or poll, while ordinary plugin pages still work", () => {
+  const app = { key: "app:editor/ui", kind: "desktop-app" };
+  const view = { key: "editor/docs" };
+  const pages = [app, view];
+  const remote = pluginNavigation(pages, app.key, { account_desktops_supported: true, plugin_desktops_supported: false });
+  assert.equal(remote.pages[0].unsupported, true);
+  assert.equal(remote.openPage, undefined);
+  assert.deepEqual(remote.desktopAppPages, []);
+  assert.equal(pluginNavigation(pages, view.key, { account_desktops_supported: false }).openPage, view);
+  const local = pluginNavigation(pages, app.key, { account_desktops_supported: true });
+  assert.equal(local.openPage, app);
+  assert.deepEqual(local.desktopAppPages, [app]);
+  assert.equal(local.pages[0].unsupported, undefined);
 });

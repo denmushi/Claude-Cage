@@ -30,7 +30,7 @@ COLOR_SCHEMES = {'': 0, 'dark': 1, 'light': 2}
 
 
 def initial_color_scheme():
-    override = os.environ.get('CAGE_THEME_VARIANT_FILE', '')
+    override = os.environ.get('THEME_VARIANT_FILE', '')
     if override:
         candidate = Path(override)
     else:
@@ -40,7 +40,7 @@ def initial_color_scheme():
                 base = Path(pwd.getpwuid(os.geteuid()).pw_dir)
             except (KeyError, OSError):
                 pass
-        candidate = base / '.config/claude-cage/theme-variant'
+        candidate = base / '.config/workbench/theme-variant'
     try:
         if candidate.is_symlink() or not candidate.is_file():
             return 0
@@ -51,7 +51,7 @@ def initial_color_scheme():
 
 
 def image_context():
-    result = subprocess.run(['/usr/local/bin/cage-native-input', '--request'],
+    result = subprocess.run(['/usr/local/libexec/native-input', '--request'],
                             input=b'{"mode":"status"}\n', stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, check=True, timeout=4)
     value = json.loads(result.stdout)
@@ -120,12 +120,22 @@ class Broker:
                 return {'handled': True}
             request['busy'] = True
             path = request['path']
-            if self.downloads:
-                try:
-                    path = self.downloads.host_visible_path(path)
-                except ValueError as error:
-                    return {'error': str(error)}
-            return {'id': key, 'path': path, 'action': request['action']}
+            action = request['action']
+        resolved = {'path': path}
+        if self.downloads:
+            try:
+                if hasattr(self.downloads, 'resolve_open'):
+                    resolved = self.downloads.resolve_open(path)
+                else:
+                    resolved = {'path': self.downloads.host_visible_path(path)}
+            except ValueError as error:
+                return {'error': str(error)}
+        reply = {'id': key, 'path': resolved['path'], 'action': action}
+        if resolved.get('download_id'):
+            reply['download_id'] = resolved['download_id']
+        if resolved.get('directory'):
+            reply['directory'] = True
+        return reply
 
     def complete_open(self, key, error=''):
         with self.lock:
@@ -216,7 +226,10 @@ class Broker:
     def cancel(self, key, respond=True):
         with self.lock:
             request = self.requests.pop(key, None)
-        if request and respond and request['kind'] in ('chooser', 'save'):
+        # A completed request no longer owns the files the application may read.
+        if request is None:
+            return {'ok': True}
+        if respond and request['kind'] in ('chooser', 'save'):
             self.deliver(request, None)
         shutil.rmtree(self.directory / key, ignore_errors=True)
         return {'ok': True}
@@ -545,7 +558,7 @@ class Portal:
             title, options = self.child(parameters, 1), self.child(parameters, 2)
             try:
                 directory = self.option(options, 'directory', False)
-                token = self.option(options, 'handle_token', 'cage_' + uuid.uuid4().hex)
+                token = self.option(options, 'handle_token', 'req_' + uuid.uuid4().hex)
                 if not re.fullmatch(r'[A-Za-z0-9_]+', token):
                     raise ValueError('文件窗口标识无效')
                 handle = ROOT + '/request/' + sender.decode().lstrip(':').replace('.', '_') + '/' + token
@@ -702,7 +715,7 @@ def open_socket_path():
         candidate = Path(runtime) / 'files.sock'
         if candidate.is_socket():
             return str(candidate)
-    return '/run/cage-desktop/files.sock'
+    return '/run/desktop-session/files.sock'
 
 
 def main():
@@ -732,7 +745,7 @@ def main():
         return
     if len(sys.argv) == 3 and sys.argv[1] == '--save-file':
         # Terminal attachments are independent of the graphical session.
-        root = Path.home() / '.local/share/cage/attachments/files'
+        root = Path.home() / '.local/share/workbench/attachments/files'
         broker = Broker(root)
         key = broker.start()['id']
         try:
@@ -756,7 +769,7 @@ def main():
     directory = runtime / 'uploads'
     shutil.rmtree(directory, ignore_errors=True)
     from importlib.machinery import SourceFileLoader
-    downloads = SourceFileLoader('cage_desktop_downloads', '/usr/local/lib/cage-desktop-downloads.py').load_module()
+    downloads = SourceFileLoader('cage_desktop_downloads', '/usr/local/lib/desktop-downloads.py').load_module()
     broker = Broker(directory, downloads=downloads.create_downloads(runtime))
     portal = Portal(broker)
     broker.deliver = portal.deliver

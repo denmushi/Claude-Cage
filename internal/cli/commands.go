@@ -11,11 +11,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/paths"
-	"github.com/sylvinus/agent-vm/internal/state"
-	"github.com/sylvinus/agent-vm/internal/ui"
-	"github.com/sylvinus/agent-vm/internal/vm"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/state"
+	"github.com/Lee-xeo/Claude-Cage/internal/ui"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 // session is what runs in the VM once it is up: an agent, a shell, a
@@ -56,7 +56,7 @@ func endedBySignal(parent context.Context) (ctx context.Context, stop func()) {
 // (SIGTERM, SIGHUP) ends the command and still deletes. --scratch: see
 // scratch. tty is whether the command asks for a terminal: see resourceOut.
 func (e *app) inVM(ctx context.Context, opts VMOpts, tty bool, fn session) int {
-	dir, err := vmname.AbsDir("")
+	dir, err := vmname.AbsDir(e.vmDir)
 	if err != nil {
 		fmt.Fprintf(e.io.Stderr, "Error: %v\n", err)
 		return 1
@@ -232,7 +232,12 @@ func SplitRun(args []string) (workdir string, tty, vmOptions bool, command []str
 	}
 	opts := newVMOpts()
 	command, tty, err = opts.split(args)
-	return workdir, tty, opts != newVMOpts(), command, err
+	// --repair only authorizes remounting a lost share by restarting a Lima
+	// VM. A container run has no such restart, so the flag alone is not a
+	// VM option that run must reject.
+	ignored := newVMOpts()
+	ignored.Repair = opts.Repair
+	return workdir, tty, opts != ignored, command, err
 }
 
 // TakeWorkdir removes `--workdir DIR` (or --workdir=DIR) from the options of

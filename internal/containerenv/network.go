@@ -12,10 +12,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
-	"github.com/sylvinus/agent-vm/internal/cage"
 )
 
 const (

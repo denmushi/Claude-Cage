@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { copyFile, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import test from "node:test";
@@ -7,6 +8,27 @@ import { fileURLToPath } from "node:url";
 import { verifyBuild } from "./verify-build.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+
+test("preparing noVNC leaves an unrelated parent Python project alone (#667)", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vnc parent "));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, "checkout", "ui");
+  const source = join(cwd, "vendor", "novnc", "core");
+  const scripts = join(cwd, "..", "internal", "cage");
+  await mkdir(source, { recursive: true });
+  await mkdir(scripts, { recursive: true });
+  await copyFile(join(repoRoot, "ui/vendor/novnc/core/rfb.js"), join(source, "rfb.js"));
+  await copyFile(join(repoRoot, "internal/cage/novnc-patch.py"), join(scripts, "novnc-patch.py"));
+  await writeFile(join(root, "pyproject.toml"), '[project]\nname = "parent"\nversion = "0.0.1"\nrequires-python = ">=3.99"\n');
+  execFileSync(process.execPath, [join(repoRoot, "ui/scripts/prepare-vnc.mjs")], {
+    cwd, env: { ...process.env, UV_OFFLINE: "1", UV_PYTHON_DOWNLOADS: "never" }, stdio: "pipe",
+  });
+  const patched = await readFile(join(cwd, ".generated/novnc/core/rfb.js"), "utf8");
+  assert.match(patched, /cagePasteText\(text\)/);
+  for (const name of [".venv", "uv.lock"]) {
+    await assert.rejects(stat(join(root, name)), { code: "ENOENT" });
+  }
+});
 
 test("build verification rejects corrupted or missing frontend resources", async (t) => {
   for (const problem of ["none", "zero JS", "invalid JS", "zero CSS", "missing script", "missing entry"]) {

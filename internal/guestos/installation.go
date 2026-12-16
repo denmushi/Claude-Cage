@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/hostimage"
 )
 
 // Installation persists the media choice and private instance identity.

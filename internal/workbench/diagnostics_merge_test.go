@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
 func diagnosticContents(t *testing.T, data []byte) map[string]string {

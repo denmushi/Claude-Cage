@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,17 +12,17 @@ import (
 	"strings"
 	"time"
 
-	agentvm "github.com/sylvinus/agent-vm"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/env"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/hostimage"
-	"github.com/sylvinus/agent-vm/internal/state"
-	"github.com/sylvinus/agent-vm/internal/ui"
-	"github.com/sylvinus/agent-vm/internal/version"
-	"github.com/sylvinus/agent-vm/internal/vm"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	agentvm "github.com/Lee-xeo/Claude-Cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/env"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
+	"github.com/Lee-xeo/Claude-Cage/internal/state"
+	"github.com/Lee-xeo/Claude-Cage/internal/ui"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 const setupUsage = "Usage: agent-vm setup [--disk GB] [--memory GB] [--cpus N] [--preinstall=LIST]"
@@ -127,7 +129,7 @@ func (in install) exports() string {
 		if in[n] {
 			v = 1
 		}
-		fmt.Fprintf(&b, "export AGENT_VM_INSTALL_%s=%d\n", strings.ToUpper(strings.ReplaceAll(n, "-", "_")), v)
+		fmt.Fprintf(&b, "AGENT_VM_INSTALL_%s=%d\n", strings.ToUpper(strings.ReplaceAll(n, "-", "_")), v)
 	}
 	return b.String()
 }
@@ -424,7 +426,7 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 		return 1
 	}
 	warnDomains(e.state, e.io.Stderr)
-	// A build an earlier setup left, finished or not, is not this one's.
+	// A directory without a VM definition cannot be resumed.
 	if d := filepath.Join(LimaHome(e.state), building); isDirNoYAML(d) {
 		fmt.Fprintf(e.io.Stderr, "Detected partial VM state at %s (no lima.yaml): cleaning up.\n", d)
 		if err := host.RemoveAllWritable(d); err != nil {
@@ -435,7 +437,17 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 	resume := false
 	if os.Getenv("CLAUDE_CAGE_CONFIG") != "" {
 		previous, err := b.Get(ctx, building)
+		if err != nil && !errors.Is(err, vm.ErrNotFound) {
+			fmt.Fprintf(e.io.Stderr, "Error: could not inspect the unfinished base VM: %s\n", diagnostics.Redact(err.Error()))
+			return 1
+		}
 		resume = err == nil && previous != nil
+		// Begun by another build of agent-vm (#1653): its driver would not
+		// start this disk. Built again, as when not resuming.
+		if resume && previous.DiskFromOtherDriver() {
+			fmt.Fprintf(e.io.Stderr, "The unfinished base VM has a %s disk the %s driver cannot start: building it again.\n", previous.DiskFormat, previous.VMType)
+			resume = false
+		}
 	}
 	if !resume && !e.deleteVM(ctx, building) {
 		return 1
@@ -485,7 +497,11 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 	}
 	stopBase := func() { _ = b.Stop(ctx, building) }
 
-	fmt.Fprintln(e.io.Stdout, "Creating base VM...")
+	if resume {
+		fmt.Fprintln(e.io.Stdout, "Resuming installation in the existing base VM...")
+	} else {
+		fmt.Fprintln(e.io.Stdout, "Creating base VM...")
+	}
 	none := []vm.Mount{}
 	if !resume && !windowed(func(w io.Writer) error {
 		template, err := hostimage.LinuxTemplate(string(e.state))
@@ -500,8 +516,16 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 	(&start{app: e, ctx: ctx, name: building}).printResources(e.io.Stdout)
 
 	fmt.Fprintln(e.io.Stdout, "Starting the selected base system...")
-	if !windowed(func(w io.Writer) error { return e.startVM(vm.WithFirstBoot(ctx), b, building, w) }) {
+	var startErr error
+	if !windowed(func(w io.Writer) error {
+		startErr = e.startVM(vm.WithFirstBoot(ctx), b, building, w)
+		return startErr
+	}) {
 		ha := filepath.Join(LimaHome(e.state), building, "ha.stderr.log")
+		if errors.Is(startErr, vm.ErrStartPending) {
+			fmt.Fprintf(e.io.Stderr, "Waiting for the base VM to start. Check %s for progress before retrying.\n", ha)
+			return 1
+		}
 		fmt.Fprintf(e.io.Stderr, "Error: Failed to start base VM. Full log: %s\nLima's own log: %s\n", logPath, ha)
 		host.WindowsStartHint(e.io.Stderr, logPath, ha)
 		return 1
@@ -509,10 +533,21 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 
 	// The choices as export lines, then the script, on stdin. Without them it
 	// installs the default set.
-	fmt.Fprintln(e.io.Stdout, "Installing packages inside VM...")
+	if !resume {
+		fmt.Fprintln(e.io.Stdout, "Installing packages inside VM...")
+		fmt.Fprintln(log, "Installing packages inside VM...")
+	}
 	if !windowed(func(w io.Writer) error {
+		choices := in.exports()
+		prelude := cageInstallEnv()
+		if prelude != "" {
+			// The mirror and transport may change between attempts. Reuse
+			// installed packages only for the same tools, choices and script.
+			revision := sha256.Sum256([]byte(choices + cage.ToolInstallPrelude() + agentvm.SetupScript))
+			prelude += fmt.Sprintf("\nsetup_revision=%x\n", revision)
+		}
 		code, err := b.Shell(ctx, building, vm.ShellOpts{Args: []string{"bash", "-l"},
-			Stdin: strings.NewReader(cageInstallEnv() + in.exports() + agentvm.SetupScript), Stdout: w, Stderr: w})
+			Stdin: strings.NewReader(prelude + choices + agentvm.SetupScript), Stdout: w, Stderr: w})
 		if err == nil && code != 0 {
 			err = fmt.Errorf("exit status %d", code)
 		}
@@ -530,10 +565,17 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 			// Cage owns this script and its Bash functions. A guest's default
 			// login shell must not change their syntax or reserved variables.
 			shell = "bash"
+			// Preserve progress through a failed desktop install, then remove
+			// it before the completed disk is cloned.
+			user += "\n" + `rm -f "$HOME/.cache/workbench/package-setup" "$HOME/.cache/workbench/package-setup.new"` + "\n"
+			// Write the stage before entering the guest so it survives a
+			// killed caller. Avoid recording custom script content or paths.
+			fmt.Fprintln(log, "Starting second-stage guest setup")
 		}
 		code, err := b.Shell(ctx, building, vm.ShellOpts{Args: []string{shell, "-l"},
 			Stdin: strings.NewReader(env.StripCR(user)), Stdout: e.io.Stdout, Stderr: e.io.Stderr})
 		if err != nil || code != 0 {
+			fmt.Fprintln(log, "Second-stage guest setup failed")
 			fmt.Fprintln(e.io.Stderr, "Error: Custom setup script failed.")
 			stopBase()
 			return 1
@@ -541,6 +583,7 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 	}
 
 	// Ready only once stopped: Lima clones only a stopped instance.
+	fmt.Fprintln(log, "Guest setup complete. Stopping base-building...")
 	if !e.stopVM(ctx, building) {
 		fmt.Fprintf(e.io.Stderr, "Error: the new base VM is set up but did not stop: 'agent-vm stop %s', then 'agent-vm setup' again. The base from before is untouched.\n", building)
 		return 1
@@ -569,9 +612,11 @@ func cageInstallEnv() string {
 	if os.Getenv("CLAUDE_CAGE_CONFIG") != "" {
 		progress := ""
 		if os.Getenv("CAGE_SETUP_PROGRESS") == "1" {
-			progress = "export CAGE_SETUP_PROGRESS=1\n"
+			progress = "CAGE_SETUP_PROGRESS=1\n"
 		}
-		return "set -e\nexport CLAUDE_CAGE=1\n" + progress + cage.InstallTLS12Prelude(os.Getenv(cage.InstallTLS12Env) == "1") + cage.DebianPrepareScriptFor(os.Getenv(cage.DebianMirrorEnv)) + "\n" + cage.ToolInstallPrelude()
+		// Shell variables of this session only; the installers it starts do not
+		// inherit them.
+		return "set -e\nCLAUDE_CAGE=1\n" + progress + cage.InstallTLS12Prelude(os.Getenv(cage.InstallTLS12Env) == "1") + cage.DebianPrepareScriptFor(os.Getenv(cage.DebianMirrorEnv)) + "\n" + cage.ToolInstallPrelude()
 	}
 	return ""
 }

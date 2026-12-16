@@ -17,9 +17,9 @@ import (
 	"time"
 
 	"github.com/lima-vm/lima/v2/pkg/instance"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
-	"github.com/sylvinus/agent-vm/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 )
 
 func TestAccountProxyRealGuestE2E(t *testing.T) {

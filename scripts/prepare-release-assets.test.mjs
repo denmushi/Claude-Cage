@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { prepareReleaseAssets } from './prepare-release-assets.mjs';
+import { readPin } from './proxy-core.mjs';
 import { checksumFor } from '../www/scripts/sync-release.mjs';
 
 const version = (await readFile(new URL('../VERSION', import.meta.url), 'utf8')).trim();
 const dependencies = JSON.parse(await readFile(new URL('../packaging/windows/dependencies.json', import.meta.url), 'utf8'));
-const macCore = (await readFile(new URL('./fetch-proxy-core.sh', import.meta.url), 'utf8')).match(/^version=(v[\d.]+)$/m)[1];
+const macCore = readPin().version;
 const names = {
   mac: `Cage-${version}-macos-arm64.dmg`,
   windows: `Cage-${version}-windows-amd64-setup.exe`,

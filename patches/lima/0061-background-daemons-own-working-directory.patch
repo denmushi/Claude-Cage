@@ -1,0 +1,40 @@
+Subject: [PATCH] instance, usernet: start background daemons in their own directory
+
+StartWithPaths starts the hostagent, and usernet.Start the usernet
+daemon, with the caller's working directory. Both outlive the call. An
+embedding program that no longer moves itself into a fixed directory
+(Cage keeps the user's project directory for cage run, see Cage #1187)
+would leave that directory in use by the daemons for the VM's whole
+life: busy for umount, undeletable and unrenamable on Windows. Run the
+hostagent in inst.Dir and the usernet daemon in its network directory,
+which always exist and which they own anyway.
+
+diff --git a/pkg/instance/start.go b/pkg/instance/start.go
+index d6bcaf35..a777da14 100644
+--- a/pkg/instance/start.go
++++ b/pkg/instance/start.go
+@@ -297,6 +297,10 @@ func StartWithPaths(ctx context.Context, inst *limatype.Instance, launchHostAgen
+ 		// Not exec.CommandContext: the hostagent outlives this call, and os/exec
+ 		// would kill it whenever ctx ends, even after Start returned.
+ 		haCmd = exec.Command(limactl, args...)
++		// The hostagent outlives the caller: run it in the instance
++		// directory, not in whatever directory the caller was started from,
++		// which it would otherwise keep in use (busy, undeletable on Windows).
++		haCmd.Dir = inst.Dir
+ 
+ 		haCmd.SysProcAttr = executil.BackgroundSysProcAttr
+ 
+diff --git a/pkg/networks/usernet/recoincile.go b/pkg/networks/usernet/recoincile.go
+index ebc477ce..4e2233b6 100644
+--- a/pkg/networks/usernet/recoincile.go
++++ b/pkg/networks/usernet/recoincile.go
+@@ -86,6 +86,9 @@ func Start(ctx context.Context, name string) error {
+ 				args = append(args, "--leases", leasesString)
+ 			}
+ 			cmd := exec.CommandContext(ctx, self, args...)
++			// A background daemon: not in the caller's directory, which it
++			// would keep in use (busy, undeletable on Windows).
++			cmd.Dir = usernetDir
+ 			cmd.SysProcAttr = executil.BackgroundSysProcAttr
+ 
+ 			stdoutPath := filepath.Join(usernetDir, fmt.Sprintf("%s.%s.%s.log", "usernet", name, "stdout"))

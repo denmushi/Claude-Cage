@@ -5,15 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/sylvinus/agent-vm/internal/guestprofile"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
-	"github.com/sylvinus/agent-vm/internal/host"
 )
 
 // Docker supplies a read-only cgroup mount. In the container's private cgroup

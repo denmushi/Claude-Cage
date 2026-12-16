@@ -2,13 +2,14 @@ package workbench
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestStorageFirstSelectionAndMigrationThroughWorkbench(t *testing.T) {
@@ -116,7 +117,7 @@ func TestStorageChangeIsLocalAndRequiresUnlockedSession(t *testing.T) {
 // A storage directory deleted by hand must not leave settings unable to pick
 // a new one. An unplugged disk (parent gone too) keeps the reconnect error.
 func TestDeletedStorageDirectoryCanBeReplaced(t *testing.T) {
-	s := testServer(t)
+	s := agentTestController(t)
 	const endpoint = "/api/environment/storage"
 	type view struct {
 		cage.StorageLocation
@@ -146,6 +147,42 @@ func TestDeletedStorageDirectoryCanBeReplaced(t *testing.T) {
 	if err := os.RemoveAll(target); err != nil {
 		t.Fatal(err)
 	}
+	statusMissing := func() bool {
+		t.Helper()
+		r := request(s, "GET", "/api/status", s.origin, "", true)
+		if r.Code != http.StatusOK {
+			t.Fatalf("status %d %s", r.Code, r.Body.String())
+		}
+		var status struct {
+			Missing bool `json:"storage_missing"`
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), &status); err != nil {
+			t.Fatalf("decode status: %v (%s)", err, r.Body.String())
+		}
+		// #1649: the transfer folder in environment_directory is not the
+		// missing VM storage. Report the latter only while it is unavailable.
+		raw, err := AgentCall(t.Context(), s.configPath, "status", nil)
+		var agent struct {
+			Directory string `json:"storage_missing_directory"`
+		}
+		if err != nil || json.Unmarshal(raw, &agent) != nil {
+			t.Fatalf("read agent status: %v", err)
+		}
+		if status.Missing && agent.Directory != moved.Directory || !status.Missing && agent.Directory != "" {
+			t.Fatalf("missing=%t, agent reports storage %q, old location %q", status.Missing, agent.Directory, moved.Directory)
+		}
+		return status.Missing
+	}
+	s.cacheDeletedStorage()
+	if !statusMissing() {
+		t.Fatal("reopening with a deleted environment folder did not offer a replacement")
+	}
+	if err := s.startEnvironment(false); !errors.Is(err, cage.ErrStorageMissing) || !strings.Contains(err.Error(), "请选择一个还在的本地文件夹后再启动") {
+		t.Fatalf("start did not explain that the folder is gone: %v", err)
+	}
+	if !statusMissing() {
+		t.Fatal("a failed start hid the deleted environment folder")
+	}
 	code, gone, raw := query()
 	if code != http.StatusOK || !gone.Missing || gone.Directory != moved.Directory || gone.HasEnvironment || !strings.Contains(gone.Error, "已不存在") {
 		t.Fatal("deleted storage hid the location from settings", code, raw)
@@ -154,13 +191,31 @@ func TestDeletedStorageDirectoryCanBeReplaced(t *testing.T) {
 	if job := write(map[string]any{"directory": next, "previous": gone.Directory, "migrate": false}); job.Error == "" {
 		t.Fatal("a request unaware of the deleted directory was accepted")
 	}
-	if job := write(map[string]any{"directory": next, "previous": gone.Directory, "migrate": false, "missing": true}); job.Error != "" {
+	observed, err := AgentCall(t.Context(), s.configPath, "storage.get", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var previous cage.StorageLocation
+	if err := json.Unmarshal(observed, &previous); err != nil || !previous.Missing {
+		t.Fatalf("agent did not report the deleted storage: %s, %v", observed, err)
+	}
+	input, err := json.Marshal(map[string]any{"directory": next, "previous": previous.Directory, "migrate": previous.HasEnvironment, "missing": previous.Missing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AgentCall(t.Context(), s.configPath, "storage.set", input); err != nil {
+		t.Fatal(err)
+	}
+	if job := awaitJobIdle(t, &s.jobs); job.Error != "" {
 		t.Fatal(job)
 	}
 	code, replaced, raw := query()
 	real, err := filepath.EvalSymlinks(next)
 	if code != http.StatusOK || err != nil || replaced.Directory != real || replaced.Missing || replaced.Backup != "" {
 		t.Fatal("replacement location", code, raw, err)
+	}
+	if statusMissing() {
+		t.Fatal("replaced folder still reported missing")
 	}
 	if err := s.prepareEnvironment(); err != nil {
 		t.Fatal(err)

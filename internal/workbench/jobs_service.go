@@ -43,6 +43,7 @@ func (s *Server) submitJobWithInitiator(initiator, kind string, run func() error
 }
 
 func (s *Server) submitJobWithInitiatorTarget(initiator, kind, target string, run func() error) (Job, error) {
+	agentInstall := initiator == jobInitiatorAgent && (kind == "guest-install" || kind == "start" && s.localVMStorage() && !s.limaEnvironmentPrepared())
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
@@ -71,6 +72,11 @@ func (s *Server) submitJobWithInitiatorTarget(initiator, kind, target string, ru
 		}
 		return nil
 	}, afterSuccess, run)
+	if err == nil && agentInstall {
+		// A window opened after admission may follow this job. Its polls must
+		// not take the Agent's lease, including while the Agent handles a retry.
+		s.releaseDesktopOnboardingLocked()
+	}
 	s.mu.Unlock()
 	if intentFailed {
 		_ = s.closeProxyGate("网络恢复意图无法保存，外网保持关闭")

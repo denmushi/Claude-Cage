@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/env"
+	"github.com/Lee-xeo/Claude-Cage/internal/env"
 )
 
 // ShebangAWK reads the interpreter a script asks for: bash or sh, zsh

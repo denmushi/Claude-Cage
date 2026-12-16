@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 
 // A bounded RFB display over real browser WebSockets. Playwright's WebSocket
 // replacement lacks the prototype properties checked by the shipped noVNC.
-export async function startDisplay(upstream, { frameInterval = 50, sharedClipboard = false } = {}) {
+export async function startDisplay(upstream, { frameInterval = 50, sharedClipboard = false, stallFirstHandshake = false, onCredentials, onUpload } = {}) {
   const stats = { connections: 0, closed: 0, frames: 0, clipboardConnections: 0, clipboardUpdates: [], keys: [] };
   const sockets = new Set();
   const displays = new Set();
@@ -13,6 +13,8 @@ export async function startDisplay(upstream, { frameInterval = 50, sharedClipboa
   const terminalWriters = new Set();
   let width = 640, height = 480, framesPaused = false;
   const server = http.createServer((req, res) => {
+    if (onUpload && req.method === "POST" && req.url.startsWith("/api/input/files/desktop/")) return onUpload(req, res);
+    if (onCredentials && req.url.endsWith("/vnc-credentials")) return onCredentials(res);
     if (req.url.startsWith("/api/")) {
       res.writeHead(503); res.end("Unmocked fixture request"); return;
     }
@@ -26,7 +28,7 @@ export async function startDisplay(upstream, { frameInterval = 50, sharedClipboa
   server.on("upgrade", (req, socket) => {
     const shared = sharedClipboard && new URL(req.url,upstream).pathname === "/api/clipboard";
     const terminal = sharedClipboard && /^\/api\/terminals\/[^/]+\/stream$/.test(new URL(req.url, upstream).pathname);
-    if (!shared && !terminal && !["/api/vnc", "/api/claude-desktop/vnc"].includes(new URL(req.url, upstream).pathname)) { socket.destroy(); return; }
+    if (!shared && !terminal && !["/api/vnc", "/api/claude-desktop/vnc", "/api/desktop-instances/1234567890abcdef12345678/vnc", "/api/desktop-apps/qa/editor/vnc"].includes(new URL(req.url, upstream).pathname)) { socket.destroy(); return; }
     sockets.add(socket);
     stats.connections++;
     const key = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
@@ -68,7 +70,7 @@ export async function startDisplay(upstream, { frameInterval = 50, sharedClipboa
       makeFrame();
     };
     const sendPixelRect = (x, y, encoding, payload) => {
-      const update = Buffer.alloc(20);
+      const update = Buffer.alloc(16 + payload.length);
       update.writeUInt16BE(1, 2);
       update.writeUInt16BE(x, 4);
       update.writeUInt16BE(y, 6);
@@ -121,7 +123,10 @@ export async function startDisplay(upstream, { frameInterval = 50, sharedClipboa
         }
         if (!length) { socket.destroy(); return; }
         if (rfb.length < length) return;
-        if (type === 5) stats.pointer = { x: rfb.readUInt16BE(2), y: rfb.readUInt16BE(4) };
+        if (type === 5) {
+          stats.pointer = { x: rfb.readUInt16BE(2), y: rfb.readUInt16BE(4) };
+          if (rfb[1] & 1) stats.lastLeftPress = stats.pointer;
+        }
         if (type === 4) stats.keys.push({ down: Boolean(rfb[1]), symbol: rfb.readUInt32BE(4) });
         if (type === 248 && (rfb.readUInt32BE(4) & 0x80000000)) {
           const response = Buffer.from(rfb.subarray(0, length));
@@ -156,7 +161,7 @@ export async function startDisplay(upstream, { frameInterval = 50, sharedClipboa
     socket.on("error", () => {});
     socket.on("close", () => { clearInterval(timer); displays.delete(resize); framebufferWriters.delete(sendPixelRect); clipboardWriters.delete(clipboard); sharedWriters.delete(sharedWrite); terminalWriters.delete(terminalWrite); sharedSockets.delete(socket); sockets.delete(socket); stats.closed++; });
     if (terminal) terminalWrite("Terminal clipboard ready\r\n$ ");
-    else if (!shared) send(Buffer.from("RFB 003.008\n"));
+    else if (!shared && !(stallFirstHandshake && stats.connections === 1)) send(Buffer.from("RFB 003.008\n"));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
@@ -165,6 +170,11 @@ export async function startDisplay(upstream, { frameInterval = 50, sharedClipboa
     pauseFrames(paused) { framesPaused = paused; },
     sendPixel(x, y, [r, g, b]) {
       for (const write of framebufferWriters) write(x, y, 0, Buffer.from([r, g, b, 0])); // Raw in the client's RGBX format
+    },
+    resetVideo() {
+      const reset = Buffer.alloc(8);
+      reset.writeUInt32BE(2, 4); // Reset all H.264 contexts, no video payload.
+      for (const write of framebufferWriters) write(0, 0, 50, reset);
     },
     copyPixel(sourceX, sourceY, x, y) {
       const source = Buffer.alloc(4);

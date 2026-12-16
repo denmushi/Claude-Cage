@@ -17,7 +17,7 @@ func pendingInput(f *os.File) bool {
 		return false
 	}
 	if info.Mode().IsRegular() {
-		return info.Size() > 0
+		return pendingFileInput(f, info.Size())
 	}
 	if info.Mode()&(os.ModeNamedPipe|os.ModeSocket) == 0 {
 		return false

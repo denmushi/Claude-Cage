@@ -21,7 +21,7 @@ for path in record.get("vendor_files", []): print(path)' "$record_dir/app.json")
   # user's own files in the home folder.
   if [[ $source == apt || $source == deb ]] && [[ $package =~ ^[a-z0-9][a-z0-9+.-]{1,62}$ ]] && dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q ' installed$\| config-files$'; then
     printf '正在卸载应用文件…\n'
-    sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 purge -y "$package" </dev/null
+    cage_apt_get purge -y "$package"
   fi
   for path in "${facts[@]:2}"; do
     case "$path" in

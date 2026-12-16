@@ -1,6 +1,7 @@
 import { getKeycode, getKeysym } from "../.generated/novnc/core/input/util.js";
 import { api, writeClipboard, nativeAvailable, native } from "./api";
 import { translate } from "./message-catalog.mjs";
+import { shortcutKey } from "./platform.mjs";
 import { caretPollDelay, caretPollFast, caretFreshFor } from "./caret-poll.mjs";
 import {
   readClipboardContent,
@@ -21,7 +22,8 @@ export function installRemoteInput(
   const listeners = [],
     handled = new Set(),
     physical = new Set(),
-    remote = new Map();
+    remote = new Map(),
+    suspendedOption = new Map();
   let lastText = "",
     copyRequested = false,
     copyContext = "",
@@ -33,9 +35,11 @@ export function installRemoteInput(
     compositionSession = "",
     compositionSequence = 0,
     previewContext = "",
+    localPreedit = false,
     preedit = "",
     preview,
     caretState,
+    caretKnown = false,
     caretTimer,
     caretWait = caretPollFast,
     lastAction = Date.now(),
@@ -45,8 +49,10 @@ export function installRemoteInput(
     nativeOwned = false,
     nativeFailed = false,
     focusHandoff = null,
+    pendingAlt = null,
     lateSymbolComposition = false,
     pendingText = "",
+    pendingTarget = "",
     pendingTimer,
     clickedField = false,
     disposed = false;
@@ -59,7 +65,7 @@ export function installRemoteInput(
   target.className = "remote-text-input";
   target.style.cssText = "position:fixed;left:0;top:0";
   container.append(target);
-  transport.setKeyboardTarget(target);
+  const releaseKeyboardKey = transport.setKeyboardTarget(target);
   const on = (object, type, fn, options) => {
     object.addEventListener(type, fn, options);
     listeners.push(() => object.removeEventListener(type, fn, options));
@@ -141,12 +147,21 @@ export function installRemoteInput(
     }).catch(() => { if (owner === nativeOwner) { deactivateNative(); nativeFailed = true; } });
   };
   const position = (x, y) => {
-    target.style.left = `${Math.max(0, Math.min(x, window.innerWidth - 1))}px`;
+    const left = Math.max(0, Math.min(x, window.innerWidth - 1));
+    target.style.left = `${left}px`;
     target.style.top = `${Math.max(0, Math.min(y, window.innerHeight - 24))}px`;
+    if (webviewComposition()) {
+      // A 1px textarea scrolls its Pinyin text under the IME candidate window.
+      // Give the invisible control room for preedit without wrapping.
+      target.style.width = `${Math.min(480, window.innerWidth - left)}px`;
+      target.style.whiteSpace = "pre";
+    }
   };
   const showPreedit = () => {
-    const visible = composing && preedit && previewContext && previewContext === caretState?.context &&
-      !caretState.password && caretState.target === compositionTarget &&
+    const allowed = (localPreedit && !caretState?.password) ||
+      (previewContext && previewContext === caretState?.context &&
+        !caretState.password && caretState.target === compositionTarget);
+    const visible = composing && preedit && allowed &&
       compositionTarget === getTargetId() && isActive();
     if (!visible) { if (preview) preview.hidden = true; return; }
     if (!preview) {
@@ -155,11 +170,12 @@ export function installRemoteInput(
       preview.setAttribute("aria-hidden", "true");
       container.append(preview);
     }
+    const height = parseFloat(target.style.height) || 20;
     preview.textContent = preedit;
     preview.style.left = target.style.left;
     preview.style.top = target.style.top;
-    preview.style.fontSize = `${parseFloat(target.style.height) * 0.75}px`;
-    preview.style.lineHeight = target.style.height;
+    preview.style.fontSize = `${height * 0.75}px`;
+    preview.style.lineHeight = `${height}px`;
     preview.hidden = false;
   };
   const syncCaret = async () => {
@@ -175,8 +191,12 @@ export function installRemoteInput(
         canvas?.style?.setProperty("cursor", value.cursor, "important");
       }
       caretState = value?.available ? { ...value, target: id, time: Date.now() } : null;
+      caretKnown = true;
       if (!value?.available) { showPreedit(); deactivateNative(true); return; }
       if (!value.rect || value.rect[3] <= 0) return;
+      // Guest preedit advances its caret on each keystroke. Keep the WebView2
+      // textarea at the start of the composition so the host IME stays anchored.
+      if (composing && webviewComposition()) { showPreedit(); return; }
       const canvas = surface?.() || container.querySelector("canvas");
       const width = value.width || canvas?.width, imageHeight = value.height || canvas?.height;
       if (!width || !imageHeight) return;
@@ -215,6 +235,7 @@ export function installRemoteInput(
     (event) => {
       acted();
       flushText();
+      caretKnown = false;
       if (webviewComposition()) clickedField = true;
       // Cancel before noVNC queues a click into another remote field.
       if (composing) {
@@ -229,11 +250,13 @@ export function installRemoteInput(
     },
     true,
   );
-  // Each Windows IME batch belongs to the desktop that accepted the input.
-  // A pane can lose focus between the last input event and this queue write.
+  // A Win32 control can deliver a selected phrase one character at a time.
+  // Keep the original tab until the batch is handed to its input queue.
   const sendConfirmedText = (text) => {
-    insertText(text, { committed: true }).catch(() => {
-      onFallback(text, "文字输入未完成，请重新连接画面后重试");
+    const desktop = webviewComposition();
+    insertText(text, desktop ? { committed: true } : undefined).catch(() => {
+      if (desktop) onFallback(text, "文字输入未完成，请重新连接画面后重试");
+      else if (!disposed) onStatus("文字输入未完成，请重新连接画面后重试");
     });
   };
   const flushText = () => {
@@ -241,14 +264,18 @@ export function installRemoteInput(
     clearTimeout(pendingTimer);
     const text = pendingText;
     pendingText = "";
+    if (pendingTarget !== getTargetId()) {
+      onStatus("输入位置已切换，请重新输入");
+      return;
+    }
     sendConfirmedText(text);
   };
   const commit = (text) => {
     if (disposed || !isActive() || !text) return;
-    if (!webviewComposition()) {
-      insertText(text).catch(() => {
-        if (!disposed) onStatus("文字输入未完成，请重新连接画面后重试");
-      });
+    if (pendingText && pendingTarget !== getTargetId()) flushText();
+    if (!webviewComposition() && !(nativeOwned && window.chrome?.webview)) {
+      flushText();
+      sendConfirmedText(text);
       return;
     }
     // A single input event can contain an entire phrase or dictation. Keep it
@@ -258,7 +285,10 @@ export function installRemoteInput(
       sendConfirmedText(text);
       return;
     }
-    if (!pendingText) pendingTimer = setTimeout(flushText, 8);
+    if (!pendingText) {
+      pendingTarget = getTargetId();
+      pendingTimer = setTimeout(flushText, 8);
+    }
     pendingText += text;
   };
   // ASCII punctuation is left to the host input method so it can choose e.g.
@@ -321,6 +351,7 @@ export function installRemoteInput(
     composing = false;
     preedit = "";
     previewContext = "";
+    localPreedit = false;
     showPreedit();
     compositionTarget = "";
     compositionSession = "";
@@ -345,6 +376,8 @@ export function installRemoteInput(
       compositionSession = crypto.randomUUID().replaceAll("-", "");
       compositionSequence = 0;
       queueComposition({ mode: "begin", context: caretState.context });
+    } else if (webviewComposition() && afterClick && !caretState?.password) {
+      localPreedit = true;
     }
     void syncCaret();
   };
@@ -374,7 +407,7 @@ export function installRemoteInput(
     if (composing || event.isComposing) {
       preedit = target.value;
       showPreedit();
-      if (compositionSession && ["insertCompositionText", "insertFromComposition"].includes(event.inputType)) {
+      if (compositionSession && ["insertCompositionText", "insertFromComposition", "deleteContentBackward", "deleteCompositionText"].includes(event.inputType)) {
         queueComposition({
           mode: "update",
           text: target.value,
@@ -409,12 +442,6 @@ export function installRemoteInput(
     focusHandoff = null;
     if (!container.contains(event.target)) cancelCopy();
   }, true);
-  on(document, "visibilitychange", () => {
-    if (document.visibilityState === "hidden") {
-      focusHandoff = null;
-      cancelCopy();
-    }
-  });
   on(window, "cage-native-input", (event) => {
     const value = event.detail;
     if (disposed || !value || value.owner !== nativeOwner) return;
@@ -437,15 +464,24 @@ export function installRemoteInput(
       const key = new KeyboardEvent(value.kind, { ...value, bubbles: true, cancelable: true });
       key.cageNativeTextKey = value.textKey;
       key.cageNativeInput = true;
+      key.cageInterrupted = value.interrupted === true;
       target.dispatchEvent(key);
     }
   });
+  // Alt+click and Alt+drag need the modifier in the guest before the button.
+  on(container, "pointerdown", event => {
+    sendPendingAlt();
+    if (event.altKey) restoreOption();
+  }, true);
   on(container, "pointerup", () => {
     acted();
     setTimeout(() => void syncCaret(), 50);
   });
   // Scrolling moves the caret without moving focus.
-  on(container, "wheel", acted, { capture: true, passive: true });
+  on(container, "wheel", event => {
+    if (event.altKey) restoreOption();
+    acted();
+  }, { capture: true, passive: true });
   const say = (text) => {
     if (!disposed) onStatus(text);
   };
@@ -540,7 +576,7 @@ export function installRemoteInput(
     waitForCopy();
   };
   const paste = (text) => {
-    if (disposed) return;
+    if (disposed) return false;
     flushText();
     pending++;
     say("正在粘贴…");
@@ -555,6 +591,7 @@ export function installRemoteInput(
         say("粘贴连接未就绪，请重新连接画面后重试");
       },
     );
+    return true;
   };
   const receive = (content, preparation = preparePaste?.()) => {
     if (disposed || !isActive()) { preparation?.dispose(); return; }
@@ -580,7 +617,7 @@ export function installRemoteInput(
       },
     ).finally(() => preparation?.dispose());
   };
-  const readAndPaste = () => {
+  const readAndPaste = (shift = false) => {
     if (disposed || !isActive()) return;
     flushText();
     if (sharedClipboard()) {
@@ -594,7 +631,7 @@ export function installRemoteInput(
             (before?.available && (!after?.available || before.context !== after.context))) {
           throw new Error("粘贴位置已切换，请回到原输入位置重试");
         }
-        for (const key of shortcutKeys("v")) await sendKey(...key);
+        for (const key of shortcutKeys("v", shift)) await sendKey(...key);
         say("已粘贴");
       }).catch(error => say(error.message || "剪贴板尚未同步，请重新复制后重试"));
     }
@@ -610,7 +647,39 @@ export function installRemoteInput(
     }
     if (copyRequested) await receiveCopy({ id: getTargetId(), text: lastText, context: copyContext });
   });
+  // Electron opens its menu bar after a lone Alt press and release. Alt+Tab
+  // would produce exactly that once blur releases held keys, so outside Mac
+  // mode Alt waits for the next key, click or its own release.
+  const sendPendingAlt = () => {
+    if (!pendingAlt) return;
+    const [sym, code] = pendingAlt;
+    pendingAlt = null;
+    transport.sendKey(sym, code, true);
+    remote.set(code, sym);
+  };
+  // Option can be held by noVNC or by an earlier Command chord. Keep it
+  // released across word repeats, then restore it only for another gesture.
+  const suspendOption = () => {
+    for (const code of ["AltLeft", "AltRight"]) {
+      if (!physical.has(code) || suspendedOption.has(code)) continue;
+      let sym = remote.get(code);
+      if (sym !== undefined) {
+        transport.sendKey(sym, code, false);
+        remote.delete(code);
+      } else sym = releaseKeyboardKey?.(code);
+      if (sym != null) suspendedOption.set(code, sym);
+    }
+  };
+  const restoreOption = () => {
+    for (const [code, sym] of suspendedOption) {
+      transport.sendKey(sym, code, true);
+      remote.set(code, sym);
+    }
+    suspendedOption.clear();
+  };
   const release = () => {
+    pendingAlt = null;
+    suspendedOption.clear();
     flushText();
     cancelCopy();
     cancelSymbols();
@@ -620,7 +689,11 @@ export function installRemoteInput(
     handled.clear();
   };
   on(window, "cage-input-interrupted", () => { focusHandoff = null; });
-  on(window, "cage-window-deactivated", () => { focusHandoff = null; });
+  const deactivateWindow = () => { focusHandoff = null; release(); };
+  on(window, "cage-window-deactivated", deactivateWindow);
+  on(document, "visibilitychange", () => {
+    if (document.visibilityState === "hidden") deactivateWindow();
+  });
   on(window, "blur", () => {
     // Moving between the native editor and WebView2 also raises DOM blur.
     if (!window.chrome?.webview) focusHandoff = null;
@@ -637,6 +710,15 @@ export function installRemoteInput(
       acted();
       if ((event.isTrusted || event.cageNativeInput) && (!copyContext || ["Enter", " ", "Tab"].includes(event.key) ||
           event.ctrlKey || event.metaKey || event.altKey)) prepareCopy();
+      if (event.key === "Alt" && mode() !== "mac") {
+        const code = getKeycode(event);
+        physical.add(code);
+        if (!remote.has(code)) pendingAlt = [getKeysym(event), code];
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      sendPendingAlt();
       if (
         composing ||
         event.isComposing ||
@@ -654,9 +736,11 @@ export function installRemoteInput(
           event.metaKey &&
           /^Key[A-Z]$/.test(code) &&
           !/^[a-z]$/i.test(event.key),
-        key = malformedCommandLetter
-          ? code[3].toLowerCase()
-          : event.key.toLowerCase();
+        key = malformedCommandLetter ? code[3].toLowerCase() : shortcutKey(event, code);
+      const wordEdit = mapping && event.altKey && !event.metaKey && !event.ctrlKey &&
+        (["ArrowLeft", "ArrowRight"].includes(event.key) ||
+         (!event.shiftKey && ["Backspace", "Delete"].includes(event.key)));
+      if (!wordEdit && event.altKey && event.key !== "Shift" && event.key !== "Alt") restoreOption();
       if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) physical.add(code);
       if (event.key === "Shift") {
         const sym = getKeysym(event);
@@ -701,9 +785,9 @@ export function installRemoteInput(
         event.stopImmediatePropagation();
         handled.add(code);
         if (key === "v") {
-          if (nativeAvailable()) {
+          if (nativeAvailable() || event.key.toLowerCase() !== "v") {
             event.preventDefault();
-            void readAndPaste();
+            void readAndPaste(event.shiftKey);
           } else {
             target.value = "";
             target.focus({ preventScroll: true });
@@ -714,11 +798,8 @@ export function installRemoteInput(
         }
         return;
       }
-      if (
-        mapping &&
-        event.metaKey &&
-        !["Meta", "Shift", "Control", "Alt", "CapsLock"].includes(event.key)
-      ) {
+      if (wordEdit || (mapping && event.metaKey &&
+          !["Meta", "Shift", "Control", "Alt", "CapsLock"].includes(event.key))) {
         let sym = getKeysym(event);
         if (
           (malformedCommandLetter || sym === null || sym < 32) &&
@@ -734,7 +815,10 @@ export function installRemoteInput(
               ? [0xffe2, "ShiftRight"]
               : [0xffe1, "ShiftLeft"];
           transport.sendKey(...modifier, true);
-          if (event.shiftKey) transport.sendKey(...shift, true);
+          // Ctrl must be down before releasing Option to avoid a lone Alt
+          // tap opening the application menu.
+          if (wordEdit) suspendOption();
+          if (event.shiftKey && !remote.has(shift[1])) transport.sendKey(...shift, true);
           transport.sendKey(sym, code, true);
           transport.sendKey(sym, code, false);
           if (event.shiftKey && !held("Shift")) transport.sendKey(...shift, false);
@@ -746,16 +830,18 @@ export function installRemoteInput(
         }
       }
       if (mapping && event.key === "Meta") event.stopImmediatePropagation();
-      if (!event.metaKey && !event.ctrlKey && [...event.key].length === 1 &&
+      const altGr = event.ctrlKey && event.altKey;
+      const nonTextSurface = Boolean(caretRect && caretKnown && !caretState?.available);
+      if (!event.metaKey && (!event.ctrlKey || altGr) && [...event.key].length === 1 &&
           event.key.codePointAt(0) > 127) {
-        // Fullwidth punctuation may arrive without a composition session.
-        // Sending it as an X11 keysym can silently drop it in X0tigervnc.
+        // Fullwidth punctuation and Windows AltGr symbols may arrive without a
+        // composition session. Sending them as X11 keysyms can drop them in Xvnc.
         event.preventDefault();
         event.stopImmediatePropagation();
         handled.add(code);
         commit(event.key);
       } else if (!event.cageNativeTextKey && !event.metaKey && !event.ctrlKey && !event.altKey &&
-          event.key.length === 1 && /[^a-zA-Z0-9 ]/.test(event.key)) {
+          !nonTextSurface && event.key.length === 1 && /[^a-zA-Z0-9 ]/.test(event.key)) {
         // Let the host input method choose punctuation (e.g. ? -> ？).
         // The resulting input event carries the actual character to insert.
         // If it never arrives (some third-party methods), submit the literal
@@ -784,6 +870,18 @@ export function installRemoteInput(
       // noVNC ignores releases for keys it never sent. Let keyup through so a
       // modifier pressed before composition can still be released normally.
       physical.delete(code);
+      suspendedOption.delete(code);
+      if (pendingAlt?.[1] === code) {
+        const [sym] = pendingAlt;
+        pendingAlt = null;
+        if (focused() && !event.cageInterrupted) {
+          transport.sendKey(sym, code, true);
+          transport.sendKey(sym, code, false);
+        }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
       if (remote.has(code)) {
         transport.sendKey(remote.get(code), code, false);
         remote.delete(code);

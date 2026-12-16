@@ -1,0 +1,57 @@
+diff --git a/pkg/reversesshfs/rooted.go b/pkg/reversesshfs/rooted.go
+index 12670807..7ac802ee 100644
+--- a/pkg/reversesshfs/rooted.go
++++ b/pkg/reversesshfs/rooted.go
+@@ -480,8 +480,11 @@ func (d *dirLister) ListAt(ls []os.FileInfo, offset int64) (int, error) {
+ 	}
+ 	for len(d.buf) < len(ls) && !d.eof {
+ 		fis, err := d.f.Readdir(len(ls) - len(d.buf))
+-		if linkErr := presentGuestLinks(d.f, fis); linkErr != nil {
+-			return 0, linkErr
++		// Cloud grants expose host files, just like cloudHandlers.Lstat.
++		if !d.cloud {
++			if linkErr := presentGuestLinks(d.f, fis); linkErr != nil {
++				return 0, linkErr
++			}
+ 		}
+ 		d.buf = append(d.buf, fis...)
+ 		if errors.Is(err, io.EOF) {
+diff --git a/pkg/reversesshfs/rooted_windows_test.go b/pkg/reversesshfs/rooted_windows_test.go
+index 76d8d87e..a3441909 100644
+--- a/pkg/reversesshfs/rooted_windows_test.go
++++ b/pkg/reversesshfs/rooted_windows_test.go
+@@ -261,6 +261,34 @@ func TestRootedGuestSymlink(t *testing.T) {
+ 	}
+ }
+ 
++func TestCloudListingKeepsLocalLinkPrivate(t *testing.T) {
++	local, root := setupRooted(t, false)
++	if err := local.Symlink("/usr/bin/python3", filepath.Join(root, "src", "python")); err != nil {
++		t.Fatal(err)
++	}
++	_, remote := cloudClient(t, root, true)
++	if _, err := remote.ReadLink("/src/python"); err == nil {
++		t.Fatal("remote share revealed a local link target")
++	}
++	info, err := remote.Lstat("/src/python")
++	if err != nil {
++		t.Fatal(err)
++	}
++	entries, err := remote.ReadDir("/src")
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, e := range entries {
++		if e.Name() == "python" {
++			if e.Mode().Type() != info.Mode().Type() || e.Size() != info.Size() {
++				t.Fatalf("remote listing exposes local link (%v, %d), stat returned (%v, %d)", e.Mode(), e.Size(), info.Mode(), info.Size())
++			}
++			return
++		}
++	}
++	t.Fatal("missing entry in remote listing")
++}
++
+ func TestRootedGuestSymlinkKeepsOrdinarySystemFile(t *testing.T) {
+ 	c, root, h := setupRootedHandlers(t, false)
+ 	name := filepath.Join(root, "src", "ordinary")

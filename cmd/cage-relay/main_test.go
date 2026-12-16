@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/relay"
 	"github.com/gorilla/websocket"
-	"github.com/sylvinus/agent-vm/internal/relay"
 )
 
 func TestTokenFileValidation(t *testing.T) {

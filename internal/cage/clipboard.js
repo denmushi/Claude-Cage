@@ -93,8 +93,14 @@ function paste(text) {
 }
 async function readAndPaste() {
     if (!connected()) return;
-    try { paste(await navigator.clipboard.readText()); }
-    catch {
+    const rfb = UI.rfb;
+    const target = document.activeElement;
+    const stillCurrent = () => UI.connected && UI.rfb === rfb && document.activeElement === target;
+    try {
+        const text = await navigator.clipboard.readText();
+        if (stillCurrent()) paste(text);
+    } catch {
+        if (!stillCurrent()) return;
         field.value = '';
         panel.hidden = false;
         field.focus();
@@ -148,8 +154,9 @@ function commandShortcut(event) {
 }
 document.addEventListener('keydown', event => {
     if (!remoteFocused()) return;
-    const key = event.key.toLowerCase();
     const code = getKeycode(event);
+    const key = !event.isComposing && /^[^\x00-\x7f]$/u.test(event.key) && /^Key[CVX]$/.test(code)
+        ? code[3].toLowerCase() : event.key.toLowerCase();
     if (['Shift', 'Control', 'Alt'].includes(event.key)) physicalModifiers.add(code);
     // noVNC normally synthesizes immediate key-up while Command is held,
     // even for Shift. Own these modifier pairs so Cmd+Shift+Z keeps Shift.
@@ -167,6 +174,12 @@ document.addEventListener('keydown', event => {
         event.stopImmediatePropagation();
         handledKeys.add(code);
         if (pasteClipboard) {
+            // WebKit may omit the native paste event for a non-Latin Ctrl+V.
+            if (event.key.toLowerCase() !== 'v') {
+                event.preventDefault();
+                void readAndPaste();
+                return;
+            }
             pasteTarget.value = '';
             pasteTarget.focus({preventScroll:true});
             say('等待本机粘贴事件…');

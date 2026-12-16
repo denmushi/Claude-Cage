@@ -11,10 +11,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 const controlProtocol = 1
@@ -208,7 +208,7 @@ func controllerVMOwners(profile string) ([]string, error) {
 		}
 		return []string{fmt.Sprintf("%s/%d", state.ContainerID, state.PID)}, nil
 	}
-	records, err := filepath.Glob(filepath.Join(profile, "state", "lima", "*", "cage-running.json"))
+	records, err := cage.RunningRecordPaths(filepath.Join(profile, "state", "lima"))
 	if err != nil {
 		return nil, err
 	}

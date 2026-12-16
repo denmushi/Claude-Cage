@@ -126,8 +126,10 @@ func TestInfrastructureDNSAllUnavailableAndCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := resolveInfrastructureWith(ctx, "example.com", server.Client(), servers); !errors.Is(err, context.Canceled) {
-		t.Fatal("cancellation was not preserved", err)
+	for _, endpoints := range [][]string{servers, nil} {
+		if _, err := resolveInfrastructureWith(ctx, "example.com", server.Client(), endpoints); !errors.Is(err, context.Canceled) {
+			t.Fatal("cancellation was not preserved", err)
+		}
 	}
 }
 
@@ -158,6 +160,24 @@ func TestRuntimeUsesRedundantBootstrapWithoutChangingBusinessDNS(t *testing.T) {
 	}
 	if !reflect.DeepEqual(config.DNS.Names, []string{"https://1.1.1.1/dns-query#" + Group}) || (len(config.Rules) < 2 || config.Rules[0] != "IN-USER,cage,"+Group || config.Rules[len(config.Rules)-1] != "MATCH,REJECT") {
 		t.Fatal("bootstrap fallback changed business routing", config)
+	}
+}
+
+func TestBootstrapDNSUsesNumericEndpointsThatAnswerWhenOneIsDiscarded(t *testing.T) {
+	want := []string{
+		"https://223.5.5.5/dns-query",
+		"https://223.6.6.6/dns-query",
+		"https://1.12.12.12/dns-query",
+		"https://1.1.1.1/dns-query",
+	}
+	if !reflect.DeepEqual(BootstrapDNSURLs(), want) {
+		t.Fatalf("node resolver defaults = %v", BootstrapDNSURLs())
+	}
+	for _, raw := range want {
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Scheme != "https" || net.ParseIP(parsed.Hostname()) == nil {
+			t.Fatalf("bootstrap DoH must be numeric HTTPS: %s", raw)
+		}
 	}
 }
 

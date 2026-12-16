@@ -2,9 +2,36 @@ package workbench
 
 import (
 	"errors"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
+
+func TestPackageFailurePreservesInstallProxyRejection(t *testing.T) {
+	const log = "E: Failed to fetch [url] Invalid response from proxy: HTTP/1.1 403 Forbidden\n" +
+		"E: Failed to fetch [url] SSL connection failed: unexpected eof while reading\n" +
+		"APT_FAILED exit=100 command=apt-get update\n"
+	cause := errors.New("exit status 1")
+	rejected := maintenanceProxyFailure("安装或更新环境软件", cause, []string{"blocked.example:443"}, "", log)
+	message := diagnostics.Redact(rejected.Error())
+	if strings.Contains(message, "blocked.example") {
+		t.Fatalf("proxy destination leaked into the job log: %v", message)
+	}
+	if got := diagnostics.Redact("package.source.blocked （代码 package.source.blocked.example）"); strings.Contains(got, "package.source") {
+		t.Fatalf("an ordinary hostname was treated as a diagnostic: %s", got)
+	}
+	err := packageInstallFailure("启动环境", cause, log+message+"\n")
+	if usererror.Code(err) != maintenanceBlockedCode || !strings.Contains(err.Error(), "安装代理已拦截") || strings.Contains(err.Error(), "blocked.example") {
+		t.Fatalf("wrong job failure or exposed destination: %v", err)
+	}
+	if err := packageInstallFailure("启动环境", cause, message+"\n"+log); err == nil || !strings.Contains(err.Error(), "下载连接提前中断") {
+		t.Fatalf("stale denial from a previous attempt: %v", err)
+	}
+}
 
 func TestPackageInstallFailureClassification(t *testing.T) {
 	const cmd = "APT_FAILED exit=100 command=apt-get install -y --no-install-recommends git curl ripgrep\n"
@@ -39,6 +66,61 @@ func TestPackageInstallFailureClassification(t *testing.T) {
 	}
 }
 
+// Issue #1448: only a package-manager lock held by another live process is recoverable by
+// waiting. Interrupted or broken package state and missing permissions keep the
+// plain, non-retryable failure.
+func TestPackageInstallFailureLockBusyIsRecoverable(t *testing.T) {
+	const services = "APT_FAILED exit=100 command=apt-get install -y --no-install-recommends tigervnc-standalone-server xdg-utils\n"
+	const update = "APT_FAILED exit=100 command=apt-get update\n"
+	const replay = "APT_FAILED exit=2 command=dpkg --configure -a\n"
+	for _, tc := range []struct {
+		name, log, reason string
+		busy              bool
+	}{
+		{"lists-lock", "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 812 (apt-get)\nN: Be aware that removing the lock file is not a solution and may break your system.\nE: Unable to lock directory /var/lib/apt/lists/\n" + update, aptLockBusyReason, true},
+		{"lists-permission", "E: Could not open lock file /var/lib/apt/lists/lock - open (13: Permission denied)\nE: Unable to lock directory /var/lib/apt/lists/\n" + update, "没有取得软件包管理所需的系统权限", false},
+		{"frontend-lock", "Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (unattended-upgr)\nE: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (unattended-upgr)\nN: Be aware that removing the lock file is not a solution and may break your system.\nE: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?\n" + services, aptLockBusyReason, true},
+		{"old-wait-then-missing", "Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812\nE: Unable to locate package fixture\n" + services, "软件源中找不到", false},
+		{"legacy-lock", "E: Could not get lock /var/lib/dpkg/lock-frontend - open (11: Resource temporarily unavailable)\n" + services, aptLockBusyReason, true},
+		{"dpkg-replay-lock", "dpkg: error: dpkg frontend lock was locked by another process with pid 812\nNote: removing the lock file is always wrong, can damage the locked area\n" + replay, aptLockBusyReason, true},
+		{"dpkg-named-holder", "dpkg: error: dpkg frontend lock was locked by /usr/bin/python3.13 process with pid 2\n" + replay, aptLockBusyReason, true},
+		{"permission", "E: Could not open lock file /var/lib/dpkg/lock-frontend - open (13: Permission denied)\nE: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), are you root?\n" + services, "没有取得软件包管理所需的系统权限", false},
+		{"interrupted", "E: dpkg was interrupted, you must manually run 'sudo dpkg --configure -a' to correct the problem.\n" + services, "上次中断的软件安装未能自动补完", false},
+		{"broken", "The following packages have unmet dependencies:\n openbox : Depends: libobt2v5 but it is not going to be installed\nE: Unable to correct problems, you have held broken packages.\n" + services, "没有可识别的原因", false},
+		{"replay-fails", "dpkg: error processing package openbox (--configure):\n installed openbox package post-installation script subprocess returned error exit status 1\n" + replay, "没有可识别的原因", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := packageInstallFailure("配置桌面服务", errors.New("exit status 1"), tc.log)
+			if err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("reason %q missing: %v", tc.reason, err)
+			}
+			var recovery *jobRecoveryError
+			busy := errors.As(err, &recovery) && recovery.Recovery == PackageManagerBusyRecovery
+			if busy != tc.busy {
+				t.Fatalf("busy = %t, want %t: %v", busy, tc.busy, err)
+			}
+			if tc.busy && (!strings.Contains(err.Error(), "package.lock.busy") || !strings.Contains(err.Error(), "不会删除锁文件")) {
+				t.Fatalf("busy failure lacks code or safe next step: %v", err)
+			}
+		})
+	}
+}
+
+func TestPackageManagerBusyReachesJobRecovery(t *testing.T) {
+	var manager jobManager
+	defer manager.close()
+	log := "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (apt-get)\nAPT_FAILED exit=100 command=apt-get install -y xdg-utils\n"
+	if _, err := manager.submit(&sync.Mutex{}, "start", 0, nil, nil, func() error {
+		return packageInstallFailure("配置桌面服务", errors.New("exit status 100"), log)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job := awaitJobIdle(t, &manager)
+	if job.Recovery != PackageManagerBusyRecovery || !strings.Contains(job.Error, aptLockBusyReason) {
+		t.Fatalf("job = %+v", job)
+	}
+}
+
 func TestPackageInstallFailureWithoutMarkerFallsBack(t *testing.T) {
 	if err := packageInstallFailure("安装", errors.New("x"), "Installing base packages...\nboom"); err != nil {
 		t.Fatalf("no evidence must keep the generic path: %v", err)
@@ -55,6 +137,53 @@ func TestPackageInstallFailureBoundsAndRedacts(t *testing.T) {
 	}
 	if len(msg) > 1500 || strings.Count(msg, "noise") > aptTailLines {
 		t.Fatalf("not bounded: %d", len(msg))
+	}
+}
+
+// The first-boot Debian dependency script runs under cloud-init, and Lima
+// relays its output as `[cloud-init] …` lines, bare or inside logrus msg="…".
+// Its APT marker must still name the stage, not end as a bare exit 1 (#1486).
+func TestPackageInstallFailureReadsCloudInitRelayedMarker(t *testing.T) {
+	guest := []string{
+		"Updating Debian APT 3.0.3 to a version with the delayed-item memory fix...",
+		"Get:1 http://deb.debian.org/debian-security trixie-security/main amd64 apt amd64 3.0.4 [1,404 kB]",
+		"Err:2 http://deb.debian.org/debian-security trixie-security/main amd64 libapt-pkg7.0 amd64 3.0.4",
+		"  403  Forbidden [IP: 151.101.2.132 80]",
+		"E: Failed to fetch http://deb.debian.org/debian-security/pool/updates/main/a/apt/libapt-pkg7.0_3.0.4_amd64.deb  403  Forbidden [IP: 151.101.2.132 80]",
+		"E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+		"APT_FAILED exit=100 command=apt-get install -y --only-upgrade --no-install-recommends apt libapt-pkg7.0",
+		"+ CODE=1",
+		"+ exit 1",
+	}
+	logrus := func(s string) string {
+		return `time="2026-12-04T10:00:00+08:00" level=info msg=` + strconv.Quote("[cloud-init] "+s)
+	}
+	for name, wrap := range map[string]func(string) string{
+		"logrus": logrus,
+		"bare":   func(s string) string { return "[cloud-init] " + s },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var log strings.Builder
+			for _, line := range guest {
+				log.WriteString(wrap(line) + "\n")
+			}
+			log.WriteString("Error: Failed to start base VM. Full log: local diagnostic logs\n")
+			err := packageInstallFailure("安装基础依赖", errors.New("exit status 1"), log.String())
+			if err == nil {
+				t.Fatal("a relayed APT marker fell back to the bare exit status")
+			}
+			msg := err.Error()
+			for _, want := range []string{"安装基础依赖失败", "APT 未能从软件源下载部分文件", "失败命令：apt-get install", "涉及软件包：apt libapt-pkg7.0", "403  Forbidden", "可复用缓存"} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("missing %q: %s", want, msg)
+				}
+			}
+			for _, bad := range []string{"deb.debian.org", "151.101", "http://", "time=", "msg=", "[cloud-init]", "退出码"} {
+				if strings.Contains(msg, bad) {
+					t.Fatalf("leaked %q: %s", bad, msg)
+				}
+			}
+		})
 	}
 }
 

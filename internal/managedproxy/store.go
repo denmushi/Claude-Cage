@@ -4,6 +4,7 @@ package managedproxy
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,37 +19,65 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/exitpolicy"
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/exitpolicy"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"go.yaml.in/yaml/v3"
 )
 
 const Group = "CAGE"
 const MaxImport = 8 << 20
 const maxStoreSize = 32 << 20
+const legacyDefaultPort = 17896
 
 type Node struct {
 	ID     string         `json:"id"`
 	Name   string         `json:"name"`
 	Type   string         `json:"type"`
 	Config map[string]any `json:"config"`
+	// Nil follows the current source. Never overwrite the imported option.
+	RealityMLKEM *bool `json:"reality_mlkem,omitempty"`
 }
+
+func (n Node) SupportsRealityMLKEM() bool {
+	options, _ := n.Config["reality-opts"].(map[string]any)
+	key, _ := options["public-key"].(string)
+	return n.Type == "vless" && key != ""
+}
+
+// A refresh preserves the choice only while the same source and named
+// REALITY node exist. A removed node must not leave a preference behind.
+func retainRealityOverrides(previous, next []Node) {
+	overrides := make(map[string]*bool)
+	for _, n := range previous {
+		if n.RealityMLKEM != nil && n.SupportsRealityMLKEM() {
+			overrides[n.ID] = n.RealityMLKEM
+		}
+	}
+	for i := range next {
+		if choice := overrides[next[i].ID]; choice != nil && next[i].SupportsRealityMLKEM() {
+			next[i].RealityMLKEM = choice
+		}
+	}
+}
+
 type Source struct {
-	ID        string      `json:"id"`
-	Name      string      `json:"name"`
-	URL       string      `json:"url,omitempty"`
-	Interval  int         `json:"interval_hours"`
-	Updated   time.Time   `json:"updated_at"`
-	Attempted time.Time   `json:"attempted_at"`
-	Error     string      `json:"error,omitempty"`
-	Usage     string      `json:"usage,omitempty"`
-	Nodes     []Node      `json:"nodes"`
-	Skipped   []NodeIssue `json:"skipped,omitempty"`
-	NodeDNS   []string    `json:"node_dns,omitempty"`
+	ID        string                 `json:"id"`
+	Name      string                 `json:"name"`
+	URL       string                 `json:"url,omitempty"`
+	Interval  int                    `json:"interval_hours"`
+	Updated   time.Time              `json:"updated_at"`
+	Attempted time.Time              `json:"attempted_at"`
+	Error     string                 `json:"error,omitempty"`
+	Usage     string                 `json:"usage,omitempty"`
+	Nodes     []Node                 `json:"nodes"`
+	Skipped   []NodeIssue            `json:"skipped,omitempty"`
+	Relays    map[string]*RelayGroup `json:"relays,omitempty"`
+	NodeDNS   []string               `json:"node_dns,omitempty"`
 }
 type Store struct {
 	Version      int                          `json:"version"`
 	Port         int                          `json:"port"`
+	AutoPort     bool                         `json:"auto_port"`
 	Auth         string                       `json:"auth"`
 	Revision     string                       `json:"revision"`
 	Selected     string                       `json:"selected"`
@@ -60,6 +89,8 @@ type Store struct {
 	// applied, so a core restarted from this store keeps using them.
 	GuestDNS     []string `json:"guest_dns,omitempty"`
 	BootstrapDNS []string `json:"bootstrap_dns,omitempty"`
+
+	validatePending bool
 }
 
 // NodeResolvers resolve proxy server names on the host network.
@@ -160,14 +191,23 @@ func readStore(profile string) (b []byte, missing bool, err error) {
 }
 
 func parseStore(b []byte, missing bool) (Store, error) {
-	var s Store
 	if missing {
-		return Store{Version: 1, Port: 17896, Auth: Token(), Sources: []Source{}}, nil
+		return Store{Version: 1, Port: legacyDefaultPort, AutoPort: true, Auth: Token(), Sources: []Source{}}, nil
 	}
-	if len(b) > maxStoreSize || json.Unmarshal(b, &s) != nil || s.Version != 1 || s.Port < 1024 || s.Port > 65535 || len(s.Auth) != 48 {
-		return s, errors.New("Cage 代理配置无效，请恢复私有配置备份")
+	var record struct {
+		Store
+		AutoPort *bool `json:"auto_port"`
 	}
-	return s, nil
+	if len(b) > maxStoreSize || json.Unmarshal(b, &record) != nil || record.Version != 1 || record.Port < 1024 || record.Port > 65535 || len(record.Auth) != 48 {
+		return record.Store, errors.New("Cage 代理配置无效，请恢复私有配置备份")
+	}
+	// A legacy profile with the former default keeps it while free. Newer
+	// records distinguish a manual selection of the same number from auto.
+	record.Store.AutoPort = record.Port == legacyDefaultPort
+	if record.AutoPort != nil {
+		record.Store.AutoPort = *record.AutoPort
+	}
+	return record.Store, nil
 }
 func Write(path string, data []byte) error {
 	if err := host.EnsurePrivateDir(filepath.Dir(path)); err != nil {
@@ -225,11 +265,32 @@ func (s *Store) Import(name, rawURL string, data []byte, id string, interval int
 	return err
 }
 
+// RouteRemovedError reports a refresh that leaves the applied route without
+// one of its hops. The store is unchanged when it is returned.
+type RouteRemovedError struct{ Message string }
+
+func (e *RouteRemovedError) Error() string { return e.Message }
+
 // ImportWithPruned imports or refreshes a source. When refreshing a source that
 // supplies nodes for a custom auto-switch relay pool, removed candidates are
 // pruned automatically as long as at least one usable candidate remains; the
 // pruned count is returned so the caller can inform the user.
 func (s *Store) ImportWithPruned(name, rawURL string, data []byte, id string, interval int, usage string) (int, error) {
+	return s.importSource(name, rawURL, data, id, interval, usage, false)
+}
+
+// ImportDroppingRoute refreshes a source the user accepted to disconnect for.
+// A route that loses a hop is cleared as a whole rather than shortened, so
+// traffic never moves to another exit until the user applies one.
+func (s *Store) ImportDroppingRoute(name, rawURL string, data []byte, id string, interval int, usage string) (int, error) {
+	return s.importSource(name, rawURL, data, id, interval, usage, true)
+}
+
+func (s *Store) clearRoute() {
+	s.Selected, s.Chain, s.RouteHops = "", nil, nil
+}
+
+func (s *Store) importSource(name, rawURL string, data []byte, id string, interval int, usage string, dropRoute bool) (int, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 100 {
 		return 0, errors.New("请填写 1–100 字节的来源名称")
@@ -240,7 +301,8 @@ func (s *Store) ImportWithPruned(name, rawURL string, data []byte, id string, in
 	if id == "" {
 		id = Token()[:16]
 	}
-	nodes, skipped, err := parseNodes(data, id)
+	relays := map[string]*RelayGroup{}
+	nodes, skipped, err := parseSourceNodes(data, id, relays)
 	if err != nil {
 		return 0, err
 	}
@@ -248,11 +310,18 @@ func (s *Store) ImportWithPruned(name, rawURL string, data []byte, id string, in
 	if err != nil {
 		return 0, err
 	}
-	src := Source{ID: id, Name: name, URL: rawURL, Interval: interval, Updated: time.Now(), Attempted: time.Now(), Nodes: nodes, Usage: usage, Skipped: skipped, NodeDNS: nodeDNS}
+	src := Source{ID: id, Name: name, URL: rawURL, Interval: interval, Updated: time.Now(), Attempted: time.Now(), Nodes: nodes, Usage: usage, Skipped: skipped, NodeDNS: nodeDNS, Relays: relays}
 	for i := range s.Sources {
 		if s.Sources[i].ID == id {
+			retainRealityOverrides(s.Sources[i].Nodes, src.Nodes)
 			if len(s.RouteHops) > 0 {
 				nextHops, pruned, err := s.refreshRouteHopsForSource(i, src)
+				var removed *RouteRemovedError
+				if dropRoute && errors.As(err, &removed) {
+					s.Sources[i] = src
+					s.clearRoute()
+					return 0, nil
+				}
 				if err != nil {
 					return 0, err
 				}
@@ -276,6 +345,11 @@ func (s *Store) ImportWithPruned(name, rawURL string, data []byte, id string, in
 			}
 			for _, old := range s.Sources[i].Nodes {
 				if required[old.ID] && !available[old.ID] {
+					if dropRoute {
+						s.Sources[i] = src
+						s.clearRoute()
+						return 0, nil
+					}
 					reason := "节点未包含在更新中"
 					for _, issue := range skipped {
 						if issue.Name == old.Name {
@@ -283,7 +357,20 @@ func (s *Store) ImportWithPruned(name, rawURL string, data []byte, id string, in
 							break
 						}
 					}
-					return 0, fmt.Errorf("订阅更新移除或跳过了当前出口或中转节点 %q：%s；原配置已保留，请先应用其他节点再更新", old.Name, reason)
+					return 0, &RouteRemovedError{fmt.Sprintf("订阅更新移除或跳过了当前出口或中转节点 %q：%s；原配置已保留，请先应用其他节点再更新", old.Name, reason)}
+				}
+			}
+			entry := s.Selected
+			if len(s.Chain) > 0 {
+				entry = s.Chain[0]
+			}
+			for _, n := range nodes {
+				if n.ID == entry && n.NeedsRelay() {
+					if !dropRoute {
+						return 0, &RouteRemovedError{ErrRelayRequired.Error()}
+					}
+					s.clearRoute()
+					break
 				}
 			}
 			s.Sources[i] = src
@@ -332,6 +419,25 @@ func unsafeField(key string, value any) bool {
 	return unsafeOption(value)
 }
 
+// inlineWireGuardPrivateKey reports whether value is an inline WireGuard
+// private key: exactly 32 bytes of canonical standard Base64. The bundled
+// core decodes private-key with base64.StdEncoding and does not read a file.
+// A path, a wrong length, or any other encoding fails that check. The shared
+// unsafeField still treats every private-key as a file reference; import
+// removes a validated top-level WireGuard key before that walk.
+func inlineWireGuardPrivateKey(value any) bool {
+	key, ok := value.(string)
+	return ok && canonicalWireGuardPrivateKey(key)
+}
+
+func canonicalWireGuardPrivateKey(key string) bool {
+	raw, err := base64.StdEncoding.DecodeString(key)
+	if err != nil || len(raw) != 32 {
+		return false
+	}
+	return base64.StdEncoding.EncodeToString(raw) == key
+}
+
 // Route returns the actual hops from entry to exit. Explicit UI chains override
 // dialers at runtime without modifying subscription nodes or their credentials.
 func (s Store) Route() ([]string, error) {
@@ -339,18 +445,18 @@ func (s Store) Route() ([]string, error) {
 }
 
 func (s Store) route(blocked map[string]string) ([]string, error) {
-	if len(s.RouteHops) > 0 {
-		hops, err := s.resolveRoute(blocked, 1)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]string, len(hops))
-		for i, hop := range hops {
-			out[i] = hop.targetName()
-		}
-		return out, nil
+	if len(s.RouteHops) == 0 {
+		return s.routeLegacy(blocked)
 	}
-	return s.routeLegacy(blocked)
+	hops, err := s.resolveRoute(blocked, 1)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(hops))
+	for i, hop := range hops {
+		out[i] = hop.targetName()
+	}
+	return out, nil
 }
 
 func (s Store) routeLegacy(blocked map[string]string) ([]string, error) {
@@ -362,9 +468,13 @@ func (s Store) routeLegacy(blocked map[string]string) ([]string, error) {
 			return nil, errors.New("代理链与最终出口不一致，请重新配置代理")
 		}
 		seen := map[string]bool{}
-		for _, id := range s.Chain {
-			if _, ok := s.Find(id); !ok {
+		for i, id := range s.Chain {
+			n, ok := s.Find(id)
+			if !ok {
 				return nil, errors.New("代理链中的节点已被移除，请重新选择；原配置已保留")
+			}
+			if i == 0 && n.NeedsRelay() {
+				return nil, ErrRelayRequired
 			}
 			if seen[id] {
 				return nil, errors.New("代理链不能重复使用同一个节点")
@@ -376,6 +486,16 @@ func (s Store) routeLegacy(blocked map[string]string) ([]string, error) {
 	var reversed []string
 	seen := map[string]bool{}
 	for id := s.Selected; id != ""; {
+		if id == pendingDialer {
+			if s.validatePending {
+				break
+			}
+			return nil, ErrRelayRequired
+		}
+		if relay := s.importedRelay(id); relay != nil {
+			reversed = append(reversed, id)
+			break
+		}
 		n, ok := s.Find(id)
 		if !ok || seen[id] {
 			return nil, errors.New("导入的代理链存在循环或缺失节点，请检查来源配置")
@@ -388,6 +508,14 @@ func (s Store) routeLegacy(blocked map[string]string) ([]string, error) {
 		reversed[i], reversed[j] = reversed[j], reversed[i]
 	}
 	return s.checkRouteNodes(reversed, blocked)
+}
+
+// ForNodeValidation picks an exit in a temporary core configuration. A
+// pending node keeps its rejecting dialer while Mihomo checks its parameters.
+func (s Store) ForNodeValidation(id string) Store {
+	s.Selected, s.Chain, s.RouteHops = id, nil, nil
+	s.validatePending = true
+	return s
 }
 
 func (s Store) Runtime(profile string) ([]byte, error) {
@@ -409,8 +537,11 @@ func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
 				continue
 			}
 			config := make(map[string]any, len(n.Config))
-			for key, value := range n.Config {
-				config[key] = value
+			maps.Copy(config, n.Config)
+			if n.RealityMLKEM != nil && n.SupportsRealityMLKEM() {
+				options := maps.Clone(config["reality-opts"].(map[string]any))
+				options[RealityMLKEMOption] = *n.RealityMLKEM
+				config["reality-opts"] = options
 			}
 			// Older stores may contain legacy headers accepted before normalization.
 			if err := normalizeWebSocket(config); err != nil {
@@ -444,7 +575,7 @@ func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
 	if len(policies) > 0 {
 		dns["proxy-server-nameserver-policy"] = policies
 	}
-	config := map[string]any{"mixed-port": s.Port, "bind-address": "127.0.0.1", "allow-lan": false, "skip-auth-prefixes": []string{}, "mode": "rule", "ipv6": resolvedRouteHasIPv6Server(hops, originals), "log-level": "warning", "find-process-mode": "off", "external-controller-unix": socketPath, "tun": map[string]any{"enable": false}, "dns": dns, "geo-auto-update": false, "profile": map[string]any{"store-selected": false}, "proxy-groups": s.relayProxyGroups(hops)}
+	config := map[string]any{"mixed-port": s.Port, "bind-address": "127.0.0.1", "allow-lan": false, "skip-auth-prefixes": []string{}, "mode": "rule", "ipv6": resolvedRouteHasIPv6Server(hops, originals), "log-level": "warning", "find-process-mode": "off", "external-controller-unix": socketPath, "tun": map[string]any{"enable": false}, "dns": dns, "geo-auto-update": false, "profile": map[string]any{"store-selected": false}}
 	// An explicit environment chain can override imported dialers. Named
 	// account routes retain the node's imported chain, including dependent hops.
 	targets := map[string]string{}
@@ -477,7 +608,7 @@ func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
 	rules := []string{"IN-USER,cage," + Group}
 	for _, src := range s.Sources {
 		for _, n := range src.Nodes {
-			if blocked[n.ID] != "" {
+			if blocked[n.ID] != "" || n.NeedsRelay() {
 				continue
 			}
 			user := nodeUser(n.ID)
@@ -485,6 +616,7 @@ func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
 			rules = append(rules, "IN-USER,"+user+","+accountTarget(n.ID))
 		}
 	}
+	config["proxy-groups"] = s.relayProxyGroups(hops, blocked, accountTarget)
 	config["proxies"] = proxies
 	config["authentication"] = auth
 	config["rules"] = append(rules, "MATCH,REJECT")
@@ -496,13 +628,14 @@ func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
 
 func routeHasIPv6Server(route []string, nodes map[string]map[string]any) bool {
 	for _, id := range route {
-		server, _ := nodes[id]["server"].(string)
-		server = strings.TrimSpace(server)
-		if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
-			server = server[1 : len(server)-1]
-		}
-		if addr, err := netip.ParseAddr(server); err == nil && addr.Is6() && !addr.Is4In6() {
-			return true
+		for _, server := range nodeServers(nodes[id]) {
+			server = strings.TrimSpace(server)
+			if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
+				server = server[1 : len(server)-1]
+			}
+			if addr, err := netip.ParseAddr(server); err == nil && addr.Is6() && !addr.Is4In6() {
+				return true
+			}
 		}
 	}
 	return false

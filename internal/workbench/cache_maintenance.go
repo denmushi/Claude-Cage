@@ -54,6 +54,7 @@ type cacheMaintenance struct {
 }
 
 func (s *Server) registerCacheMaintenance(mux *discoverableMux) {
+	s.registerGuestDiskRecovery(mux, s.guest)
 	care := &cacheMaintenance{execute: s.runCacheMaintenance}
 	mux.HandleFunc("POST /api/environment/cache/inventory", func(w http.ResponseWriter, r *http.Request) { s.cacheMaintenanceAction(care, "inspect", w, r) })
 	mux.HandleFunc("POST /api/environment/cache/clean", func(w http.ResponseWriter, r *http.Request) { s.cacheMaintenanceAction(care, "clean", w, r) })

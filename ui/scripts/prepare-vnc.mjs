@@ -18,7 +18,7 @@ copyVendor("vendor/novnc", ".generated/novnc");
 try {
   execFileSync(
     "uv",
-    ["run", "python", "../internal/cage/novnc-patch.py", ".generated/novnc"],
+    ["run", "--no-project", "python", "../internal/cage/novnc-patch.py", ".generated/novnc"],
     { stdio: "inherit" },
   );
 } catch (error) {

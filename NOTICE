@@ -9,7 +9,15 @@ Their license texts and source notices are distributed in Contents/Resources/lic
 Mihomo's corresponding source is distributed alongside the macOS release.
 PDF metadata processing additionally uses pdfcpu, hhrutter/tiff and
 xdg-go/stringprep. Their license texts are included in THIRD_PARTY_LICENSES.
+Local IP classification uses ip2location/ip2proxy-go and lukechampine.com/uint128.
+Their license texts are included in THIRD_PARTY_LICENSES.
 The root MIT license does not replace these third-party license terms.
+Windows installs additionally include the unmodified Microsoft Windows Console
+ConPTY binaries conpty.dll and OpenConsole.exe (MIT,
+https://github.com/microsoft/terminal, package Microsoft.Windows.Console.ConPTY
+1.25.261109001). The license text is packaging/windows/conpty-license.txt and
+is installed under resources/licenses/conpty. macOS and Linux builds do not
+include these binaries: those hosts open a POSIX PTY and do not load ConPTY.
 
 agent-vm
 Copyright (c) 2026 Sylvain Zimmer (MIT, see LICENSE)

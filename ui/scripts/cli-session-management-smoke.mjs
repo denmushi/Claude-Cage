@@ -22,6 +22,7 @@ const handle = async (route, path, body) => {
   if (path === "/cli/sessions") return route.fulfill({json:{sessions:sessions.filter(s => Boolean(s.archived) === archived),notice:""}});
   const session = sessions.find(s => path.includes(s.id));
   if (!session) return route.fulfill({status:404});
+  if (path.endsWith("/account")) return route.fulfill({json:{session, supported:false, candidates:[]}});
   if (path.endsWith("/open")) {
     opens++;
     if (failOpen) return route.fulfill({status:409,contentType:"text/plain; charset=utf-8",body:"测试：原终端仍在运行，请先退出其中的 Claude Code"});
@@ -42,26 +43,32 @@ const handle = async (route, path, body) => {
   } else if (path.endsWith("/metadata")) Object.assign(session,body);
   return route.fulfill({json:session});
 };
-const desktop = await createWorkbench({url:base, cliRequest:handle});
+const desktop = await createWorkbench({
+  url:base, cliRequest:handle,
+  beforeNavigate: async (_,fixture) => {
+    fixture.status.ready = fixture.status.vm_running = true;
+    fixture.status.projects = [workspace, otherProject];
+    fixture.status.environment_directory = workspace;
+  },
+});
 state = desktop.state;
 const {page,browser,errors} = desktop;
 try {
-  state.status.ready = state.status.vm_running = true;
-  state.status.projects = [workspace, otherProject];
   const history = page.getByRole("button",{name:"电脑保留的历史",exact:true});
   await history.waitFor();
   await history.click();
-  await page.getByRole("status").filter({hasText:"测试：原终端仍在运行"}).waitFor();
+  await page.getByRole("alert").filter({hasText:"测试：原终端仍在运行"}).waitFor();
   assert.equal(await page.getByRole("dialog",{name:"电脑保留的历史"}).count(),0,"session click opened an intermediate preview");
   assert.equal(await history.isEnabled(),true,"failed session open could not be retried");
   failOpen = false;
   await history.click();
   await page.waitForFunction(() => document.querySelector('.sidebar-session[aria-busy="true"]')?.disabled);
-  assert.equal(await page.getByRole("button",{name:"另一段会话",exact:true}).isDisabled(),true,"another open was allowed during terminal restore");
+  assert.equal(await page.getByRole("button",{name:"另一段会话",exact:true}).isEnabled(),true,"a pending restore blocked other sessions");
   releaseOpen();
   await page.getByRole("tab",{name:"电脑保留的历史",exact:true}).waitFor();
   assert.equal(await history.count(),0,"history duplicated its live terminal");
   assert.equal(opens,2,"clicking one session sent duplicate open requests");
+  await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent.includes("Linux terminal"));
   assert.equal(state.terminalConnections,1,"restored terminal did not connect");
   assert.equal(state.requests.filter(r => r.path === "/cli/sessions/" + id).length,0,"desktop fetched a history preview");
   await page.getByRole("tab",{name:"电脑保留的历史",exact:true}).hover();

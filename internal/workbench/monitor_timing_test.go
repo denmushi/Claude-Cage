@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,21 +12,32 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
 func monitorTimingRecords(t *testing.T, s *Server, kind string) []map[string]string {
 	t.Helper()
-	f, err := os.Open(filepath.Join(s.profile, "logs", "events.jsonl"))
+	dir := filepath.Join(s.profile, "logs")
+	// Rotation compares the event clock with the filesystem modification time,
+	// which still uses wall time when the monitor runs under synctest.
+	rotated, err := filepath.Glob(filepath.Join(dir, "events-*.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	var contents []byte
+	for _, path := range append(rotated, filepath.Join(dir, "events.jsonl")) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents = append(contents, data...)
+	}
 	var records []map[string]string
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(contents))
 	for scanner.Scan() {
 		var event diagnostics.Event
 		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
@@ -50,31 +62,38 @@ func monitorTimingRecords(t *testing.T, s *Server, kind string) []map[string]str
 }
 
 func TestNetworkMonitorRecordsRepeatedLockSkips(t *testing.T) {
-	s := testServer(t)
-	previous := physicalProxyInterface
-	physicalProxyInterface = func(context.Context) (string, error) { return "en0", nil }
-	defer func() { physicalProxyInterface = previous }()
-	s.ready = true
-	s.safety.VerifiedAt = time.Now().Add(-85 * time.Second)
-	s.safety.Gate = &cage.GateStatus{Mode: cage.GateOpen, Until: time.Now().Add(5 * time.Second)}
-	s.op.Lock()
-	defer s.op.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 5200*time.Millisecond)
-	defer cancel()
-	s.monitorNetwork(ctx)
-	records := monitorTimingRecords(t, s, "network")
-	if len(records) != 2 {
-		t.Fatalf("expected both skipped ticks, got %v", records)
-	}
-	for i, record := range records {
-		if record["result"] != "operation_lock_busy" || record["consecutive_lock_skips"] != strconv.Itoa(i+1) {
-			t.Fatalf("missing lock skip evidence: %v", record)
+	synctest.Test(t, func(t *testing.T) {
+		s := testServer(t)
+		previous := physicalProxyInterface
+		physicalProxyInterface = func(context.Context) (string, error) { return "en0", nil }
+		defer func() { physicalProxyInterface = previous }()
+		s.ready = true
+		s.safety.VerifiedAt = time.Now().Add(-85 * time.Second)
+		s.safety.Gate = &cage.GateStatus{Mode: cage.GateOpen, Until: time.Now().Add(5 * time.Second)}
+		s.op.Lock()
+		defer s.op.Unlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.monitorNetwork(ctx)
+		synctest.Wait()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		records := monitorTimingRecords(t, s, "network")
+		if len(records) != 2 {
+			t.Fatalf("expected both skipped ticks, got %v", records)
 		}
-		age, _ := strconv.Atoi(record["verified_age_ms"])
-		if age < 85000 {
-			t.Fatalf("missing late verification age: %v", record)
+		for i, record := range records {
+			if record["result"] != "operation_lock_busy" || record["consecutive_lock_skips"] != strconv.Itoa(i+1) {
+				t.Fatalf("missing lock skip evidence: %v", record)
+			}
+			age, _ := strconv.Atoi(record["verified_age_ms"])
+			if age < 85000 {
+				t.Fatalf("missing late verification age: %v", record)
+			}
 		}
-	}
+	})
 }
 
 func TestSafetyMonitorRunsWhileOperationLockIsHeld(t *testing.T) {

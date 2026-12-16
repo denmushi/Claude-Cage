@@ -22,6 +22,7 @@ import (
 
 type failure struct {
 	message string
+	code    string
 	cause   error
 }
 
@@ -30,6 +31,26 @@ func (e *failure) Unwrap() error { return e.cause }
 
 func New(action, reason, next string, cause error) error {
 	return &failure{message: action + "失败：" + strings.TrimRight(reason, "。；;") + "。" + next, cause: cause}
+}
+
+// Coded is New for a failure with a name of its own: lowercase words joined
+// by dots, from the area to the exact cause. The code closes the message, so
+// a report or a screenshot names the failure whatever language the rest is
+// shown in, and it does not change when the wording does.
+func Coded(code, action, reason, next string, cause error) error {
+	return &failure{message: action + "失败：" + strings.TrimRight(reason, "。；;") + "。" + next + "（代码 " + code + "）", code: code, cause: cause}
+}
+
+// Code returns the code of the outermost coded failure in err's chain.
+func Code(err error) string {
+	var coded *failure
+	for errors.As(err, &coded) {
+		if coded.code != "" {
+			return coded.code
+		}
+		err = coded.cause
+	}
+	return ""
 }
 
 func Wrap(action string, cause error, next string) error {
@@ -98,11 +119,11 @@ func Reason(err error) string {
 		return "磁盘剩余空间不足"
 	case errors.Is(err, syscall.EROFS):
 		return "目标磁盘为只读，无法写入"
-	case errors.Is(err, syscall.ECONNREFUSED):
+	case ConnectionRefused(err):
 		return "目标服务拒绝了连接"
-	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+	case ConnectionReset(err), errors.Is(err, syscall.EPIPE), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return "连接在返回完整结果前中断"
-	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+	case isErrno(err, unreachableErrnos):
 		return "当前网络无法到达目标服务"
 	}
 	var exit *exec.ExitError
@@ -110,4 +131,20 @@ func Reason(err error) string {
 		return fmt.Sprintf("程序提前结束（退出码 %d），未返回可识别的原因", exit.ExitCode())
 	}
 	return ""
+}
+
+// ConnectionRefused recognizes a refused dial across host platforms.
+func ConnectionRefused(err error) bool { return isErrno(err, refusedErrnos) }
+
+// ConnectionReset reports that the peer reset or aborted the connection, by
+// the code each platform's sockets use for it.
+func ConnectionReset(err error) bool { return isErrno(err, resetErrnos) }
+
+func isErrno(err error, codes []syscall.Errno) bool {
+	for _, code := range codes {
+		if errors.Is(err, code) {
+			return true
+		}
+	}
+	return false
 }

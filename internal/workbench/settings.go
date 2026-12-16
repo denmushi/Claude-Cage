@@ -13,16 +13,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/exitpolicy"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
-	"github.com/sylvinus/agent-vm/internal/mounts"
-	"github.com/sylvinus/agent-vm/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/exitpolicy"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/mounts"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 )
 
 type Preferences struct {
-	ReuseClaudeLogin     bool `json:"reuse_claude_login"`
 	TransferAllowUnclean bool `json:"transfer_allow_unclean"`
 	BalancedDisplay      bool `json:"balanced_display"`
 	ProjectFileCache     bool `json:"project_file_cache"`
@@ -62,6 +62,15 @@ type Preferences struct {
 	// after the five default location providers all fail. Off by default; its
 	// answer counts at country level only.
 	LocationIPInfoFallback bool `json:"location_ipinfo_fallback,omitempty"`
+	// AutoDismissHostTerminals closes the workbench tab of a Claude terminal
+	// started from a host terminal once its process exits normally. Off by
+	// default; a stop, disconnect or lock keeps the ended tab listed.
+	AutoDismissHostTerminals bool `json:"auto_dismiss_host_terminals,omitempty"`
+	// EgressInterface is the host NIC the proxy core binds to. Empty means
+	// automatic selection, which remains the default. A name is used exactly:
+	// if that NIC is missing, down, or has no routable IPv4, egress stays
+	// closed instead of switching to another NIC.
+	EgressInterface string `json:"egress_interface"`
 }
 
 func (p Preferences) locationOptions() exitpolicy.LookupOptions {
@@ -172,16 +181,18 @@ type Settings struct {
 	ExitPolicy        cage.ExitPolicy `json:"exit_policy"`
 }
 type Location struct {
-	IP                       string    `json:"ip"`
-	Country                  string    `json:"country"`
-	CountryCode              string    `json:"country_code"`
-	Region                   string    `json:"region"`
-	RegionCode               string    `json:"region_code,omitempty"`
-	SuggestedLocale          string    `json:"suggested_locale,omitempty"`
-	SuggestedBrowserLanguage string    `json:"suggested_browser_language,omitempty"`
-	City                     string    `json:"city"`
-	Timezone                 string    `json:"timezone"`
-	CheckedAt                time.Time `json:"checked_at"`
+	IP                       string                       `json:"ip"`
+	Country                  string                       `json:"country"`
+	CountryCode              string                       `json:"country_code"`
+	Region                   string                       `json:"region"`
+	RegionCode               string                       `json:"region_code,omitempty"`
+	SuggestedLocale          string                       `json:"suggested_locale,omitempty"`
+	SuggestedBrowserLanguage string                       `json:"suggested_browser_language,omitempty"`
+	City                     string                       `json:"city"`
+	Timezone                 string                       `json:"timezone"`
+	CheckedAt                time.Time                    `json:"checked_at"`
+	Network                  *exitpolicy.NetworkDetails   `json:"network,omitempty"`
+	IPClassification         *exitpolicy.IPClassification `json:"ip_classification,omitempty"`
 }
 type savedProfile struct {
 	Config      cage.Config `json:"config"`
@@ -254,6 +265,11 @@ func proposedSettings(input Settings, old cage.Config, profile string) (cage.Con
 		return c, p, errors.New("Claude 终端命令必须为一行，且不超过 4096 字节")
 	}
 	p.ClaudeTerminalCommand = claudeTerminalCommand(p)
+	egress, egressErr := managedproxy.NormalizeEgressInterface(p.EgressInterface)
+	if egressErr != nil {
+		return c, p, egressErr
+	}
+	p.EgressInterface = egress
 	p.BrowserHomeURL = strings.TrimSpace(browserHomeURL(p))
 	home, e := url.Parse(p.BrowserHomeURL)
 	if e != nil || home == nil || (home.Scheme != "https" && home.Scheme != "http") || home.Hostname() == "" || home.User != nil {

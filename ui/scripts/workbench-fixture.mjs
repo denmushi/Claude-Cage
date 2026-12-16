@@ -25,9 +25,9 @@ export async function createWorkbench({
   );
   const browser = await engines[process.env.CAGE_TEST_BROWSER || "chromium"].launch({ headless: true, executablePath: process.env.CAGE_TEST_BROWSER_PATH, ...launchOptions });
   const context = await browser.newContext({ viewport, recordVideo, deviceScaleFactor });
-  const page = await context.newPage();
   const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
+  context.on("page", (created) => created.on("pageerror", (error) => errors.push(error.message)));
+  const page = await context.newPage();
   const state = {
     appearance: structuredClone(defaultAppearance),
     codexAppearance: {
@@ -83,9 +83,9 @@ export async function createWorkbench({
     active: "",
     sequence: 0,
   };
-  await page.exposeFunction("chooseTestFolder", () => state.chosenFolder);
-  await page.exposeFunction("requestNativeForTest", async (body) => nativeRequest ? nativeRequest(body) : null);
-  await page.addInitScript(() => {
+  await context.exposeFunction("chooseTestFolder", () => state.chosenFolder);
+  await context.exposeFunction("requestNativeForTest", async (body) => nativeRequest ? nativeRequest(body) : null);
+  await context.addInitScript(() => {
     window.webkit = {
       messageHandlers: {
         cage: {
@@ -99,7 +99,7 @@ export async function createWorkbench({
       },
     };
   });
-  if (mockWebSockets) await page.routeWebSocket("**/api/**", (socket) => {
+  if (mockWebSockets) await context.routeWebSocket("**/api/**", (socket) => {
     if (socket.url().includes("/terminals/")) {
       state.terminalConnections++;
       socket.send(
@@ -109,7 +109,7 @@ export async function createWorkbench({
       );
     } else socket.close();
   });
-  await page.route("**/api/**", async (route) => {
+  await context.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname.replace("/api", "");
     const body = request.headers()["content-type"]?.includes("application/json") ? request.postDataJSON() : undefined;
@@ -175,6 +175,7 @@ export async function createWorkbench({
         if (state.failAppearance)
           return route.fulfill({
             status: 500,
+            contentType: "text/plain; charset=utf-8",
             body: "外观设置未能保存，请重试",
           });
         state.appearance = structuredClone(body);
@@ -294,7 +295,7 @@ export async function createWorkbench({
       state.split = body.left ? { left: body.left, right: body.right, fraction: 0.5 } : null;
       result = { split: state.split };
     }
-    else if (path === "/browser/events" || path === "/notifications/events")
+    else if (["/browser/events", "/notifications/events", "/client/approvals/events", "/host-tools/approvals/events"].includes(path))
       return route.fulfill({
         contentType: "text/event-stream",
         body: ": fixture\n\n",
@@ -327,6 +328,7 @@ export async function createWorkbench({
         result = { items: items.slice(0, body?.limit || 100) };
       }
     }
+    else if (path === "/host-tools") result = { plugins: [], catalog: [] };
     else if (path === "/vnc-credentials") result = { password: "fixture-only" };
     else if (path === "/terminals" && request.method() === "GET")
       result = state.terminals;

@@ -16,7 +16,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 const (
@@ -112,17 +112,17 @@ printf 'fstype=%s\nrootdev=%s\nparent=%s\npartnum=%s\npart_start=%s\npart_size=%
 `
 
 type DiskShrinkInspection struct {
-	FSType       string
-	RootDev      string
-	ParentDisk   string
-	PartNum      int
-	PartStart    int64
-	PartSectors  int64
-	DiskSectors  int64
-	OtherMaxEnd  int64
-	UsedBytes    int64
-	FSBlockSize  int64
-	FSMinBlocks  int64
+	FSType      string
+	RootDev     string
+	ParentDisk  string
+	PartNum     int
+	PartStart   int64
+	PartSectors int64
+	DiskSectors int64
+	OtherMaxEnd int64
+	UsedBytes   int64
+	FSBlockSize int64
+	FSMinBlocks int64
 }
 
 type DiskShrinkPlan struct {
@@ -467,20 +467,45 @@ func ShrinkColdDiskImage(ctx context.Context, instanceDir string, targetDiskGiB 
 
 	switch info.Format {
 	case "raw":
-		f, err := os.OpenFile(info.Path, os.O_RDWR, 0)
+		// Validate before touching the disk or making a full copy: a rejected
+		// shrink writes nothing, so it must not pay for a clone or claim a
+		// rollback that never happened.
+		readOnly, err := os.Open(info.Path)
 		if err != nil {
 			return err
 		}
-		gptErr := VerifyAndRelocateGPT(f, targetBytes)
-		closeErr := f.Close()
-		if gptErr != nil {
-			return fmt.Errorf("校验磁盘分区表失败，已保留原磁盘未作改动：%w", gptErr)
+		layout, validateErr := validateGPTShrink(readOnly, targetBytes)
+		closeErr := readOnly.Close()
+		if validateErr != nil {
+			return fmt.Errorf("校验磁盘分区表失败，原磁盘未作改动：%w", validateErr)
 		}
 		if closeErr != nil {
 			return closeErr
 		}
+		// Clone the untouched image before relocating GPT in place, so a
+		// partial write can be rolled back.
 		if err := cloneDiskBackup(ctx, info.Path, diskBackup); err != nil {
 			return fmt.Errorf("创建磁盘安全备份失败：%w", err)
+		}
+		f, err := os.OpenFile(info.Path, os.O_RDWR, 0)
+		if err != nil {
+			_ = os.Remove(diskBackup)
+			return err
+		}
+		gptErr := relocateGPT(f, layout)
+		closeErr = f.Close()
+		if gptErr != nil || closeErr != nil {
+			// GPT writes can fail halfway through. Restore from the clone
+			// instead of deleting it, so a partially rewritten table is not
+			// left without a recovery copy.
+			rollbackErr := RollbackDiskShrink(instanceDir)
+			if gptErr != nil {
+				if rollbackErr != nil {
+					return fmt.Errorf("改写磁盘分区表失败，且从备份恢复失败：%w（回滚：%v）", gptErr, rollbackErr)
+				}
+				return fmt.Errorf("改写磁盘分区表失败，原磁盘已从备份恢复：%w", gptErr)
+			}
+			return errors.Join(closeErr, rollbackErr)
 		}
 		if err := os.WriteFile(yamlBackup, limaYAMLBytes, 0600); err != nil {
 			_ = os.Remove(diskBackup)
@@ -610,7 +635,7 @@ func findQemuImg() (string, error) {
 	if p, err := exec.LookPath(exeName); err == nil {
 		return p, nil
 	}
-	if self, err := os.Executable(); err == nil {
+	if self, err := host.Executable(); err == nil {
 		for _, candidate := range []string{
 			filepath.Join(filepath.Dir(self), exeName),
 			filepath.Join(filepath.Dir(self), "qemu", exeName),

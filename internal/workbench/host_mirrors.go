@@ -12,7 +12,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 // Debian APT sources the guest may use. The probe downloads a package index

@@ -59,22 +59,43 @@ func (s *Server) terminalLoginLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.op.TryLock() {
+		requestError(w, errTerminalBusy)
+		return
+	}
+	defer s.op.Unlock()
 	a, err := s.accountForRoute(terminal.accountID())
 	if err != nil {
 		requestError(w, err)
 		return
 	}
+	if a.ID != "" && !a.BrowserProfile && s.accountDesktopsSupported() {
+		a, err = s.prepareAccountBrowser(a.ID, a.guestID())
+		if err != nil {
+			requestError(w, err)
+			return
+		}
+	}
 	login := terminal.id
 	if terminal.loginGuestID != "" {
-		// Match the official CLI helper's private browser and cleanup key.
+		// Match the official CLI helper's browser and cleanup key.
 		login = terminal.loginGuestID
+	}
+	if a.BrowserProfile {
+		if err := s.openAccountBrowserPage(r.Context(), a, input.URL); err != nil {
+			requestError(w, err)
+			return
+		}
+		terminal.mu.Lock()
+		terminal.loginRequested = time.Now()
+		terminal.mu.Unlock()
+		w.Header().Set("Cache-Control", "no-store")
+		jsonReply(w, map[string]string{"desktop_instance_id": a.BrowserInstanceID, "account_id": a.ID})
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	s.mu.Lock()
-	reuse := s.preferences.ReuseClaudeLogin
-	s.mu.Unlock()
-	open := map[string]any{"login": login, "url": input.URL, "private": !reuse}
+	open := map[string]any{"login": login, "url": input.URL, "private": false}
 	if a.Source != "" {
 		open["account"] = a.ID
 	}
@@ -116,5 +137,5 @@ func (s *Server) terminalLoginLink(w http.ResponseWriter, r *http.Request) {
 	terminal.loginRequested = time.Now()
 	terminal.mu.Unlock()
 	w.Header().Set("Cache-Control", "no-store")
-	jsonReply(w, map[string]any{"id": tab.ID, "incognito": !reuse})
+	jsonReply(w, map[string]any{"id": tab.ID, "incognito": false})
 }

@@ -9,14 +9,24 @@ import (
 )
 
 func TestWindowsTerminalInputResizeAndExit(t *testing.T) {
+	runWindowsTerminalSession(t, func(cmd *exec.Cmd) (terminalPTY, error) {
+		return startTerminal(cmd, 80, 24)
+	}, nil)
+}
+
+func runWindowsTerminalSession(t *testing.T, start func(*exec.Cmd) (terminalPTY, error), during func(terminalPTY)) {
+	t.Helper()
 	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$v=[Console]::ReadLine(); [Console]::WriteLine('received:'+$v)")
-	terminal, err := startTerminal(cmd, 80, 24)
+	terminal, err := start(cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = terminal.Kill(); _ = terminal.Close() })
 	if err = terminal.Resize(120, 40); err != nil {
 		t.Fatal(err)
+	}
+	if during != nil {
+		during(terminal)
 	}
 	output := make(chan string, 1)
 	go func() { b, _ := io.ReadAll(terminal); output <- string(b) }()

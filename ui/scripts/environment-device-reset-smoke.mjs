@@ -109,7 +109,7 @@ for (const runtimeKind of ["vz", "qemu", "container"]) {
     deviceScaleFactor: screenshotDir ? 2 : 1,
     beforeNavigate: async (page, state) => {
       state.status.ready = state.status.vm_running = true;
-      await page.route("**/api/jobs/**", async (route) => {
+      await page.route("**/api/agent/jobs/**", async (route) => {
         const id = new URL(route.request().url()).pathname.split("/").at(-1);
         return route.fulfill({ json: { id, kind: "device-reset", running: false, message: "已完成" } });
       });
@@ -260,7 +260,7 @@ for (const runtimeKind of ["vz", "qemu", "container"]) {
     await panel.getByRole("button", { name: "执行快速换机", exact: true }).click();
     dialog = page.getByRole("dialog", { name: "快速换机并彻底删除所选数据？", exact: true });
     await dialog.getByRole("button", { name: "确认快速换机（不可恢复）", exact: true }).click();
-    await panel.getByText("换机任务已提交，请在下方查看实时进度。").waitFor();
+    await panel.getByRole("status").getByText("已完成", { exact: true }).waitFor();
 
     const quickExec = calls.find((c) => c.suffix === "execute");
     assert.equal(quickExec.input.mode, "quick");

@@ -46,8 +46,9 @@ type engineContainer struct {
 	Name  string `json:"Name"`
 	Image string `json:"Image"`
 	State struct {
-		Running bool
-		Pid     int
+		Status                                       string
+		Running, Paused, Restarting, OOMKilled, Dead bool
+		Pid, ExitCode                                int
 	}
 	Config struct {
 		Hostname string

@@ -13,18 +13,18 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/env"
-	"github.com/sylvinus/agent-vm/internal/guard"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/hostimage"
-	"github.com/sylvinus/agent-vm/internal/mounts"
-	"github.com/sylvinus/agent-vm/internal/netguard"
-	"github.com/sylvinus/agent-vm/internal/paths"
-	"github.com/sylvinus/agent-vm/internal/runscript"
-	"github.com/sylvinus/agent-vm/internal/state"
-	"github.com/sylvinus/agent-vm/internal/vm"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/env"
+	"github.com/Lee-xeo/Claude-Cage/internal/guard"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
+	"github.com/Lee-xeo/Claude-Cage/internal/mounts"
+	"github.com/Lee-xeo/Claude-Cage/internal/netguard"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/runscript"
+	"github.com/Lee-xeo/Claude-Cage/internal/state"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 var errStop = errors.New("stop")
@@ -583,6 +583,10 @@ func (s *start) boot() error {
 	var log bytes.Buffer
 	if err := s.startVM(s.ctx, b, s.name, &log); err != nil {
 		ha := paths.Host(filepath.Join(LimaHome(s.state), s.name, "ha.stderr.log"))
+		if errors.Is(err, vm.ErrStartPending) {
+			s.warnf("VM '%s': %v. Wait for the current start, then retry.\nFull log: %s", s.name, err, ha)
+			return errStop
+		}
 		s.warnf("Error: Failed to start VM '%s'.\n--- Lima's output ---\n%s%v\nFull log: %s", s.name, log.String(), err, ha)
 		host.WindowsStartHint(s.io.Stderr, ha)
 		return errStop
@@ -620,18 +624,22 @@ func (s *start) afterBoot(isNew, wasRunning, wantWritable bool) error {
 		}
 		payload = strings.TrimRight(env.Payload(s.state.Path("env"), s.dir), "\n")
 	}
-	probe := s.probe(payload, guestEnv, guestRuntime)
+	want := fmt.Sprint(wantWritable)
+	probe, err := s.verifyShare(payload, guestEnv, guestRuntime, want)
+	if err != nil {
+		return err
+	}
 	if o.Scratch && probe.writable != "true" {
 		s.warnf("Error: %s is not writable in VM '%s'.", s.dir, s.name)
 		return errStop
 	}
 	inst, _ := s.get(s.name)
-	want := fmt.Sprint(wantWritable)
 	if !o.Scratch && (probe.writable != want || !wantWritable && inst != nil && !allReadOnly(inst)) {
 		switch {
 		case probe.writable == "lost":
-			s.warnf("Warning: the project share is not mounted in VM '%s': what was written in %s in the VM since then is on the VM's own disk, and hidden once the share is back.", s.name, s.dir)
-			s.warnf("Project share is not mounted; repairing...")
+			if err := s.repairLostShare(wasRunning); err != nil {
+				return err
+			}
 		case wantWritable && wasRunning && inst != nil && allReadOnly(inst):
 			fmt.Fprintf(s.io.Stdout, "VM '%s' runs read-only (--readonly). It must be restarted to make its shares writable.\n", s.name)
 			if !s.ui.CanAsk() || !s.ui.AskYN("Stop the VM and make it writable? Sessions using it are cut.", false) {
@@ -657,16 +665,14 @@ func (s *start) afterBoot(isNew, wasRunning, wantWritable bool) error {
 		if err := s.applyShares(wantWritable); err != nil {
 			return err
 		}
-		if err := s.beforeBoot(); err != nil {
+		if err := s.boot(); err != nil {
 			return err
 		}
-		b, _ := s.backend()
-		if err := s.startVM(s.ctx, b, s.name, io.Discard); err != nil {
-			s.warnf("Error: VM '%s' did not come back up after changing the project mount.", s.name)
-			return errStop
+		probe, err = s.verifyShare(payload, guestEnv, guestRuntime, want)
+		if err != nil {
+			return err
 		}
-		s.recordPolicy()
-		if probe = s.probe(payload, guestEnv, guestRuntime); probe.writable != want {
+		if probe.writable != want {
 			switch {
 			case probe.writable == "lost":
 				s.warnf("Error: the project share did not mount in VM '%s':\n  %s\nLima's log: %s", s.name, s.dir, filepath.Join(LimaHome(s.state), s.name, "ha.stderr.log"))
@@ -725,6 +731,35 @@ func (s *start) afterBoot(isNew, wasRunning, wantWritable bool) error {
 		}
 	}
 	return nil
+}
+
+// repairLostShare decides whether a missing project share may be put back
+// by stopping the VM. A VM this command just started is repaired: nothing
+// else was using it. One that was already running is left running unless a
+// terminal confirms or --repair was passed. Sessions in that VM are cut
+// when it is stopped.
+func (s *start) repairLostShare(wasRunning bool) error {
+	s.warnf("Warning: the project share is not mounted in VM '%s': what was written in %s in the VM since then is on the VM's own disk, and hidden once the share is back.", s.name, s.dir)
+	if !wasRunning {
+		s.warnf("Project share is not mounted; repairing...")
+		return nil
+	}
+	if s.opts.Repair {
+		fmt.Fprintf(s.io.Stdout, "Project share is not mounted. Stopping VM '%s' and starting it again to remount the share (--repair). Sessions using it are cut.\n", s.name)
+		return nil
+	}
+	fmt.Fprintf(s.io.Stdout, "VM '%s' is running, but its project share is not mounted. Remounting it stops the VM and starts it again. Sessions using it are cut.\n", s.name)
+	if s.ui.CanAsk() && s.ui.AskYN("Stop the VM and remount the project share?", false) {
+		return nil
+	}
+	if isCageMode() {
+		// Chinese so the workbench can show this sentence as-is and translate
+		// it. The code share.unmounted is the stable catalog key.
+		s.warnf("错误：虚拟机「%s」的基础共享已脱挂，虚拟机仍在运行。重新挂载需要停止并重启，会中断正在使用它的会话。请先保存工作，运行 cage run --repair <命令>，或停止环境后重新启动。本次不会自动重启。（代码 share.unmounted）", s.name)
+	} else {
+		s.warnf("Error: the project share is not mounted in VM '%s'. The VM is still running. Pass --repair to stop it and remount the share, or stop the VM and start it again.", s.name)
+	}
+	return errStop
 }
 
 func isFile(p string) bool { fi, err := os.Stat(p); return err == nil && fi.Mode().IsRegular() }

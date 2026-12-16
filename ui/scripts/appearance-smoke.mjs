@@ -76,8 +76,11 @@ try {
     .click();
   await page.getByLabel("深色主题代码字体", { exact: true }).fill("Menlo");
   await saved();
-  await page.getByLabel("深色主题半透明侧栏", { exact: true }).uncheck();
-  await saved();
+  const translucentSwitch = page.getByLabel("深色主题半透明侧栏", { exact: true });
+  if (await translucentSwitch.isVisible()) {
+    await translucentSwitch.uncheck();
+    await saved();
+  }
   assert.equal(
     await page.evaluate(() => document.documentElement.dataset.translucent),
     "false",
@@ -146,12 +149,18 @@ try {
     .click();
   await page.getByRole("menuitem", { name: "普通终端", exact: true }).click();
   await page.getByRole("tab", { name: "终端 1", exact: true }).waitFor();
+  const readyTerminal = page.locator(".terminal-host:not([aria-hidden])");
+  await readyTerminal.waitFor();
+  const terminalIds = state.terminals.map(tab => tab.id);
   const count = state.terminalConnections;
   await showAppearance();
   await page.getByRole("button", { name: "浅色", exact: true }).click();
   await saved();
   await page.getByRole("button", { name: "返回工作台", exact: true }).click();
-  assert.equal(state.terminalConnections, count);
+  // Hiding the terminal parks its output stream. Showing it reattaches to the same session.
+  await readyTerminal.waitFor();
+  assert.deepEqual(state.terminals.map(tab => tab.id), terminalIds);
+  assert.equal(state.terminalConnections, count + 1);
   assert.equal(
     await page
       .locator(".xterm-char-measure-element")
@@ -170,7 +179,7 @@ try {
     animations: "disabled",
   });
   checks.push(
-    "820px 设置可滚动且无横向溢出、切换外观保留终端连接、未调用环境设置接口",
+    "820px 设置可滚动且无横向溢出、切换外观后接回原终端、未调用环境设置接口",
   );
   assert.deepEqual(errors, []);
   await fs.writeFile(

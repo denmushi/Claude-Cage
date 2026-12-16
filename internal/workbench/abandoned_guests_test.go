@@ -11,11 +11,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestos"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/guestos"
-	"github.com/sylvinus/agent-vm/internal/guestprofile"
-	"github.com/sylvinus/agent-vm/internal/hostimage"
 )
 
 func TestAbandonedGuestsReportLeftoverDataWithoutTouchingIt(t *testing.T) {

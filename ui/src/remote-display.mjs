@@ -1,27 +1,54 @@
+// SSH can accept the socket but never forward the RFB greeting. Disconnect
+// just that attempt so the existing retry path can open a fresh stream.
+// An established display can stay idle indefinitely.
+export function limitDisplayHandshake(client) {
+  const timer = setTimeout(() => client.disconnect(), 15000);
+  const clear = () => {
+    clearTimeout(timer);
+    client.removeEventListener("connect", clear);
+    client.removeEventListener("disconnect", clear);
+  };
+  client.addEventListener("connect", clear);
+  client.addEventListener("disconnect", clear);
+  return clear;
+}
+
 // The guest reports its running pixel density. Zoom changes its logical workspace size,
 // while noVNC fits the resulting framebuffer into the available CSS area.
 // A guest that follows its viewer is given pixelRatio, the density of the
 // screen showing it: it renders one pixel per screen pixel, and zoom changes
 // the density instead of the pixel count. The reduced-clarity setting (1.5)
-// keeps three quarters of those pixels in each direction.
-export function displayGeometry({ width, height }, { desktop = false, zoom = 1, density = 2, pixelRatio } = {}) {
+// caps the density at 1.5x so screens at 150% or lower stay 1:1 sharp.
+export function displayGeometry({ width, height }, { desktop = false, zoom = 1, density = 2, pixelRatio, hostScale = 1 } = {}) {
   if (width < (desktop ? 320 : 160) || height < 240) return null;
   const follow = pixelRatio > 0;
   const automatic = desktop && zoom === "auto" && !follow;
-  const zoomFactor = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const zoomFactor = (Number.isFinite(zoom) && zoom > 0 ? zoom : 1) * (follow ? hostScale : 1);
   let scale = !follow && desktop && Number.isFinite(density) && density >= 1 && density <= 8
     ? density : density === 1.5 ? 1.5 : 2;
   let ratio = scale / zoomFactor;
-  if (follow) ratio = Math.max(1, Math.max(1, Math.min(2, pixelRatio)) * scale / 2);
+  if (follow) ratio = Math.max(1, Math.min(scale, pixelRatio));
   // Native Windows uses guest DPI; Linux follows the host screen density.
   // Only native automatic mode limits allocation to twelve million pixels.
   const limit = Math.min(1, 8192 / (width * ratio), 8192 / (height * ratio),
     automatic ? Math.sqrt(12_000_000 / (width * height * ratio * ratio)) : 1);
-  // Chromium applies a density in steps of 1/64.
-  if (follow) scale = Math.round(Math.max(0.75, Math.min(4, ratio * limit * zoomFactor)) * 64) / 64;
+  // A full-density 2× framebuffer fits an integer CSS canvas when its
+  // dimensions are even. Preserve single-pixel steps at other densities and limits.
+  const step = ratio === 2 && limit === 1 ? 2 : 1;
+  const pixelsWide = Math.floor(width * ratio * limit / step) * step;
+  const pixelsHigh = Math.floor(height * ratio * limit / step) * step;
+  if (follow) {
+    scale = Math.round(Math.max(0.75, Math.min(4, ratio * limit * zoomFactor)) * 64) / 64;
+    if (!desktop && hostScale > 1) {
+      // Chromium requires at least 160×240 logical pixels and accepts
+      // density in 1/64 steps. Round the fitting density down to stay inside the pane.
+      const fitting = Math.floor(64 * Math.min(pixelsWide / 160, pixelsHigh / 240)) / 64;
+      scale = Math.min(scale, Math.max(0.75, fitting));
+    }
+  }
   return {
-    width: Math.max(desktop ? 320 : Math.ceil(160 * scale), Math.floor(width * ratio * limit)),
-    height: Math.max(desktop ? 240 : Math.ceil(240 * scale), Math.floor(height * ratio * limit)),
+    width: Math.max(desktop ? 320 : Math.ceil(160 * scale), pixelsWide),
+    height: Math.max(desktop ? 240 : Math.ceil(240 * scale), pixelsHigh),
     ...(follow ? { scale } : {}),
   };
 }
@@ -96,6 +123,13 @@ export function displaySizeSync(resize, { onError = () => {}, onSuccess = () => 
   };
 }
 
+// Linux GTK3 leaves devicePixelRatio at 1 when X11 scales via Xft.dpi.
+// The native shell exposes that multiplier on window.cageHostDisplayScale.
+export function hostDisplayScale(view = window) {
+  const value = Number(view?.cageHostDisplayScale);
+  return Number.isFinite(value) && value > 1 ? Math.min(4, value) : 1;
+}
+
 // Keeps a guest display sized for the pane showing it, at the density of the
 // screen when the guest follows its viewer (follow). resize(size) applies a
 // size and resolves to the guest's reply; a reply without the requested
@@ -121,6 +155,7 @@ export function followDisplaySize({
     if (disposed) return;
     sizeSync.update(displayGeometry(container.getBoundingClientRect(), {
       desktop, zoom: zoom(), density,
+      hostScale: followScreen ? hostDisplayScale(view) : 1,
       pixelRatio: followScreen ? view.devicePixelRatio : undefined,
     }));
   };
@@ -142,6 +177,7 @@ export function followDisplaySize({
     },
   );
   container.addEventListener("pointerdown", reassert, true);
+  view.addEventListener?.("cage-display-scale", update);
   const observer = new view.ResizeObserver(update);
   observer.observe(container);
   const unwatch = watchPixelRatio(() => {
@@ -160,6 +196,7 @@ export function followDisplaySize({
       sizeSync.dispose();
       clearTimeout(verifyTimer);
       container.removeEventListener("pointerdown", reassert, true);
+      view.removeEventListener?.("cage-display-scale", update);
       observer.disconnect();
       unwatch();
     },

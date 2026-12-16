@@ -108,3 +108,16 @@ export function derivePluginDesktopAppState({
     refreshDisabled,
   };
 }
+
+// Older servers advertised one flag for both kinds of desktop. Cloud
+// environments can host account windows without plugin desktop apps.
+export function pluginNavigation(pages, selected, status) {
+  const supported = (status?.plugin_desktops_supported ?? status?.account_desktops_supported) !== false;
+  const isApp = page => page.kind === "desktop-app";
+  const items = supported ? pages : pages.map(page => isApp(page) ? { ...page, unsupported: true } : page);
+  return {
+    pages: items,
+    openPage: items.find(page => page.key === selected && !page.unsupported),
+    desktopAppPages: supported ? pages.filter(isApp) : [],
+  };
+}

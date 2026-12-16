@@ -1,6 +1,5 @@
 import Cocoa
 import LocalAuthentication
-import CryptoKit
 import WebKit
 import UniformTypeIdentifiers
 import UserNotifications
@@ -67,10 +66,9 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                   let command = request["command"], let cwd = request["cwd"], let project = request["project"] else { exit(1) }
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
-            let reference = SHA256.hash(data: data).prefix(4).map { String(format: "%02x", $0) }.joined()
             let alert = NSAlert()
             alert.messageText = "允许 Codex 为这条命令使用网络？"
-            alert.informativeText = "项目「\(URL(fileURLWithPath: project).lastPathComponent)」。本次命令及其子进程可监听端口、连接网络。请核对完整命令及工作目录。请求编号 \(reference)"
+            alert.informativeText = "项目「\(URL(fileURLWithPath: project).lastPathComponent)」。选择「允许一次」仅放行本条命令；选择「本会话始终允许」将放行当前 Codex 会话期间后续项目内命令的网络访问。"
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 520, height: 165))
             scroll.hasVerticalScroller = true
             let details = NSTextView(frame: scroll.contentView.bounds)
@@ -81,11 +79,23 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             details.string = "工作目录　\(cwd)\n\n\(command)"
             scroll.documentView = details
             alert.accessoryView = scroll
-            alert.addButton(withTitle: "取消")
-            alert.addButton(withTitle: "验证并允许一次")
+            let allowOnce = alert.addButton(withTitle: "允许一次")
+            let allowSession = alert.addButton(withTitle: "本会话始终允许")
+            let cancel = alert.addButton(withTitle: "取消")
+            allowOnce.keyEquivalent = ""
+            allowSession.keyEquivalent = ""
+            cancel.keyEquivalent = "\u{1b}"
             app.activate(ignoringOtherApps: true)
-            guard alert.runModal() == .alertSecondButtonReturn else { exit(1) }
-            verifyCodexDecision("允许项目「\(URL(fileURLWithPath: project).lastPathComponent)」的 Codex 命令使用网络一次。请核对刚才查看的请求编号 \(reference)。")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                FileHandle.standardOutput.write(Data("once\n".utf8))
+                exit(0)
+            case .alertSecondButtonReturn:
+                FileHandle.standardOutput.write(Data("session\n".utf8))
+                exit(0)
+            default:
+                exit(1)
+            }
         }
         if args.first == "--confirm-codex-app" {
             guard args.count == 4, ["once", "always"].contains(args[3]) else { exit(1) }
@@ -134,12 +144,15 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 850), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Cage"
         window.titlebarAppearsTransparent = false
-        window.backgroundColor = NSColor(srgbRed: 247.0/255, green: 247.0/255, blue: 247.0/255, alpha: 1)
+        window.backgroundColor = .windowBackgroundColor
         window.minSize = NSSize(width: 820, height: 580)
         window.isReleasedWhenClosed = false
         window.delegate = self
+        let restoredFrame = window.setFrameUsingName("CageMainWindow")
         window.setFrameAutosaveName("CageMainWindow")
-        window.center()
+        if !restoredFrame {
+            window.center()
+        }
         let content = window.contentView!
         backdrop = NSVisualEffectView(frame: content.bounds)
         backdrop.autoresizingMask = [.width, .height]
@@ -153,7 +166,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         content.addSubview(nativeInput)
         loading = NSTextField(labelWithString: CageLanguage.text("正在启动 Cage 工作台…"))
         loading.font = NSFont.systemFont(ofSize: 16, weight: .medium)
-        loading.textColor = NSColor(srgbRed: 54.0/255, green: 54.0/255, blue: 54.0/255, alpha: 1)
+        loading.textColor = .labelColor
         loading.alignment = .center
         loading.maximumNumberOfLines = 4
         loading.translatesAutoresizingMaskIntoConstraints = false
@@ -232,7 +245,8 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         let view = NSMenu(title: CageLanguage.text("窗口"))
         view.addItem(withTitle: CageLanguage.text("最小化"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         view.addItem(withTitle: CageLanguage.text("缩放"), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
-        view.addItem(withTitle: CageLanguage.text("进入全屏"), action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "")
+        let fullScreen = view.addItem(withTitle: CageLanguage.text("进入全屏"), action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreen.keyEquivalentModifierMask = [.control, .command]
         let viewItem = NSMenuItem(title: CageLanguage.text("窗口"), action: nil, keyEquivalent: ""); viewItem.submenu = view; main.addItem(viewItem)
         NSApp.mainMenu = main
     }
@@ -342,9 +356,13 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         }
     }
     private func action(_ name: String) { webView.evaluateJavaScript("window.cageNativeAction?.('\(name)')", completionHandler: nil) }
-    private func requestEntry(options: [String] = [], _ completion: @escaping (Result<DesktopEntry, Error>) -> Void) {
+    private enum DesktopFailure: Error {
+        case code(String)
+        case reported(String)
+    }
+    private func requestEntry(options: [String] = [], _ completion: @escaping (Result<DesktopEntry, DesktopFailure>) -> Void) {
         guard let executable = Bundle.main.url(forResource: "cage", withExtension: nil) else {
-            completion(.failure(NSError(domain: "Cage", code: 1))); return
+            completion(.failure(.code("launch=missing"))); return
         }
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process(); process.executableURL = executable; process.arguments = ["desktop", "--json"] + options
@@ -356,16 +374,27 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                 try process.run()
                 let data = output.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit()
-                let result = try JSONSerialization.jsonObject(with: data) as? [String:Any]
-                let message = result?["message"] as? String ?? "工作台未能启动，请重试连接。"
-                guard process.terminationStatus == 0, let status = result?["status"] as? String else { throw NSError(domain:"Cage", code:1, userInfo:[NSLocalizedDescriptionKey:message]) }
+                let result = (try? JSONSerialization.jsonObject(with: data)) as? [String:Any]
+                let status = result?["status"] as? String ?? ""
+                let message = result?["message"] as? String ?? ""
+                if status == "error" && !message.isEmpty { throw DesktopFailure.reported(message) }
+                if process.terminationStatus != 0 {
+                    let kind = process.terminationReason == .uncaughtSignal ? "signal" : "exit"
+                    throw DesktopFailure.code("\(kind)=\(process.terminationStatus)")
+                }
+                guard !status.isEmpty, status != "error" else {
+                    throw DesktopFailure.code(data.isEmpty ? "stdout=empty" : "stdout=invalid-json")
+                }
                 if status == "upgrade_pending" {
-                    DispatchQueue.main.async { completion(.success(DesktopEntry(status:status, url:nil, message:message))) }
+                    DispatchQueue.main.async { completion(.success(DesktopEntry(status:status, url:nil, message:message.isEmpty ? "工作台未能启动，请重试连接。" : message))) }
                     return
                 }
-                guard let raw = result?["url"] as? String, let url = URL(string: raw), url.scheme == "http", url.host == "localhost", url.port != nil, url.fragment?.isEmpty == false else { throw NSError(domain:"Cage", code:1, userInfo:[NSLocalizedDescriptionKey:message]) }
+                guard let raw = result?["url"] as? String, let url = URL(string: raw), url.scheme == "http", url.host == "localhost", url.port != nil, url.fragment?.isEmpty == false else { throw DesktopFailure.code("stdout=invalid-entry") }
                 DispatchQueue.main.async { completion(.success(DesktopEntry(status:status, url:url, message:""))) }
-            } catch { DispatchQueue.main.async { completion(.failure(error)) } }
+            } catch {
+                let failure = error as? DesktopFailure ?? .code("launch=\((error as NSError).code)")
+                DispatchQueue.main.async { completion(.failure(failure)) }
+            }
         }
     }
     private func bootstrap(options: [String] = []) {
@@ -383,12 +412,11 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                 let appTitle = "Cage"
                 self.window.title = self.controllerNeedsUpdate ? CageLanguage.text("Cage（更新待完成）") : appTitle
                 if let url = entry.url { self.expectedPort = url.port!; self.webView.load(URLRequest(url: url)) }
-                else { self.showError(entry.message); self.completeUpdateButton.isHidden = false; self.existingEnvironmentButton.isHidden = false }
-            case .failure(let error):
-                CageDiagnostics.record("Workbench startup failed: \(error)")
-                let message = error.localizedDescription
-                if message.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) { self.showError(message) }
-                else { self.showError(CageLanguage.format("启动工作台失败：本机后台未返回可识别的原因（错误代码 {0}）。请点击“重试连接”；仍失败时请保留此提示并反馈给维护者。", String((error as NSError).code))) }
+                else { self.displayError(entry.message); self.completeUpdateButton.isHidden = false; self.existingEnvironmentButton.isHidden = false }
+            case .failure(.reported(let message)):
+                self.displayError(message)
+            case .failure(.code(let code)):
+                self.showError(CageLanguage.format("启动工作台失败：本机后台未返回可识别的原因（错误代码 {0}）。请点击“重试连接”；仍失败时请保留此提示并反馈给维护者。", code))
             }
         }
     }
@@ -396,13 +424,8 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         guard UUID(uuidString: id) != nil else { reply(nil,"下载标识无效"); return }
         fileCommand(["browser-file", "--json", "--connection", connection, operation, id] + (path.map { [$0] } ?? []), reply: reply)
     }
-    // Word processors and spreadsheets publish a rendered preview (PDF or a
-    // bitmap) next to the text they copied. Such a copy is text: sharing the
-    // preview would replace the text with a picture on both sides.
     private func clipboardText(_ board: NSPasteboard) -> String? {
-        guard let text = board.string(forType: .string), !text.isEmpty, let types = board.types else { return nil }
-        if types.contains(.rtf) || types.contains(.rtfd) { return text }
-        return types.contains { UTType($0.rawValue)?.conforms(to: .image) == true } ? nil : text
+        CageSharedClipboard.text(board)
     }
     private func clipboardCacheCommand(_ action: String, id: String = "", reply: @escaping (Any?, String?) -> Void) {
         guard let data = try? JSONSerialization.data(withJSONObject: ["action": action, "cache_id": id]),
@@ -496,16 +519,20 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         fileSelections[id] = (urls.map(\.path), now.addingTimeInterval(600))
         return ["fileSelection": id, "count": urls.count]
     }
-    private func showError(_ text: String) { CageDiagnostics.record(text); loading.stringValue = CageLanguage.text(text); loading.isHidden = false; retry.isHidden = false; webView.isHidden = true }
+    private func showError(_ text: String) { CageDiagnostics.record(text); displayError(text) }
+    private func displayError(_ text: String) { loading.stringValue = CageLanguage.text(text); loading.isHidden = false; retry.isHidden = false; webView.isHidden = true }
     private func applyAppearance(_ value: [String:Any]) {
         let mode = value["mode"] as? String ?? "system"
         NSApp.appearance = mode == "system" ? nil : NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
         let translucent = value["translucent"] as? Bool ?? false
         backdrop.isHidden = !translucent
         window.isOpaque = !translucent
-        let background = value["background"] as? String ?? "#f7f7f7"
-        let hex = UInt32(background.dropFirst(), radix: 16) ?? 0xf7f7f7
-        window.backgroundColor = NSColor(srgbRed: Double((hex >> 16) & 255)/255, green: Double((hex >> 8) & 255)/255, blue: Double(hex & 255)/255, alpha: 1)
+        if let background = value["background"] as? String, background.hasPrefix("#"), background.count == 7,
+           let hex = UInt32(background.dropFirst(), radix: 16) {
+            window.backgroundColor = NSColor(srgbRed: Double((hex >> 16) & 255)/255, green: Double((hex >> 8) & 255)/255, blue: Double(hex & 255)/255, alpha: 1)
+        } else {
+            window.backgroundColor = .windowBackgroundColor
+        }
         loading.textColor = .labelColor
     }
     private func presentNavigationError(_ error: Error) {
@@ -596,6 +623,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             switch body["kind"] as? String {
             case "source": path = "commits/main"
             case "releases": path = "releases"
+            case "proxy-migration": path = "blob/main/docs/guide/network.md#%E4%BB%8E%E6%9C%AC%E6%9C%BA%E4%BB%A3%E7%90%86%E8%BD%AF%E4%BB%B6%E5%AF%BC%E5%85%A5"
             default: replyHandler(nil,"未知的项目页面"); return
             }
             let opened = NSWorkspace.shared.open(URL(string: "https://github.com/Lee-xeo/Claude-Cage/" + path)!)
@@ -671,7 +699,11 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                     let image = NSImage(size:bitmap.size); image.addRepresentation(bitmap)
                     board.clearContents(); written = board.writeObjects([image])
                 } else if let text = body["text"] as? String, text.utf8.count <= 2 * 1024 * 1024 {
-                    board.clearContents(); written = board.setString(text,forType:.string)
+                    if CageSharedClipboard.shouldPreserveHostRichText(board, incomingText: text) {
+                        written = true
+                    } else {
+                        board.clearContents(); written = board.setString(text,forType:.string)
+                    }
                 } else { replyHandler(nil,"剪贴板内容格式或大小无效"); return }
                 guard written else { replyHandler(nil,"剪贴板写入失败"); return }
                 if !cache.isEmpty { self.clipboardCacheCommand("publish", id: cache) { _, _ in } }
@@ -701,16 +733,6 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                 }
                 replyHandler(["png":png.base64EncodedString()],nil)
             } else { replyHandler(["text":board.string(forType:.string) ?? ""],nil) }
-        case "chooseGuestMedia":
-            guard !nativeFilePanelOpen else { replyHandler(nil,"请先完成当前文件窗口"); return }
-            let panel = NSOpenPanel()
-            panel.canChooseDirectories = false; panel.canChooseFiles = true; panel.allowsMultipleSelection = false
-            panel.allowedContentTypes = [UTType(filenameExtension: "ipsw") ?? .data]
-            panel.title = CageLanguage.text("选择 Apple 恢复镜像"); nativeFilePanelOpen = true
-            panel.beginSheetModal(for: window) { response in
-                self.nativeFilePanelOpen = false
-                replyHandler(response == .OK ? (panel.url?.path ?? "") : "", nil)
-            }
         case "chooseUploadFiles":
             guard !nativeFilePanelOpen else { replyHandler(nil,"请先完成当前文件窗口"); return }
             let panel = NSOpenPanel()
@@ -753,6 +775,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             guard let id = body["id"] as? String, let operation = body["operation"] as? String, ["open","reveal"].contains(operation) else { replyHandler(nil,"下载操作无效"); return }
             browserFile(operation,id:id,connection:body["connection_id"] as? String ?? "local",reply:replyHandler)
         case "importTheme":
+            guard !nativeFilePanelOpen else { replyHandler(nil, "请先完成当前文件窗口"); return }
             let panel = NSOpenPanel()
             panel.allowedContentTypes = [.json]; panel.allowsMultipleSelection = false
             panel.canChooseDirectories = false; panel.canChooseFiles = true; panel.prompt = CageLanguage.text("导入主题")
@@ -785,6 +808,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                 } catch { replyHandler(nil, "恢复密钥未能保存，请检查保存位置的权限") }
             }
         case "exportTheme":
+            guard !nativeFilePanelOpen else { replyHandler(nil, "请先完成当前文件窗口"); return }
             guard let text = body["text"] as? String, let data = text.data(using: .utf8), data.count <= 256 * 1024,
                   let document = try? JSONSerialization.jsonObject(with: data) as? [String: Any], document["format"] as? String == "cage-theme", document["version"] as? Int == 1 else { replyHandler(nil, "主题文件格式无效"); return }
             let panel = NSSavePanel(); panel.allowedContentTypes = [.json]; panel.canCreateDirectories = true
@@ -813,6 +837,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                 self.fileCommand(["share-project", "--json", "--connection", connection, mode, url.path], reply: replyHandler)
             }
         case "chooseFolder":
+            guard !nativeFilePanelOpen else { replyHandler(nil, "请先完成当前文件窗口"); return }
             let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true; panel.allowsMultipleSelection = false
             let storage = (body["purpose"] as? String) == "environmentStorage"
             panel.prompt = CageLanguage.text(storage ? "选择文件夹" : "共享此项目")
@@ -825,6 +850,14 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             requestNotificationAuthorization { status in replyHandler(status, nil) }
         case "showNotification":
             deliverNotification(body: body, reply: replyHandler)
+        case "focusWindow":
+            if window != nil {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            publishWindowVisibility()
+            replyHandler(true, nil)
         case "openNotificationSettings":
             if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
                 replyHandler(NSWorkspace.shared.open(url), nil)

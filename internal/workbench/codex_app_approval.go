@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 // Accept only the bundled Computer Use app-access form. Other requests can
@@ -50,9 +52,21 @@ func (c *codexConversation) requestReply(m codexEvent) map[string]any {
 			c.commandNotice = "Codex did not run this command. The requested approval scope is unavailable."
 			if c.approveNetwork != nil && r.networkOnly() {
 				c.commandNotice = "Codex did not run this command. The host did not grant network access for this invocation."
-				if c.approveNetwork(r) {
-					decision = "accept"
-					c.commandNotice = ""
+				if c.allowNetworkSession {
+					if c.networkCwdAllowed == nil || c.networkCwdAllowed(r.Cwd) {
+						decision = "accept"
+						c.commandNotice = ""
+					}
+				} else {
+					switch c.approveNetwork(r) {
+					case codexNetworkAllowSession:
+						c.allowNetworkSession = true
+						decision = "accept"
+						c.commandNotice = ""
+					case codexNetworkAllowOnce:
+						decision = "accept"
+						c.commandNotice = ""
+					}
 				}
 			}
 		}
@@ -87,17 +101,26 @@ func confirmCodexApp(ctx context.Context, project string, r codexAppRequest) boo
 }
 
 func runCodexConfirmation(ctx context.Context, input []byte, args ...string) bool {
-	exe, err := os.Executable()
+	_, ok := runCodexConfirmationOutput(ctx, input, args...)
+	return ok
+}
+
+func runCodexConfirmationOutput(ctx context.Context, input []byte, args ...string) (string, bool) {
+	exe, err := host.Executable()
 	if err != nil || filepath.Base(filepath.Dir(exe)) != "Resources" {
-		return false
+		return "", false
 	}
 	contents := filepath.Dir(filepath.Dir(exe))
 	if filepath.Base(contents) != "Contents" {
-		return false
+		return "", false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, filepath.Join(contents, "MacOS", "Cage"), args...)
 	cmd.Stdin = bytes.NewReader(input)
-	return cmd.Run() == nil && ctx.Err() == nil
+	out, err := cmd.Output()
+	if err != nil || ctx.Err() != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(out)), true
 }

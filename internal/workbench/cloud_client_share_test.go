@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 	"github.com/pkg/sftp"
-	"github.com/sylvinus/agent-vm/internal/remotehost"
 )
 
 // Exercise the real HTTP Upgrade and file protocol with a deliberately
@@ -55,7 +55,7 @@ func TestNativeCloudShareGrantAndRevocation(t *testing.T) {
 			rw.Flush()
 			peers <- conn
 		case http.MethodGet:
-			path := "/run/cage-client-projects/" + id
+			path := "/run/client-projects/" + id
 			if lie.Load() {
 				path = root
 			}

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/sylvinus/agent-vm/internal/proxyimport"
+	"github.com/Lee-xeo/Claude-Cage/internal/proxyimport"
 )
 
 var discoverProxyConfigs = proxyimport.Discover

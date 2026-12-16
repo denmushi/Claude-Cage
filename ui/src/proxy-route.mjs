@@ -72,6 +72,22 @@ export function savedHopsFromProxy(proxy) {
   return [nodeHop("")];
 }
 
+// Sources of the applied route whose last update failed. A rejected update
+// keeps the old nodes, so the route itself stays valid; the reason belongs next
+// to the route it protects (#1574).
+export function appliedRouteSourceErrors(proxy) {
+  const nodeIDs = new Set(proxy?.route || []);
+  const sourceIDs = new Set();
+  for (const hop of savedHopsFromProxy(proxy)) {
+    if (hop.kind === "node") nodeIDs.add(hop.node_id);
+    else if (hop.source_id) sourceIDs.add(hop.source_id);
+    else hop.node_ids.forEach((id) => nodeIDs.add(id));
+  }
+  return (proxy?.sources || []).filter(
+    (source) => source.error && (sourceIDs.has(source.id) || source.nodes.some((node) => nodeIDs.has(node.id))),
+  );
+}
+
 export function serializeHopsForAPI(hops) {
   const hasAutoGroup = hops.some((hop, i) => i < hops.length - 1 && isMultiNodeHop(hop));
   if (!hasAutoGroup) {
@@ -135,6 +151,7 @@ export function hopCandidateIDs(hop, hops, sources, usableIDs) {
     const src = (sources || []).find((s) => s.id === hop.source_id);
     if (!src) return [];
     return (src.nodes || [])
+      .filter((n) => hop !== hops[0] || !n.relay_required)
       .map((n) => n.id)
       .filter((id) => usableIDs.has(id) && !fixed.has(id));
   }
@@ -176,7 +193,7 @@ export function sourceUsableRelayCount(source, hops, targetIndex, usableIDs, all
   const otherClaimed = nodesClaimedByOtherHops(hops, targetIndex, allSources, usableIDs);
   let count = 0;
   for (const n of source.nodes || []) {
-    if (usableIDs.has(n.id) && !otherFixed.has(n.id) && !otherClaimed.has(n.id)) {
+    if ((targetIndex !== 0 || !n.relay_required) && usableIDs.has(n.id) && !otherFixed.has(n.id) && !otherClaimed.has(n.id)) {
       count++;
     }
   }
@@ -276,6 +293,13 @@ export function validateRouteHops(hops, sources, usableIDs) {
         continue;
       }
       for (const id of validIDs) relayClaimed.add(id);
+    }
+  }
+  const first = hops[0];
+  if (!first.source_id) {
+    const ids = new Set(first.kind === "node" ? [first.node_id] : first.node_ids);
+    if (sources.some((src) => src.nodes.some((node) => ids.has(node.id) && node.relay_required))) {
+      issuesByHop[0] = "relay-required";
     }
   }
   const firstInvalidHop = issuesByHop.findIndex(Boolean);

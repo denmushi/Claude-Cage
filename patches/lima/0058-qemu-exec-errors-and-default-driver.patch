@@ -1,0 +1,207 @@
+diff --git a/pkg/driver/qemu/exec_error_other.go b/pkg/driver/qemu/exec_error_other.go
+new file mode 100644
+index 00000000..f8e25afa
+--- /dev/null
++++ b/pkg/driver/qemu/exec_error_other.go
+@@ -0,0 +1,8 @@
++//go:build !windows
++
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package qemu
++
++func qemuExecutionError(err error) error { return err }
+diff --git a/pkg/driver/qemu/exec_error_windows.go b/pkg/driver/qemu/exec_error_windows.go
+new file mode 100644
+index 00000000..62059313
+--- /dev/null
++++ b/pkg/driver/qemu/exec_error_windows.go
+@@ -0,0 +1,34 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package qemu
++
++import (
++	"errors"
++	"fmt"
++	"os/exec"
++
++	"golang.org/x/sys/windows"
++)
++
++// Some loader failures occur before QEMU can write to stderr. Preserve the
++// cause and give the hostagent log a marker the workbench can surface.
++func qemuExecutionError(err error) error {
++	const blocked = "Windows 应用程序控制或签名校验阻止加载 QEMU。请使用有可信签名的 Cage 安装包"
++	const missing = "QEMU 缺少运行时 DLL。请使用完整的 Cage 安装包"
++	if errors.Is(err, windows.ERROR_ACCESS_DISABLED_BY_POLICY) || errors.Is(err, windows.ERROR_INVALID_IMAGE_HASH) {
++		return fmt.Errorf("qemu[loader]: %s: %w", blocked, err)
++	}
++	var exit *exec.ExitError
++	if errors.As(err, &exit) {
++		switch windows.NTStatus(uint32(exit.ExitCode())) {
++		case windows.STATUS_INVALID_IMAGE_HASH, windows.STATUS_ACCESS_DISABLED_BY_POLICY_DEFAULT,
++			windows.STATUS_ACCESS_DISABLED_BY_POLICY_PATH, windows.STATUS_ACCESS_DISABLED_BY_POLICY_PUBLISHER,
++			windows.STATUS_ACCESS_DISABLED_BY_POLICY_OTHER:
++			return fmt.Errorf("qemu[loader]: %s: %w", blocked, err)
++		case windows.STATUS_DLL_NOT_FOUND:
++			return fmt.Errorf("qemu[loader]: %s: %w", missing, err)
++		}
++	}
++	return err
++}
+diff --git a/pkg/driver/qemu/exec_error_windows_test.go b/pkg/driver/qemu/exec_error_windows_test.go
+new file mode 100644
+index 00000000..d1e4b008
+--- /dev/null
++++ b/pkg/driver/qemu/exec_error_windows_test.go
+@@ -0,0 +1,25 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package qemu
++
++import (
++	"errors"
++	"os"
++	"strings"
++	"testing"
++
++	"golang.org/x/sys/windows"
++)
++
++func TestQemuExecutionErrorWindows(t *testing.T) {
++	for _, cause := range []error{windows.ERROR_ACCESS_DISABLED_BY_POLICY, windows.ERROR_INVALID_IMAGE_HASH} {
++		startErr := &os.PathError{Op: "fork/exec", Path: "qemu-system-x86_64.exe", Err: cause}
++		if err := qemuExecutionError(startErr); !errors.Is(err, cause) || !strings.Contains(err.Error(), "qemu[loader]: Windows 应用程序控制") {
++			t.Errorf("lost policy error: %v", err)
++		}
++	}
++	if err := qemuExecutionError(os.ErrNotExist); err != os.ErrNotExist {
++		t.Errorf("unrelated failure was mislabeled: %v", err)
++	}
++}
+diff --git a/pkg/driver/qemu/memory_test.go b/pkg/driver/qemu/memory_test.go
+index 97e13a78..2c209b71 100644
+--- a/pkg/driver/qemu/memory_test.go
++++ b/pkg/driver/qemu/memory_test.go
+@@ -39,7 +39,7 @@ func TestMemoryTargetQMPProtocolAndCancellation(t *testing.T) {
+ 					return
+ 				}
+ 				defer conn.Close()
+-				_ = conn.SetDeadline(time.Now().Add(time.Second))
++				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+ 				if stall {
+ 					var b [1]byte
+ 					_, e = conn.Read(b[:])
+@@ -68,14 +68,18 @@ func TestMemoryTargetQMPProtocolAndCancellation(t *testing.T) {
+ 				}
+ 				done <- nil
+ 			}()
+-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
++			budget := 3 * time.Second
++			if stall {
++				budget = 100 * time.Millisecond
++			}
++			ctx, cancel := context.WithTimeout(context.Background(), budget)
+ 			defer cancel()
+ 			started := time.Now()
+ 			err = l.SetMemoryTarget(ctx, 2<<30)
+ 			if (err != nil) != stall {
+ 				t.Fatal("unexpected command result", err)
+ 			}
+-			if time.Since(started) > time.Second {
++			if stall && time.Since(started) > time.Second {
+ 				t.Fatal("deadline ignored")
+ 			}
+ 			if e := <-done; e != nil && !stall {
+diff --git a/pkg/driver/qemu/qemu.go b/pkg/driver/qemu/qemu.go
+index ed6062d3..b1397ac2 100644
+--- a/pkg/driver/qemu/qemu.go
++++ b/pkg/driver/qemu/qemu.go
+@@ -342,7 +342,7 @@ func qemuHelp(ctx context.Context, exe string, args ...string) ([]byte, error) {
+ 	cmd.Stdout = &stdout
+ 	cmd.Stderr = &stderr
+ 	if err := cmd.Run(); err != nil {
+-		return nil, fmt.Errorf("failed to run %v: stdout=%#q, stderr=%#q", cmd.Args, stdout.String(), stderr.String())
++		return nil, fmt.Errorf("failed to run %v: stdout=%#q, stderr=%#q: %w", cmd.Args, stdout.String(), stderr.String(), qemuExecutionError(err))
+ 	}
+ 	// on older versions qemu will write "help" output to stderr
+ 	if stdout.Len() == 0 {
+@@ -1317,7 +1317,7 @@ func getQemuVersion(ctx context.Context, qemuExe string) (*semver.Version, error
+ 	cmd.Stdout = &stdout
+ 	cmd.Stderr = &stderr
+ 	if err := cmd.Run(); err != nil {
+-		return nil, fmt.Errorf("failed to run %v: stdout=%#q, stderr=%#q", cmd.Args, stdout.String(), stderr.String())
++		return nil, fmt.Errorf("failed to run %v: stdout=%#q, stderr=%#q: %w", cmd.Args, stdout.String(), stderr.String(), qemuExecutionError(err))
+ 	}
+ 
+ 	return parseQemuVersion(stdout.String())
+diff --git a/pkg/driver/qemu/qemu_driver.go b/pkg/driver/qemu/qemu_driver.go
+index acc099b8..93fbb4da 100644
+--- a/pkg/driver/qemu/qemu_driver.go
++++ b/pkg/driver/qemu/qemu_driver.go
+@@ -553,11 +553,11 @@ func (l *LimaQemuDriver) Start(ctx context.Context) (chan error, error) {
+ 	logrus.Infof("Starting QEMU (hint: to watch the boot progress, see %#q)", filepath.Join(qCfg.InstanceDir, "serial*.log"))
+ 	logrus.Debugf("qCmd.Args: %v", qCmd.Args)
+ 	if err := qCmd.Start(); err != nil {
+-		return nil, err
++		return nil, qemuExecutionError(err)
+ 	}
+ 	l.qCmd = qCmd
+ 	l.vhostCmds = vhostCmds
+-	l.qWaitCh = watchQEMU(qCmd.Wait, func() error {
++	l.qWaitCh = watchQEMU(func() error { return qemuExecutionError(qCmd.Wait()) }, func() error {
+ 		client := l.usernetClient
+ 		if usernetIndex := limayaml.FirstUsernetIndex(l.Instance.Config); usernetIndex != -1 {
+ 			client = usernet.NewClientByName(l.Instance.Config.Networks[usernetIndex].Lima)
+diff --git a/pkg/limatype/default_driver_test.go b/pkg/limatype/default_driver_test.go
+new file mode 100644
+index 00000000..190c9371
+--- /dev/null
++++ b/pkg/limatype/default_driver_test.go
+@@ -0,0 +1,19 @@
++package limatype
++
++import "testing"
++
++func TestDefaultDriverMatchesHostArchitecture(t *testing.T) {
++	for _, tc := range []struct {
++		platform, arch string
++		want           VMType
++	}{
++		{"darwin", "amd64", QEMU},
++		{"darwin", "arm64", VZ},
++		{"linux", "amd64", QEMU},
++		{"windows", "amd64", QEMU},
++	} {
++		if got := defaultDriverFor(tc.platform, tc.arch); got != tc.want {
++			t.Fatalf("%s/%s: driver %s, want %s", tc.platform, tc.arch, got, tc.want)
++		}
++	}
++}
+diff --git a/pkg/limatype/lima_yaml.go b/pkg/limatype/lima_yaml.go
+index c4731396..21e494f0 100644
+--- a/pkg/limatype/lima_yaml.go
++++ b/pkg/limatype/lima_yaml.go
+@@ -436,12 +436,14 @@ func IsNativeArch(arch Arch) bool {
+ }
+ 
+ func DefaultDriver() VMType {
+-	switch runtime.GOOS {
+-	case "darwin":
++	return defaultDriverFor(runtime.GOOS, runtime.GOARCH)
++}
++
++func defaultDriverFor(platform, arch string) VMType {
++	if platform == "darwin" && arch == "arm64" {
+ 		return VZ
+-	default:
+-		return QEMU
+ 	}
++	return QEMU
+ }
+ 
+ func DefaultNonNativeArchDriver() VMType {

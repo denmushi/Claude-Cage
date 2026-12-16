@@ -72,7 +72,7 @@ Claude Cage ተርሚናል፣ መርበብ መዳህሰሲ፣ ኣርታዒ፣ �
 ነዚ ሕቶ ናብ AI ወኪልካ ስደዶ (codex, dsh, workbuddy — ምናልባት ክላውድ ኮድ ኣይኮነን 😁):
 
 ```markdown
-ካብ https://github.com/Lee-xeo/Claude-Cage እቲ ሓድሽ ምንጪ ኮድ ኣምጽእ፣ ሃንጾ፣ ጠቕሊልካ ኣትክሎ። ነቲ ናብ [መንገዲ ፋይል] ዝሰደድክዎ ቅጥዒ ኖድ ናብ Cage ኣእትዎ። ሰንሰለት ፕሮክሲ እንተተጠቒመ፣ መጀመርታ ነቲ መተሓላለፊ ኖድ፣ ቀጺልካ ነቲ መውጽኢ ኖድ ኣዋቕር። ናይ መውጽኢ ህዝባዊ IP ምስ [ትጽቢት ዝግበረሉ IP] ከም ዝሰማማዕ ኣረጋግጽ። ንብምሉኡ ሂደት ተኸታተል፣ ጸገማት ብቐጥታ ኣርም፣ እንተድልዩ ድማ ምስምማዕ ንምምሕያሽ ኣብ ፕሮጀክቱ issue ኣቕርብ።
+ብመሰረት https://claude-cage.com/agent.md Cage ኣትክልን ኣዋቕርን። መጀመርታ ኣብ ናይዚ መድረኽ ንቡር ቦታ ድሮ ዝተተኽለ Cage CLI ድለ፣ `agent capabilities` ኣካይድ፣ ኣብቲ ዝተመልሰ JSON ድማ protocol ከምኡ'ውን operations ኣረጋግጽ። ክሰርሕ ዝኽእል CLI እንተዘየለ፣ ብወግዓዊ ጥቕሊ Release (SHA256SUMS ብምርግጋጽ) ኣትክል ወይ ኣሐድስ፣ ድሕሪኡ እንደገና ኣረጋግጽ። ካብ ምንጪ ኮድ ቅድሚ ምህናጽካ ፍቓደይ ሕተት። ነቲ ናብ [መንገዲ ፋይል] ዝሰደድክዎ ቅጥዒ ኖድ ናብ Cage ኣእትዎ። ሰንሰለት ፕሮክሲ እንተተጠቒመ፣ መጀመርታ ነቲ መተሓላለፊ ኖድ፣ ቀጺልካ ነቲ መውጽኢ ኖድ ኣዋቕር። ናይ መውጽኢ ህዝባዊ IP ምስ [ትጽቢት ዝግበረሉ IP] ከም ዝሰማማዕ ኣረጋግጽ። ዘለዉ ሕሳባት፣ ፕሮጀክትታትን ናይ ቨርቿል ማሽን ዳታን ዓቅብ። ናይ ስርዓት ፍቓድ ዘድልዮ ስጉምቲ ቅድሚ ምውሳድካ ወይ ኣብ ፕሮጀክቱ issue ቅድሚ ምቕራብካ ሕተተኒ፤ ጸገም እንተኣጋጢሙ ድማ ምኽንያቱን ዝምከር መፍትሕን ንገረኒ።
 ```
 
 Clash/Mihomo ወይ sing-box ኣብ ከባቢኻ ምትእስሳራት ዝቕበለሉ ኣድራሻ (ንኣብነት `127.0.0.1:7890`) ከም ናይ ላዕሊ ኖድ ክትጥቀመሉ ኣይከኣልን። [ሰንሰለት ፕሮክሲ ናብ Cage ምግዓዝ](docs/guide/network.md#把原客户端的代理链迁到-cage)
@@ -81,7 +81,7 @@ Clash/Mihomo ወይ sing-box ኣብ ከባቢኻ ምትእስሳራት ዝቕበ
 
 ## ዳውንሎድ ምግባርን ምትካልን።
 
-Cage macOS፣ Windows እና Linux ይድግፍ፦ Apple Silicon እና Intel Mac ምስ macOS 14+፣ Windows 10 22H2 / 11 x64 እና Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Windows ARM64 እና Linux ARM64 ገና ኣይድገፉን። [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
+Cage macOS፣ Windows እና Linux ይድግፍ፦ Apple Silicon እና Intel Mac ምስ macOS 14+፣ Windows 10 22H2 / 11 x64 እና Debian 12 / Ubuntu 22.04 / 24.04 x86_64. ኣብ Ubuntu 24.04 ARM64 መምርሒ Linux ብምኽታል ነቲ ናይ ዴስክቶፕ ፓኬጅ ካብ ምንጪ ኮድ ክትሃንጹ ትኽእሉ። Windows ARM64 ገና ኣይድገፍን። [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
 
 1. ነቲ መተግበሪ ኣውርድ: [macOS / Windows / Linux](https://claude-cage.com/ti/#download).
 2. macOS: ነቲ ናይ ምትካል ፓCage ከፊትካ ጎተቶ **Cage** ናብ... **መመልከቲታት**; ድሕሪኡ ካብ Applications ጀምር። Windows: [መምርሒ ምትካል](docs/windows.md#安装并开始工作) · Linux: [መምርሒ ምትካል](docs/linux.md#安装并开始工作).
@@ -133,9 +133,9 @@ macOS እና ዝተፈረሙ Windows ስሪቶች ብዝተመርጸ ፕሮክ�
 
 እቲ ፕሮጀክት ብቕልጡፍ ይምዕብል ኣሎ። ርእይቶ ንምክፋል ኣብቲ ናይ ማሕበረሰብ ጉጅለ ​​ተጸንበሩ፤ ሕብረተሰብ ዝሕልዉ ሰባት ድሉዋት እዮም።
 
-| QQ group · 782087179 | WeChat |
+| QQ group · 273237690 | WeChat |
 | :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
 
 [Telegram](https://t.me/claude_cage)
 

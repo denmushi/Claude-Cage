@@ -1,8 +1,8 @@
 noVNC is distributed under MPL-2.0. See LICENSE.txt and docs/LICENSE.MPL-2.0.
 
 The Cage workbench includes local changes for clipboard transfer, native input
-method composition, frame retention during resize, pixel-exact presentation,
-a local cursor fallback, pixel wheel distances, mouse button transitions, and
-decoder cleanup.
+method composition, first-frame notification, frame retention during resize, pixel-exact presentation,
+a local cursor fallback, pixel wheel distances, mouse button transitions,
+decoder cleanup, and display release on disconnect.
 The modified source is included in the application under licenses/novnc-source.
 Other component licenses are included under docs/ and vendor/pako/LICENSE.

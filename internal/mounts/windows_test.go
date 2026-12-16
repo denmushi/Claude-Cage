@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 )
 
 // A repository's own folder is found up to the drive, the drive's root

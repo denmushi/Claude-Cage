@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/hostproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostproxy"
 )
 
 // Application maintenance follows host proxy settings first. The managed route

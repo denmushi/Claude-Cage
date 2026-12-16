@@ -311,7 +311,12 @@
 .plugin-card-main:hover:not(:disabled) { background: transparent; }
 .plugin-card-text { flex: 1; min-width: 0; display: grid; gap: 6px; }
 .plugin-card-text .plugin-row-title strong { font-size: 1rem; }
+.plugin-byline-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.plugin-byline-row .plugin-byline { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plugin-byline { min-width: 0; color: var(--muted); font-size: 0.8571rem; overflow-wrap: anywhere; }
+.plugin-downloads { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--muted); font-size: 0.8214rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.plugin-downloads svg { flex: none; opacity: 0.85; }
+.plugin-hero-meta .plugin-downloads { font-size: 0.9286rem; }
 .plugin-card-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--muted); font-size: 0.9286rem; line-height: 1.55; min-height: 3.1em; }
 .plugin-card-item footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px 14px 18px; }
 .plugin-card-permissions { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; color: var(--muted); font-size: 0.8214rem; white-space: nowrap; text-overflow: ellipsis; }
@@ -417,7 +422,18 @@ p.plugin-grants-empty { margin-top: 10px; }
 
 /* Allowing commands for an open project */
 .plugin-grant-add { display: flex; gap: 8px; align-items: center; margin-top: 12px; min-width: 0; }
-.plugin-grant-add select { flex: 1; min-width: 0; height: 32px; }
+.plugin-grant-add select {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 0.8571rem;
+}
 .plugin-grant-add button { flex: none; padding: 3px 12px; font-size: 0.8571rem; }
 .plugin-config-form { display: flex; flex-direction: column; gap: 14px; }
 .plugin-config-form .plugin-page-lead { margin-bottom: 0; }
@@ -426,7 +442,19 @@ p.plugin-grants-empty { margin-top: 10px; }
 .plugin-setting > label strong { color: var(--strong); font-size: 0.9643rem; }
 .plugin-setting > label em { font-style: normal; color: var(--muted); font-size: 0.8125rem; }
 .plugin-setting > p { margin: 0; color: var(--muted); font-size: 0.9286rem; line-height: 1.6; overflow-wrap: anywhere; }
-.plugin-setting input[type="text"], .plugin-setting input[type="password"], .plugin-setting select { width: 100%; min-width: 0; height: 32px; }
+.plugin-setting input[type="text"], .plugin-setting input[type="password"], .plugin-setting .inline-select-trigger {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--input);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 0.8571rem;
+}
+.plugin-setting .inline-select-trigger { min-height: 32px; justify-content: space-between; }
 .plugin-setting > .plugin-switch { align-self: flex-start; }
 .plugin-setting-row { display: flex; gap: 8px; align-items: center; min-width: 0; }
 .plugin-setting-row input { flex: 1; }

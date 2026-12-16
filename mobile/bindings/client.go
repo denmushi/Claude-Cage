@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
-	"github.com/sylvinus/agent-vm/internal/mobilelink/nativeclient"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink/nativeclient"
 )
 
 func DefaultRelay() string { return mobilelink.OfficialRelay }
@@ -40,6 +40,7 @@ func OpenSaved(relayOrigin, lookupToken, trustedHostPin string, device DeviceSig
 }
 
 func (c *Client) StartUI(directory string) (string, error) { return c.native.StartUI(directory) }
+func (c *Client) RenewUI() string                          { return c.native.RenewUI() }
 func (c *Client) Suspend()                                 { c.native.Suspend() }
 func (c *Client) Resume() bool                             { return c.native.Resume() }
 func (c *Client) Close() error                             { return c.native.Close() }

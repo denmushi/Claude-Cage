@@ -15,7 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 // These tests use the real middleware, handler, and private record writer, but

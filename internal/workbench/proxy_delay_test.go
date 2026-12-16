@@ -9,13 +9,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 func TestProxyDelayBatchBoundsConcurrencyAndKeepsSelection(t *testing.T) {
@@ -128,19 +129,9 @@ func TestProxyDelayBatchBoundsConcurrencyAndKeepsSelection(t *testing.T) {
 // the targets each request asked for are recorded in order.
 func fakeDelayCore(t *testing.T, profile string, reply map[string]int) func() []string {
 	t.Helper()
-	socket := managedproxy.Socket(profile)
-	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Remove(filepath.Dir(socket)) })
-	_ = os.Remove(socket)
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal("listen on test control socket:", err)
-	}
 	var mu sync.Mutex
 	var asked []string
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serveDelayCore(t, profile, func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/proxies/") || !strings.HasSuffix(r.URL.Path, "/delay") {
 			// Readiness checks find no usable core; only delay calls are faked.
 			w.WriteHeader(http.StatusNotFound)
@@ -159,14 +150,34 @@ func fakeDelayCore(t *testing.T, profile string, reply map[string]int) func() []
 			return
 		}
 		w.WriteHeader(status)
-	})}
-	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(func() { _ = server.Close() })
+	})
 	return func() []string {
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]string(nil), asked...)
 	}
+}
+
+func serveDelayCore(t *testing.T, profile string, handler http.HandlerFunc) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if _, err := managedproxy.WindowsSocket(profile); err != nil {
+			t.Fatal(err)
+		}
+	}
+	socket := managedproxy.Socket(profile)
+	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(filepath.Dir(socket)) })
+	_ = os.Remove(socket)
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal("listen on test control socket:", err)
+	}
+	server := &http.Server{Handler: handler}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
 }
 
 func TestProxyDelayFallsBackOnlyWhenTargetTimesOut(t *testing.T) {
@@ -214,5 +225,29 @@ func TestProxyDelayReplyNamesFallbackTarget(t *testing.T) {
 	w := request(s, "POST", "/api/proxy/delay", s.origin, string(single), true)
 	if want := `{"delay":171,"target":"` + proxyDelayFallbackURL + `"}`; w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != want {
 		t.Fatalf("single reply %d %s, want %s", w.Code, w.Body.String(), want)
+	}
+}
+
+func TestProxyDelayDistinguishesLoadedNodeFailures(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+		text   string
+	}{
+		{404, "unloaded", "节点未载入核心"},
+		{503, "upstream", "连接节点或上游代理时出错"},
+		{504, "timeout", "测速超时"},
+		{500, "", "代理核心返回 HTTP 500"},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			s := testServer(t)
+			p, _ := managedproxy.Load(s.profile)
+			fakeDelayCore(t, s.profile, map[string]int{proxyDelayPrimaryURL: tc.status, proxyDelayFallbackURL: tc.status})
+			single, _ := json.Marshal(proxyInput{NodeID: p.Selected})
+			w := request(s, "POST", "/api/proxy/delay", s.origin, string(single), true)
+			if got := w.Header().Get("X-Cage-Proxy-Delay"); w.Code != http.StatusBadRequest || got != tc.code || !strings.Contains(w.Body.String(), tc.text) {
+				t.Fatalf("single delay status=%d code=%q message=%s", w.Code, got, w.Body.String())
+			}
+		})
 	}
 }

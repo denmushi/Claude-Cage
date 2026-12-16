@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   activeTurnIdForQueue,
   canDrainQueue,
+  canEditDraft,
   canSendImmediately,
   dequeueMessage,
   enqueueMessage,
@@ -50,6 +51,19 @@ test("canDrainQueue drains FIFO only when visible, ready, idle, and unpaused", (
   assert.equal(canDrainQueue({ ...readyToDrain, waitingSync: true }), false);
   assert.equal(canDrainQueue({ ...readyToDrain, session: { can_send: false } }), false);
   assert.equal(canDrainQueue({ ...readyToDrain, session: { single_turn: true } }), false);
+});
+
+test("canEditDraft keeps the draft editable while a terminal session connects, not when unavailable", () => {
+  const connecting = { can_send: false, terminal_available: true, paused: false, single_turn: false };
+  assert.equal(canEditDraft({ ready: true, session: { can_send: true } }), true);
+  assert.equal(canEditDraft({ ready: true, session: connecting }), true);
+  // Sending stays gated while connecting.
+  assert.equal(canDrainQueue({ ...idleState(), queueLength: 1, session: connecting }), false);
+  assert.equal(canEditDraft({ ready: true, session: { ...connecting, terminal_available: false } }), false);
+  assert.equal(canEditDraft({ ready: true, session: { ...connecting, paused: true } }), false);
+  assert.equal(canEditDraft({ ready: true, session: { ...connecting, single_turn: true } }), false);
+  assert.equal(canEditDraft({ ready: true, session: null }), false);
+  assert.equal(canEditDraft({ ready: false, session: connecting }), false);
 });
 
 test("shouldRetryOnQueueAction triggers reconnect only when polling or recovery has stopped and queue is not paused", () => {

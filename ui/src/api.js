@@ -12,6 +12,7 @@ async function responseError(response, path, method = "GET") {
     httpErrorMessage(path, response.status, body, response.headers.get("Content-Type") || "", method, translate),
   );
   error.status = response.status;
+  if (path === "/proxy/delay") error.delayFailure = response.headers.get("X-Cage-Proxy-Delay");
   // Plugin page calls answer with a JSON-RPC error code and message.
   try {
     const value = JSON.parse(body);
@@ -70,7 +71,11 @@ export async function api(path, body, method, headers = {}, { signal } = {}) {
   if (!response.ok) throw await responseError(response, path, options.method);
   let value;
   try { value = await response.json(); }
-  catch (error) { reportDiagnostic("frontend", error); throw new Error(localizeFailure(translate, errorText.invalidResponse, operationName(path, options.method)), { cause: error }); }
+  catch (error) {
+    if (signal?.aborted) throw signal.reason;
+    reportDiagnostic("frontend", error);
+    throw new Error(localizeFailure(translate, errorText.invalidResponse, operationName(path, options.method)), { cause: error });
+  }
   if (path !== "/session" && !path.startsWith("/agent/native") && (!path.startsWith("/client/") || isProjectSharesPath(path))) assertConnection(connection);
   return value;
 }

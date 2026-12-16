@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 )
 
 // What Lima cannot mount, or 0.2 refused: said why.

@@ -1,0 +1,110 @@
+Subject: [PATCH] qemu: include the first powerdown reply in the stop timeout
+
+QMP may accept system_powerdown and never reply. Send the first press and
+subsequent presses from the same worker so the VM exit and grace period
+remain observable while a command is outstanding. Keep immediate fallback
+when QEMU rejects the initial command.
+
+diff --git a/pkg/driver/qemu/powerdown_test.go b/pkg/driver/qemu/powerdown_test.go
+index 1c716336..d92aa23c 100644
+--- a/pkg/driver/qemu/powerdown_test.go
++++ b/pkg/driver/qemu/powerdown_test.go
+@@ -87,30 +87,40 @@ func TestShutdownPressesAgainUntilTheGuestExits(t *testing.T) {
+ 	}
+ }
+ 
+-// QEMU never answers the second press: the timeout still ends the wait.
++// A QEMU that stops answering must still get its grace period, even when
++// the first powerdown command never receives a reply.
+ func TestShutdownTimesOutWhileAPressHangs(t *testing.T) {
+-	hung := make(chan struct{})
+-	l := powerdownDriver(t, func(press int32) bool {
+-		if press == 2 {
+-			close(hung)
+-		}
+-		return press == 1
+-	})
+-	stopped := make(chan error, 1)
+-	go func() {
+-		stopped <- l.shutdownQEMU(t.Context(), 500*time.Millisecond, &exec.Cmd{ProcessState: &os.ProcessState{}}, make(chan error))
+-	}()
+-	select {
+-	case err := <-stopped:
+-		if err != nil {
+-			t.Fatal(err)
+-		}
+-	case <-time.After(5 * time.Second):
+-		t.Fatal("the unanswered press held up the timeout")
+-	}
+-	select {
+-	case <-hung:
+-	default:
+-		t.Fatal("the button was not pressed again")
++	for name, unanswered := range map[string]int32{"first": 1, "repeated": 2} {
++		t.Run(name, func(t *testing.T) {
++			hung := make(chan struct{})
++			l := powerdownDriver(t, func(press int32) bool {
++				if press == unanswered {
++					close(hung)
++				}
++				return press < unanswered
++			})
++			const gracePeriod = 500 * time.Millisecond
++			started := time.Now()
++			stopped := make(chan error, 1)
++			go func() {
++				stopped <- l.shutdownQEMU(t.Context(), gracePeriod, &exec.Cmd{ProcessState: &os.ProcessState{}}, make(chan error))
++			}()
++			select {
++			case err := <-stopped:
++				if err != nil {
++					t.Fatal(err)
++				}
++				if time.Since(started) < gracePeriod {
++					t.Fatal("shutdown returned before the guest's grace period expired")
++				}
++			case <-time.After(5 * time.Second):
++				t.Fatal("the unanswered press held up the timeout")
++			}
++			select {
++			case <-hung:
++			default:
++				t.Fatal("QEMU never received the expected powerdown command")
++			}
++		})
+ 	}
+ }
+diff --git a/pkg/driver/qemu/qemu_driver.go b/pkg/driver/qemu/qemu_driver.go
+index 54ef3a5d..47d10915 100644
+--- a/pkg/driver/qemu/qemu_driver.go
++++ b/pkg/driver/qemu/qemu_driver.go
+@@ -855,16 +855,23 @@ func (l *LimaQemuDriver) shutdownQEMU(ctx context.Context, timeout time.Duration
+ 	}
+ 	defer func() { _ = qmpClient.Disconnect() }()
+ 	rawClient := raw.NewMonitor(qmpClient)
+-	logrus.Info("Sending QMP system_powerdown command")
+-	if err := rawClient.SystemPowerdown(); err != nil {
+-		logrus.WithError(err).Warnf("failed to send system_powerdown command via the QMP socket %#q, forcibly killing QEMU", qmpSockPath)
+-		return l.killQEMU(ctx, timeout, qCmd, qWaitCh)
+-	}
+ 	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, timeout)
+ 	defer timeoutCancel()
+-	go repeatPowerButton(timeoutCtx, powerButtonRepeat, rawClient.SystemPowerdown)
++	firstPressFailed := make(chan error, 1)
++	repeatInterval := powerButtonRepeat
++	go func() {
++		logrus.Info("Sending QMP system_powerdown command")
++		if err := rawClient.SystemPowerdown(); err != nil {
++			firstPressFailed <- err
++			return
++		}
++		repeatPowerButton(timeoutCtx, repeatInterval, rawClient.SystemPowerdown)
++	}()
+ 
+ 	select {
++	case err := <-firstPressFailed:
++		logrus.WithError(err).Warnf("failed to send system_powerdown command via the QMP socket %#q, forcibly killing QEMU", qmpSockPath)
++		return l.killQEMU(ctx, timeout, qCmd, qWaitCh)
+ 	case qWaitErr, ok := <-qWaitCh:
+ 		if !ok {
+ 			logrus.Info("QEMU wait channel was closed")

@@ -15,6 +15,9 @@ STDIN_AUTH = "--stdin-auth" in sys.argv[5:]
 AUTH_HEADER = b""
 MAX_DNS = 65535
 slots = asyncio.Semaphore(96)
+# Long-running connections must not consume the entire DNS queue.
+DNS_LIMIT = 32
+dns_slots = asyncio.Semaphore(DNS_LIMIT)
 browser_slots = asyncio.Semaphore(48)
 tools_slots = asyncio.Semaphore(32)
 
@@ -147,11 +150,12 @@ async def tcp(reader, writer):
         writer.close()
 
 
-async def dns(query):
-    if not query or len(query) > MAX_DNS or slots.locked():
+async def dns(query, *, udp=False):
+    if not query or len(query) > MAX_DNS or dns_slots.locked():
         raise ValueError("invalid DNS request")
-    async with slots:
-        header = f"POST /dns HTTP/1.1\r\nHost: resolver\r\nConnection: close\r\nContent-Length: {len(query)}\r\n\r\n".encode()
+    async with dns_slots:
+        endpoint = "/dns?udp=1" if udp else "/dns"
+        header = f"POST {endpoint} HTTP/1.1\r\nHost: resolver\r\nConnection: close\r\nContent-Length: {len(query)}\r\n\r\n".encode()
         reader, writer, _ = await upstream(header, query)
         try:
             return await asyncio.wait_for(read_dns(reader), 25)
@@ -171,16 +175,40 @@ async def read_dns(reader):
 class UDP(asyncio.DatagramProtocol):
     def connection_made(self, transport):
         self.transport = transport
+        self.pending = {}
 
     def datagram_received(self, data, peer):
-        if not slots.locked():
-            asyncio.create_task(self.reply(data, peer))
+        # This relay belongs to one account. Share only ordinary recursive
+        # questions identical except for their ID, never signed packets or
+        # completed replies. A retransmission can still make a fresh attempt.
+        key = None
+        if data[2:12] == struct.pack("!5H", 0x0100, 1, 0, 0, 0):
+            key = data[2:]
+            waiting = self.pending.get(key)
+            if waiting is not None:
+                caller = (data[:2], peer)
+                if caller not in waiting and len(waiting) < DNS_LIMIT:
+                    waiting.add(caller)
+                    return
+                key = None
+        if not dns_slots.locked():
+            if key is not None:
+                self.pending[key] = {(data[:2], peer)}
+            asyncio.create_task(self.reply(data, peer, key))
 
-    async def reply(self, data, peer):
+    async def reply(self, data, peer, key):
         try:
-            self.transport.sendto(await dns(data), peer)
+            answer = await dns(data, udp=True)
+            if key is None:
+                self.transport.sendto(answer, peer)
+            elif len(answer) >= 12:
+                for ident, target in self.pending[key]:
+                    self.transport.sendto(ident + answer[2:], target)
         except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError):
             pass
+        finally:
+            if key is not None:
+                del self.pending[key]
 
 
 async def dns_tcp(reader, writer):
@@ -238,4 +266,5 @@ async def main():
         server.close()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

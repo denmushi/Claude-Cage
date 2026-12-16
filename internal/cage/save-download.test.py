@@ -1,11 +1,13 @@
 import errno
 import importlib.util
+import io
 import os
 from pathlib import Path
 import tempfile
 import sys
 import unittest
 from unittest import mock
+import zipfile
 
 sys.dont_write_bytecode = True
 
@@ -42,6 +44,89 @@ class DownloadSaveTests(unittest.TestCase):
         self.assertEqual((destination / 'report.txt').read_text(), 'original')
         self.assertTrue((destination / 'report (1).txt').is_symlink())
         self.assertFalse(list(destination.glob('.cage-download-*')))
+
+    def test_name_without_extension_gets_one_from_file_header(self):
+        samples = {
+            'clock_neon_ink_banana': (b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR', 'clock_neon_ink_banana.png'),
+            'Gemini_Generated_Image_pmgu': (b'\xff\xd8\xff\xe0\x00\x10JFIF', 'Gemini_Generated_Image_pmgu.jpg'),
+            'sticker': (b'RIFF\x24\x00\x00\x00WEBPVP8 ', 'sticker.webp'),
+            'melody': (b'MThd\x00\x00\x00\x06', 'melody.mid'),
+            'logo': (b'\xef\xbb\xbf<?xml version="1.0"?>\n<!-- export -->\n<svg xmlns="http://www.w3.org/2000/svg"/>', 'logo.svg'),
+            'notes': (b'plain text without a signature', 'notes'),
+        }
+        for name, (data, expected) in samples.items():
+            with self.subTest(name=name):
+                self.source.write_bytes(data)
+                result = self.copy(name)
+                self.assertEqual(result['name'], expected)
+                self.assertEqual(Path(result['path']), self.workspace / 'Downloads' / expected)
+                self.assertEqual(Path(result['path']).read_bytes(), data)
+
+    def _make_zip(self, entries):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as zf:
+            for entry_name, content, compress in entries:
+                zf.writestr(zipfile.ZipInfo(entry_name), content, compress_type=compress)
+        return buf.getvalue()
+
+    def test_existing_extension_is_kept_even_when_header_differs(self):
+        self.source.write_bytes(b'\x89PNG\r\n\x1a\n')
+        for name in ('photo.jpeg', 'Report v1.2', 'data.001'):
+            with self.subTest(name=name):
+                self.assertEqual(self.copy(name)['name'], name)
+
+    def test_ftyp_containers_trailing_dot_and_long_utf8_names(self):
+        samples = [
+            ('avif_from_mif1', b'\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00mif1avif', 'avif_from_mif1.avif'),
+            ('heic_photo', b'\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1', 'heic_photo.heic'),
+            ('clip', b'\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41', 'clip.mp4'),
+            ('audio', b'\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A ', 'audio.m4a'),
+            ('movie', b'\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00qt  ', 'movie.mov'),
+            ('trailing_dot.', b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR', 'trailing_dot.png'),
+        ]
+        for name, data, expected in samples:
+            with self.subTest(name=name):
+                self.source.write_bytes(data)
+                result = self.copy(name)
+                self.assertEqual(result['name'], expected)
+                self.assertEqual(Path(result['path']).read_bytes(), data)
+
+        payload = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
+        self.source.write_bytes(payload)
+        long_name = '图' * 85  # 255 UTF-8 bytes
+        first = self.copy(long_name)
+        second = self.copy(long_name)
+        self.assertTrue(first['name'].endswith('.png'))
+        self.assertTrue(second['name'].endswith(' (1).png'))
+        self.assertLessEqual(len(first['name'].encode('utf-8')), 255)
+        self.assertLessEqual(len(second['name'].encode('utf-8')), 255)
+        self.assertEqual(Path(second['path']).read_bytes(), payload)
+
+    def test_zip_container_distinguishes_ooxml_epub_odf_and_plain_zip(self):
+        cases = [
+            ('doc_export', self._make_zip([('[Content_Types].xml', b'<Types/>', zipfile.ZIP_DEFLATED), ('word/document.xml', b'<w/>', zipfile.ZIP_DEFLATED)]), 'doc_export.docx'),
+            ('sheet_export', self._make_zip([('[Content_Types].xml', b'<Types/>', zipfile.ZIP_DEFLATED), ('xl/workbook.xml', b'<x/>', zipfile.ZIP_DEFLATED)]), 'sheet_export.xlsx'),
+            ('slides_export', self._make_zip([('[Content_Types].xml', b'<Types/>', zipfile.ZIP_DEFLATED), ('ppt/presentation.xml', b'<p/>', zipfile.ZIP_DEFLATED)]), 'slides_export.pptx'),
+            ('book_export', self._make_zip([('mimetype', b'application/epub+zip', zipfile.ZIP_STORED), ('META-INF/container.xml', b'<c/>', zipfile.ZIP_DEFLATED)]), 'book_export.epub'),
+            ('text_export', self._make_zip([('mimetype', b'application/vnd.oasis.opendocument.text', zipfile.ZIP_STORED)]), 'text_export.odt'),
+            ('bundle_export', self._make_zip([('readme.txt', b'hello', zipfile.ZIP_DEFLATED)]), 'bundle_export.zip'),
+        ]
+        for raw_name, payload, expected in cases:
+            with self.subTest(raw_name=raw_name):
+                self.source.write_bytes(payload)
+                result = self.copy(raw_name)
+                self.assertEqual(result['name'], expected)
+                self.assertEqual(Path(result['path']).name, expected)
+                self.assertEqual(Path(result['path']).read_bytes(), payload)
+
+    def test_added_extension_takes_part_in_duplicate_numbering(self):
+        destination = self.workspace / 'Downloads'
+        destination.mkdir()
+        (destination / 'image.png').write_text('original')
+        self.source.write_bytes(b'\x89PNG\r\n\x1a\n')
+        result = self.copy('image')
+        self.assertEqual(result['name'], 'image (1).png')
+        self.assertEqual((destination / 'image.png').read_text(), 'original')
 
     def test_write_failure_keeps_source_and_publishes_no_partial_file(self):
         with mock.patch.object(helper.os, 'fsync', side_effect=OSError(errno.ENOSPC, 'full')):

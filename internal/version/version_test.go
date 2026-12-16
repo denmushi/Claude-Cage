@@ -3,7 +3,7 @@ package version
 import (
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/bashref"
+	"github.com/Lee-xeo/Claude-Cage/internal/bashref"
 )
 
 var atLeastCases = []struct {

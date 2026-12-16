@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 func awaitJobSignal(t *testing.T, signal <-chan struct{}) {
@@ -330,6 +332,15 @@ func TestJobManagerPreservesProjectRecovery(t *testing.T) {
 	job = awaitJobIdle(t, &manager)
 	if job.Error != "" || job.Recovery != "" || job.Workspace != "" {
 		t.Fatalf("stale recovery after retry: %+v", job)
+	}
+	_, err = manager.submit(&operation, "proxy", 0, nil, nil, func() error {
+		return &managedproxy.RouteRemovedError{Message: "订阅更新移除或跳过了当前出口或中转节点 \"A\"：节点未包含在更新中；原配置已保留，请先应用其他节点再更新"}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job = awaitJobIdle(t, &manager); job.Recovery != "proxy-route-removed" || !strings.Contains(job.Error, "原配置已保留") {
+		t.Fatalf("refresh conflict lost its confirmation: %+v", job)
 	}
 }
 

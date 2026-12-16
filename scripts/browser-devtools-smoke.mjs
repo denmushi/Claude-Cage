@@ -39,7 +39,7 @@ const cdp = (method, params = {}, sessionId) => api("/__devtools-test", { method
 try {
   const sourceDirectory = new URL("../internal/cage/", import.meta.url);
   for (const name of await readdir(sourceDirectory))
-    if ((name.startsWith("browser-") && name.endsWith(".mjs")) || name === "native-input.mjs")
+    if ((name.startsWith("browser-") && name.endsWith(".mjs")) || ["native-input.mjs", "device-observation.mjs", "display-density.mjs"].includes(name))
       await cp(new URL(name, sourceDirectory), join(directory, name));
   await cp(new URL("split-extension", sourceDirectory), join(directory, "extension"), { recursive: true });
   const source = await readFile(new URL("browser-agent.mjs", sourceDirectory), "utf8");
@@ -51,7 +51,7 @@ try {
   // relying on OS-specific shortcut synthesis. Keep the production mode flag.
   const adapted = source
     .replaceAll("/home/cage-browser", directory)
-    .replace("/etc/claude-cage/browser-control.json", join(directory, "control.json"))
+    .replace("/etc/workbench/browser-control.json", join(directory, "control.json"))
     .replace("/usr/local/lib/cage-split", join(directory, "extension"))
     .replace('spawn(browserBinary, flags', `spawn(${JSON.stringify(executable)}, [...flags, "--use-mock-keychain", "--password-store=basic", "--auto-open-devtools-for-tabs"]`)
     .replace(listen, 'server.listen(0, "127.0.0.1", () => console.log("PORT=" + server.address().port));')

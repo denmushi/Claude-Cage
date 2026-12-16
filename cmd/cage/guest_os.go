@@ -7,7 +7,7 @@ import (
 	"flag"
 	"io"
 
-	"github.com/sylvinus/agent-vm/internal/guestos"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestos"
 )
 
 func writeGuestOSInspection(ctx context.Context, args []string, w io.Writer) error {

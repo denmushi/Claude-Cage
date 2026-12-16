@@ -9,12 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/guestos"
-	"github.com/sylvinus/agent-vm/internal/guestprofile"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/hostimage"
-	"github.com/sylvinus/agent-vm/internal/state"
-	"github.com/sylvinus/agent-vm/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestos"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
+	"github.com/Lee-xeo/Claude-Cage/internal/state"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 )
 
 // removedGuestsDir, in state, holds environments of systems Cage no longer
@@ -52,7 +52,12 @@ func (s *Server) abandonedVMRunning(ctx context.Context, name string) (bool, err
 	if s.abandonedVMState != nil {
 		return s.abandonedVMState(ctx, name)
 	}
-	inst, err := vm.InstanceIn(ctx, s.deviceResetLimaHome(), name)
+	var inst *vm.Instance
+	err := s.withEnvironmentLima(func(l *vm.Lima) error {
+		var getErr error
+		inst, getErr = l.Get(ctx, name)
+		return getErr
+	})
 	if errors.Is(err, vm.ErrNotFound) {
 		return false, nil
 	}

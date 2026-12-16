@@ -12,7 +12,8 @@ import (
 // Programs that read a login shell's environment must receive only standard
 // settings from the guest profile, whatever the service environment holds.
 func TestGuestShellProfileExportsOnlyStandardSettings(t *testing.T) {
-	_, profile, ok := strings.Cut(guestServices, "sudo tee /etc/profile.d/claude-cage.sh >/dev/null <<'SCRIPT'\n")
+	skipGuestScriptOnWindows(t)
+	_, profile, ok := strings.Cut(guestServices, "sudo tee /etc/profile.d/workbench.sh >/dev/null <<'SCRIPT'\n")
 	if !ok {
 		t.Fatal("missing shell profile")
 	}
@@ -24,7 +25,7 @@ func TestGuestShellProfileExportsOnlyStandardSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := filepath.Join(dir, "profile.sh")
-	if err := os.WriteFile(file, []byte(strings.ReplaceAll(profile, "/etc/claude-cage/environment", environment)), 0600); err != nil {
+	if err := os.WriteFile(file, []byte(strings.ReplaceAll(profile, "/etc/workbench/environment", environment)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cases := []struct {
@@ -33,7 +34,7 @@ func TestGuestShellProfileExportsOnlyStandardSettings(t *testing.T) {
 		browser string
 		pulse   string
 	}{
-		{"service values", []string{"CAGE_LANGUAGE=en-US", "BROWSER=/usr/local/bin/cage-open", "PULSE_SERVER=unix:/run/cage-audio/native"}, "/usr/local/bin/xdg-open", ""},
+		{"service values", []string{"PULSE_SERVER=unix:/run/audio-output/native"}, "/usr/local/bin/xdg-open", ""},
 		{"empty", nil, "/usr/local/bin/xdg-open", ""},
 		{"launcher values", []string{"BROWSER=/tmp/runtime-1/opener.py", "PULSE_SERVER=unix:/tmp/runtime-1/paths/audio"}, "/tmp/runtime-1/opener.py", "unix:/tmp/runtime-1/paths/audio"},
 	}
@@ -87,6 +88,7 @@ func TestGuestShellProfileExportsOnlyStandardSettings(t *testing.T) {
 }
 
 func TestGuestEnvConfiguresCrossFilesystemGitDefaults(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git unavailable")
 	}

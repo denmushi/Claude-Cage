@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cli"
-	"github.com/sylvinus/agent-vm/internal/workbench"
+	"github.com/Lee-xeo/Claude-Cage/internal/cli"
+	"github.com/Lee-xeo/Claude-Cage/internal/workbench"
 	"golang.org/x/term"
 )
 

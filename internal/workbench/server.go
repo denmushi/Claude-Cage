@@ -9,16 +9,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/exitpolicy"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestos"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/guestos"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/hostimage"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
-	"github.com/sylvinus/agent-vm/internal/usererror"
-	"github.com/sylvinus/agent-vm/internal/vmname"
 	"io"
 	"io/fs"
 	"log"
@@ -53,18 +54,19 @@ type Server struct {
 	desktopCatalogRevision                           atomic.Uint64
 	desktopLoginWatch                                desktopWatchState
 	desktopAction                                    func(context.Context, string, claudeAccount, string) error
+	claudeDesktopHooks                               *claudeDesktopTestHooks
 	desktopViews                                     displayViewDemand
 	desktopDisplayUpdate                             func(bool) error
 	mobileDesktopGuestFiles                          func(context.Context, string, string, io.Reader, string) (map[string]any, error)
 	browserViews                                     displayViewDemand
 	desktopStatus                                    desktopStatusCache
 	agentNativeQueue                                 agentNativeQueue
-	clipboardFiles                                   map[string]clipboardFileSelection
-	clipboardRelease                                 func([]string)
+	clipboardSelections                              clipboardSelections
 	clipboardCancel                                  context.CancelFunc
 	clipboardDone                                    chan struct{}
 	clipboardDesktop                                 string
 	clipboardGuestSession                            string
+	agentAwake                                       agentAwakeController
 	phones                                           mobilePairing
 	instanceID                                       string
 	clientOnly                                       bool
@@ -78,21 +80,22 @@ type Server struct {
 	guestUpdateRequired                              bool
 	guestUpdateError                                 string
 	storageRecoveryError                             string
+	missingStorageDirectory                          string
 	closing                                          bool
 	shutdown                                         func()
 	claudeAccounts                                   claudeAccountManager
-	tokenUsage                                       tokenUsageManager
+	tokenUsage                                       tokenUsageService
 	accountNetworks                                  accountNetworks
-	favoritesMu                                      sync.Mutex
+	favoriteStore                                    favoriteStore
 	diagnosticMu                                     sync.Mutex
-	diagnosticRateMu                                 sync.Mutex
-	diagnosticWindow                                 time.Time
-	diagnosticCount                                  int
+	diagnosticReports                                eventBudget
 	guestThemeMu                                     sync.Mutex
-	tickets                                          map[string]time.Time
-	ticketScopes                                     map[string]ticketScope
+	tickets                                          sessionTickets
 	browserControl                                   *browserClient
-	controlSession                                   guestSession
+	browserTabOpens                                  int
+	browserTabOpenSince                              time.Time
+	browserTabOpenUntil                              time.Time
+	guestLink                                        guestLink
 	op                                               sync.Mutex
 	profile, configPath, exe, origin, token, session string
 	mu                                               sync.Mutex
@@ -132,16 +135,20 @@ type Server struct {
 	accountProxyTokensMu                             sync.Mutex
 	accountProxyPrepareNode                          func(context.Context, string) (string, error)
 	hostMarket                                       hostMarketCache
+	hostMarketStats                                  hostMarketStatsCache
 	hostGrants                                       *hostGrants
+	hostToolsConfigMu                                sync.Mutex
 	hostGrantsOnce                                   sync.Once
+	uiApprovals                                      uiApprovalBroker
 	remoteApprovals                                  remoteApprovalHub
 	clientBridge                                     serverClientPluginBridge
 	// pluginSettingsMu serializes reading and writing plugin-settings.json.
 	pluginSettingsMu sync.Mutex
-	// defaultPluginsMu serializes reading and writing default-plugins.json.
-	defaultPluginsMu sync.Mutex
+	defaultPlugins   defaultPlugins
 	// draftStoreOverride stands in for the guest extension-submissions folder in tests.
 	draftStoreOverride string
+	// safetyProbeControl stands in for the guest safety probe's SSH command in tests.
+	safetyProbeControl func(context.Context, string) ([]byte, error)
 	// tailnetTool stands in for the running Tailscale plugin in tests.
 	tailnetTool             func(context.Context, string, json.RawMessage) (*mcp.CallToolResult, error)
 	hostViewMu              sync.Mutex
@@ -160,6 +167,9 @@ type Server struct {
 	networkPaused           bool
 	proxyNetworkLost        bool
 	proxyNetworkRetry       time.Time
+	proxyRebindFailures     int
+	proxyRebindNIC          string
+	pendingProxyRefresh     *pendingProxyRefresh // Accessed by serialized proxy operations.
 	proxyInterfaceLost      bool
 	proxyInterfaceError     string
 	proxyBindingCheck       proxyBindingCheck
@@ -221,7 +231,7 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 		return err
 	}
 	defer lock.Close()
-	if err = lockControllerForStart(lock); err != nil {
+	if err = waitForControllerProbe(func() error { return lockController(lock) }, controllerLockContended); err != nil {
 		if controllerLockContended(err) {
 			return errors.New("此配置已有工作台服务正在运行")
 		}
@@ -230,10 +240,17 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 	if err := host.ProtectFile(lock.Name()); err != nil {
 		return err
 	}
+	// Holding the lock proves any connection record belongs to a controller
+	// that exited uncleanly. Remove it before listening: a caller that sees
+	// the lock held would otherwise send that controller's token to this
+	// listener and treat the 401 as an unauthenticated live owner.
+	if err := removeStaleControlRecord(profile); err != nil {
+		return err
+	}
 	if err := store.ImportLegacy(filepath.Dir(configPath)); err != nil {
 		diagnostics.Log("warn", "diagnostics", "legacy log import failed: "+err.Error())
 	}
-	exe, err := os.Executable()
+	exe, err := host.Executable()
 	if err != nil {
 		return err
 	}
@@ -243,7 +260,7 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 		return err
 	}
 	defer listener.Close()
-	s := &Server{profile: profile, configPath: configPath, exe: exe, clientOnly: clientOnly, origin: fmt.Sprintf("http://localhost:%d", port), token: randomToken(), session: randomToken(), preferences: Preferences{Keyboard: defaultKeyboard(), AutoTimezone: true, AutoLanguage: true, BalancedDisplay: true, ProjectFileCache: true}}
+	s := &Server{profile: profile, configPath: configPath, exe: exe, clientOnly: clientOnly, origin: fmt.Sprintf("http://localhost:%d", port), token: randomToken(), session: randomToken(), preferences: Preferences{Keyboard: defaultKeyboard(), AutoTimezone: true, AutoLanguage: true, ProjectFileCache: true}}
 	s.desktopEntry = fullConfigPath != ""
 	s.appUpdateConfigPath = configPath
 	if fullConfigPath != "" {
@@ -259,6 +276,8 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 		s.remote = newRemoteGateway(profile)
 		s.remote.clientOnly = clientOnly
 	}
+	s.remote.uiApprovalAsk = s.uiApprovals.ask
+	defer s.uiApprovals.close()
 	defer s.remote.close()
 	if workload {
 		if err = cage.RecoverStorage(context.Background(), profile, nil); err != nil {
@@ -277,14 +296,16 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 		if b, e := os.ReadFile(filepath.Join(profile, "workbench.json")); e == nil {
 			// Existing profiles without this field used manual language settings.
 			s.preferences.AutoLanguage = false
-			// Preserve the original density of profiles saved before this setting.
-			s.preferences.BalancedDisplay = false
 			_ = json.Unmarshal(b, &s.preferences)
+		} else if os.IsNotExist(e) {
+			s.preferences.HostPluginsOff = hostCommandsPlugin
 		}
 		if !s.storageRecoveryStatus().Required {
 			if err = s.prepareEnvironment(); err != nil {
 				return err
 			}
+			// One read for the home screen. Later polls reuse this snapshot.
+			s.cacheDeletedStorage()
 		}
 		// Invalid intent keeps the gate paused and its error visible in status.
 		s.restoreNetworkIntent()
@@ -296,7 +317,7 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 				return err
 			}
 		}
-		s.ensureDefaultPlugins()
+		s.bundledPlugins().ensure()
 		if e := s.retireLocalProxyCore(); e != nil {
 			// Revoke the gate even if the old process cannot be stopped.
 			// Keep the workbench available for importing its replacement.
@@ -315,6 +336,10 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 		if s.networkPaused {
 			_ = s.closeProxyGate("网络保持暂停，请手动恢复后再联网")
 		}
+		if err := s.loadAgentAwake(); err != nil {
+			diagnostics.Log("warn", "agent-awake", err.Error())
+		}
+		defer s.stopAgentAwake(false)
 		s.startMonitors()
 		if err = s.restorePhone(); err != nil {
 			s.phones.status = "无法恢复手机配对，请移除旧记录后重试"
@@ -378,6 +403,8 @@ func (s *Server) handler() http.Handler {
 	s.agentNativeRoutes(mux)
 	s.mobileCLIRoutes(mux)
 	s.mobileSurfaceRoutes(mux)
+	mux.HandleFunc("GET /api/agent-awake", s.agentAwakeSettings)
+	mux.HandleFunc("POST /api/agent-awake", s.agentAwakeSettings)
 	mux.HandleFunc("GET /api/mobile-pair", s.phoneStatus)
 	mux.HandleFunc("POST /api/mobile-pair", s.pairPhone)
 	mux.HandleFunc("DELETE /api/mobile-pair", s.removePhone)
@@ -455,20 +482,23 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/diagnostics/export", s.diagnosticExport)
 	mux.HandleFunc("GET /api/claude-accounts", s.listClaudeAccounts)
 	mux.HandleFunc("POST /api/claude-accounts", s.mutateClaudeAccounts)
-	mux.HandleFunc("GET /api/token-usage", s.getTokenUsage)
-	mux.HandleFunc("POST /api/token-usage", s.mutateTokenUsage)
+	mux.HandleFunc("POST /api/claude-account-browsers", s.newAccountBrowser)
+	mux.HandleFunc("GET /api/token-usage", s.usage().get)
+	mux.HandleFunc("POST /api/token-usage", s.usage().mutate)
 	mux.HandleFunc("GET /api/vault", s.vaultList)
 	mux.HandleFunc("POST /api/vault", s.vaultMutation)
 	mux.HandleFunc("POST /api/vault/browser", s.vaultBrowser)
 	mux.HandleFunc("GET /api/account", s.accountStatus)
 	mux.HandleFunc("POST /api/account/{action}", s.accountAction)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
+	mux.HandleFunc("GET /api/host/interfaces", s.hostInterfaces)
 	mux.HandleFunc("GET /api/host-tools", s.getHostTools)
 	mux.HandleFunc("POST /api/host-tools", s.setHostTools)
 	mux.HandleFunc("GET /api/account-proxy", s.getAccountProxy)
 	mux.HandleFunc("POST /api/account-proxy", s.setAccountProxy)
 	mux.HandleFunc("POST /api/host-tools/call", s.callHostTool)
 	mux.HandleFunc("GET /api/host-tools/market", s.getHostMarket)
+	mux.HandleFunc("GET /api/host-tools/market/stats", s.getHostMarketStats)
 	mux.HandleFunc("GET /api/host-tools/drafts", s.getHostPluginDrafts)
 	mux.HandleFunc("GET /api/host-tools/drafts/file", s.getHostPluginDraftFile)
 	mux.HandleFunc("POST /api/host-tools/drafts/install", s.installHostPluginDraft)
@@ -476,6 +506,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/host-tools/sync", s.getHostPluginSync)
 	mux.HandleFunc("POST /api/host-tools/sync", s.syncHostPlugin)
 	mux.HandleFunc("POST /api/host-tools/approvals/channel", s.remoteApprovalChannel)
+	mux.HandleFunc("GET /api/host-tools/approvals/events", s.hostApprovalEvents)
+	mux.HandleFunc("POST /api/host-tools/approvals/{id}", s.hostApprovalRespond)
 	mux.HandleFunc("POST /api/host-tools/client-bridge", s.remoteClientPluginBridge)
 	mux.HandleFunc("GET "+hostPluginIconPath, s.hostPluginIcon)
 	mux.HandleFunc("GET /api/client/about", s.appAbout)
@@ -484,6 +516,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/client/language", s.interfaceLanguage)
 	mux.HandleFunc("GET /api/client/notifications", s.notificationPreferences)
 	mux.HandleFunc("POST /api/client/notifications", s.notificationPreferences)
+	mux.HandleFunc("GET /api/client/approvals/events", s.hostApprovalEvents)
+	mux.HandleFunc("POST /api/client/approvals/{id}", s.hostApprovalRespond)
 	mux.HandleFunc("GET /api/notifications/events", s.notificationEvents)
 	mux.HandleFunc("POST /api/projects/open", s.openProject)
 	mux.HandleFunc("POST /api/projects/save", s.saveProject)
@@ -566,6 +600,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/vnc", s.vnc)
 	mux.HandleFunc("GET /api/desktop-instances", s.desktopCatalog)
 	mux.HandleFunc("POST /api/desktop-instances", s.newAccountDesktop)
+	mux.HandleFunc("POST /api/desktop-instances/restore-default", s.restoreDefaultDesktop)
 	mux.HandleFunc("DELETE /api/desktop-instances/{id}", s.deleteAccountDesktop)
 	mux.HandleFunc("POST /api/desktop-instances/{id}/metadata", s.updateAccountDesktopMetadata)
 	mux.HandleFunc("GET /api/desktop-instances/{id}/{action}", s.accountDesktop)
@@ -575,6 +610,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/claude-desktop", s.claudeDesktopStatus)
 	mux.HandleFunc("GET /api/claude-desktop/vnc-credentials", s.claudeDesktopCredentials)
 	mux.HandleFunc("GET /api/claude-desktop/vnc", s.claudeDesktopVNC)
+	mux.HandleFunc("GET /api/claude-desktop/input", s.claudeDesktopInput)
 	mux.HandleFunc("POST /api/claude-desktop/resize", s.claudeDesktopResize)
 	mux.HandleFunc("POST /api/claude-desktop/{action}", s.claudeDesktopAction)
 	mux.HandleFunc("GET /api/terminals", s.listTerminals)
@@ -585,6 +621,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/clipboard/files/{id}", s.clipboardArchive)
 	mux.HandleFunc("DELETE /api/clipboard/files/{id}", s.clipboardArchive)
 	mux.HandleFunc("POST /api/terminals", s.newTerminal)
+	mux.HandleFunc("POST /api/terminals/dismiss-ended", s.dismissEndedTerminals)
+	mux.HandleFunc("POST /api/terminals/stop-running", s.stopRunningTerminals)
 	mux.HandleFunc("DELETE /api/terminals/{id}", s.closeTerminal)
 	mux.HandleFunc("POST /api/terminals/{id}/login-link", s.terminalLoginLink)
 	mux.HandleFunc("POST /api/terminals/{id}/metadata", s.terminalSessionMetadata)
@@ -640,7 +678,8 @@ func (s *Server) handler() http.Handler {
 		}
 		// Shell preferences and metadata belong to this computer, even while an
 		// SSH workload is selected. They use local session authentication.
-		if r.URL.Path == "/api/client/about" || r.URL.Path == "/api/client/language" || r.URL.Path == "/api/client/notifications" {
+		if r.URL.Path == "/api/client/about" || r.URL.Path == "/api/client/language" || r.URL.Path == "/api/client/notifications" ||
+			r.URL.Path == "/api/client/approvals/events" || strings.HasPrefix(r.URL.Path, "/api/client/approvals/") {
 			mux.ServeHTTP(w, r)
 			return
 		}
@@ -693,6 +732,9 @@ func (s *Server) handler() http.Handler {
 				if access == accountAccessDesktopOnly {
 					w.Header().Set("X-Cage-Recovery", "desktop-account-mobile-access")
 					http.Error(w, s.account.desktopOnlyMobileMessage(), http.StatusLocked)
+					return
+				}
+				if access == accountAccessLocked && phoneRoom == nil && s.account.exists() && s.lockedAgentRead(w, r) {
 					return
 				}
 				s.account.markMissingAccount(w)
@@ -842,6 +884,8 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		open := s.networkOpenLocked(time.Now())
 		state := hostCLIStatus{Ready: s.ready, Running: running, NetworkOpen: &open, NetworkPaused: s.networkPaused, Job: s.jobs.snapshot()}
 		s.mu.Unlock()
+		counts := s.terminals.counts()
+		state.Terminals = &counts
 		state.Job.Log = ""
 		jsonReply(w, state)
 		return
@@ -857,6 +901,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	running := s.vmRunning()
+	untrackedBuild := untrackedBaseBuild(s.profile)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, e := os.Stat(filepath.Join(s.profile, "previous-profile.json"))
@@ -869,17 +914,31 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	view := map[string]any{
 		"account_desktops_supported": s.accountDesktopsSupported(),
+		"account_networks_supported": s.accountNetworksSupported(),
+		"plugin_desktops_supported":  s.localVMStorage(),
 		"desktop_catalog_revision":   s.desktopCatalogRevision.Load(),
 		"projects":                   projects, "project_groups": groups, "ready": s.ready, "vm_running": running,
 		"workspace": s.workspaceLocked(), "environment_directory": s.environmentDir(),
 		"environment_identity_directory": cage.EnvironmentIdentityDir(s.profile),
 		"local_vm_storage":               s.localVMStorage(), "project_error": projectError, "project_errors": s.projectErrors,
 		"storage_recovery": s.storageRecoveryStatusLocked(),
+		"storage_missing":  s.missingStorageDirectory != "",
 		"keyboard":         s.preferences.Keyboard, "auto_timezone": s.preferences.AutoTimezone, "job": s.jobs.snapshot(),
 		"location": s.location, "network_error": s.currentNetworkErrorLocked(), "can_restore": e == nil,
 		"network_paused": s.networkPaused, "network_open": s.networkOpenLocked(time.Now()),
 		"safety": s.safety, "environment_update_required": s.guestUpdateRequired, "environment_update_error": s.guestUpdateError,
 		"abandoned_guests": s.abandonedGuestList(), "abandoned_environment": s.abandonedEnvironmentSystem(),
+	}
+	// environment_directory is the transfer folder used by existing layouts.
+	// The unlocked local agent needs the previous storage path for storage.set.
+	if requestInitiator(r) == jobInitiatorAgent && s.missingStorageDirectory != "" {
+		view["storage_missing_directory"] = s.missingStorageDirectory
+	}
+	if outage := s.interruptionStatusLocked(time.Now()); outage != nil {
+		view["network_interruption"] = outage
+	}
+	if untrackedBuild != nil {
+		view["untracked_base_build"] = untrackedBuild
 	}
 	if time.Now().Before(s.hostCLIBrowser.until) {
 		view["host_cli_browser"] = s.hostCLIBrowser
@@ -891,6 +950,16 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonReply(w, view)
 }
+
+func (s *Server) hostInterfaces(w http.ResponseWriter, r *http.Request) {
+	list, err := managedproxy.ListHostNICs(r.Context())
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	jsonReply(w, map[string]any{"interfaces": list})
+}
+
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	c, err := loadConfig(s.configPath)
 	if err != nil {
@@ -910,14 +979,14 @@ func (s *Server) proposed(w http.ResponseWriter, r *http.Request) (savedProfile,
 func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (savedProfile, bool, bool) {
 	var input struct {
 		Settings
-		SaveStaticDraft bool `json:"save_static_draft"`
+		LegacyLoginPreference *bool `json:"reuse_claude_login,omitempty"` // Accept older clients without changing login isolation.
+		SaveStaticDraft       bool  `json:"save_static_draft"`
 	}
 	// Older clients omit preferences introduced after their release.
 	s.mu.Lock()
 	input.MobileRelay = s.preferences.MobileRelay
 	input.BalancedDisplay = s.preferences.BalancedDisplay
 	input.ProjectFileCache = s.preferences.ProjectFileCache
-	input.ReuseClaudeLogin = s.preferences.ReuseClaudeLogin
 	input.TransferAllowUnclean = s.preferences.TransferAllowUnclean
 	hostTools, hostPluginsOff := s.preferences.HostTools, s.preferences.HostPluginsOff
 	accountProxy := s.preferences.AccountProxy
@@ -926,6 +995,8 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	input.InstallTLS12Compat = s.preferences.InstallTLS12Compat
 	input.TLSClientHelloSplit = s.preferences.TLSClientHelloSplit
 	input.LocationIPInfoFallback = s.preferences.LocationIPInfoFallback
+	input.AutoDismissHostTerminals = s.preferences.AutoDismissHostTerminals
+	input.EgressInterface = s.preferences.EgressInterface
 	s.mu.Unlock()
 	// Clients predating the DNS options keep the saved ones.
 	if current, err := loadConfig(s.configPath); err == nil {
@@ -960,9 +1031,19 @@ func (s *Server) checkDNS(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := v.Config.RequireManagedProxy(s.profile); err != nil {
+	p, err := managedproxy.Applied(s.profile, v.Config.ProxyURL, v.Config.ProxyRevision)
+	if err != nil {
 		requestError(w, err)
 		return
+	}
+	if s.egressChanged(v.Preferences) {
+		preflight, err := s.startCandidateProxy(r.Context(), p, v.Config, v.Preferences)
+		if err != nil {
+			requestError(w, err)
+			return
+		}
+		defer preflight.Close()
+		v.Config.ProxyURL = preflight.Endpoint
 	}
 	result, err := checkDNSFunc(r.Context(), v.Config)
 	if err != nil {
@@ -987,7 +1068,7 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
-	if !needsBootstrapPreflight(old, v.Config, p) {
+	if !s.needsProxyPreflight(old, v.Config, p, v.Preferences) {
 		if !s.vmRunning() {
 			checkCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 			ready := proxyInterfaceCoreRunning(checkCtx, s.profile, p)
@@ -1002,17 +1083,38 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	loc, usedPreflight, err := s.probeCandidateLocation(r.Context(), old, v.Config, v.Preferences)
-	if !usedPreflight {
-		if finishErr := s.finishLocationProbe(v.Config, loc, err); finishErr != nil {
+	loc, observed, err := s.probeCandidateLocation(r.Context(), old, v.Config, v.Preferences)
+	if observed != nil {
+		if finishErr := s.finishLocationProbe(r.Context(), observed, v.Config, loc, err); finishErr != nil {
 			requestError(w, finishErr)
 			return
 		}
 	}
 	if err != nil {
+		if observed != nil && observed.Mode == cage.GateOpen && loc.IP == "" && cage.ExitProbeTransient(err) {
+			s.mu.Lock()
+			g := s.safety.Gate
+			active := s.networkOpenLocked(time.Now()) && g.RunID == observed.RunID && g.Epoch == observed.Epoch
+			s.mu.Unlock()
+			if active {
+				reason := "本次采样未取得出口地址"
+				if errors.Is(err, cage.ErrExitProbeBlocked) {
+					reason = "经所选代理可以访问连通性检查地址，但出口地址查询未得到应答"
+				}
+				err = usererror.New("验证代理出口", reason, transientExitProbeMessage, err)
+			}
+		}
+		// Keep the observed address out of errors, logs and diagnostics. Only
+		// the agent probe receives structured evidence on a failed lookup.
+		var lookup *exitpolicy.LocationLookupError
+		if requestInitiator(r) == jobInitiatorAgent && loc.IP != "" && errors.As(err, &lookup) {
+			w.Header().Set(measuredIPHeader, loc.IP)
+			w.Header().Set(locationErrorHeader, lookup.Code)
+		}
 		requestError(w, err)
 		return
 	}
+	loc.IPClassification = exitpolicy.LookupIPClassification(r.Context(), filepath.Join(s.profile, "IP2PROXY.BIN"), loc.IP)
 	jsonReply(w, loc)
 }
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
@@ -1059,6 +1161,7 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	if requestInitiator(r) == jobInitiatorAgent && s.desktopOnboardingActive() {
+		w.Header().Set("X-Cage-Recovery", agentInitializationRecovery)
 		http.Error(w, "桌面端正在进行首次引导，请先在 Cage 窗口完成引导；如需由 Agent 继续，请先调用 initialization.set 并传入 {\"action\":\"release\"}", http.StatusConflict)
 		return
 	}
@@ -1155,6 +1258,13 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 			}
 			return s.startEnvironmentDisk(true, true)
 		}
+		if s.vmRunning() {
+			// The network recheck button starts an environment that runs but
+			// is not ready, as with a browser controller stuck starting.
+			if err := s.recoverBrowserControl(); err != nil {
+				return err
+			}
+		}
 		return s.hookStartEnv(true)
 	})
 }
@@ -1198,7 +1308,7 @@ func (s *Server) requestStop(w http.ResponseWriter, r *http.Request, logout bool
 		return
 	}
 	initiator := requestInitiator(r)
-	for _, name := range []string{cage.InstanceName(s.profile, s.environmentDir()), "base-building"} {
+	for _, name := range []string{cage.InstanceName(s.profile, s.environmentDir()), vmname.Building} {
 		if owner := cage.InstanceJobID(filepath.Join(s.profile, "state"), name); owner != "" {
 			_ = cage.RequestJobStop(s.profile, owner)
 		}
@@ -1228,47 +1338,15 @@ const (
 	ticketTrustedView
 )
 
-func (s *Server) issueTicket() string {
-	return s.issueScopedTicket(ticketPlain)
-}
+func (s *Server) issueTicket() string { return s.tickets.issue(ticketPlain) }
 
-func (s *Server) issueScopedTicket(scope ticketScope) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.tickets == nil {
-		s.tickets = map[string]time.Time{}
-	}
-	if s.ticketScopes == nil {
-		s.ticketScopes = map[string]ticketScope{}
-	}
-	for token, expires := range s.tickets {
-		if time.Now().After(expires) {
-			delete(s.tickets, token)
-			delete(s.ticketScopes, token)
-		}
-	}
-	token := randomToken()
-	s.tickets[token] = time.Now().Add(time.Minute)
-	if scope != ticketPlain {
-		s.ticketScopes[token] = scope
-	}
-	return token
-}
+func (s *Server) issueScopedTicket(scope ticketScope) string { return s.tickets.issue(scope) }
 
 func (s *Server) consumeTicket(token string) bool {
-	_, ok := s.consumeScopedTicket(token)
+	_, ok := s.tickets.redeem(token)
 	return ok
 }
 
 func (s *Server) consumeScopedTicket(token string) (ticketScope, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	expires, ok := s.tickets[token]
-	scope := s.ticketScopes[token]
-	delete(s.tickets, token)
-	delete(s.ticketScopes, token)
-	if !ok || !time.Now().Before(expires) {
-		return ticketPlain, false
-	}
-	return scope, true
+	return s.tickets.redeem(token)
 }

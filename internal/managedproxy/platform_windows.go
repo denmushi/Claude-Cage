@@ -11,10 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"golang.org/x/sys/windows"
 )
 
@@ -73,9 +72,6 @@ func stopWindowsCore(profile string) error {
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(filepath.Clean(core), filepath.Clean(record.Executable)) {
-		return errors.New("Cage 代理进程不属于当前安装目录")
-	}
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, record.PID)
 	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 		return removeStaleCore(profile, path)
@@ -103,6 +99,9 @@ func stopWindowsCore(profile string) error {
 		// The recorded core exited and its PID was reused, typically after a
 		// reboot. Forget the stale record and leave the other process alone.
 		return removeStaleCore(profile, path)
+	}
+	if !strings.EqualFold(filepath.Clean(core), filepath.Clean(record.Executable)) {
+		return errCoreFromOtherInstall
 	}
 	var code uint32
 	if err := windows.GetExitCodeProcess(handle, &code); err != nil {
@@ -168,7 +167,7 @@ func stopWindowsCoreAfterFailure(profile string, cause error) error {
 }
 
 func startWindowsCore(ctx context.Context, profile string, s Store) error {
-	name, err := PhysicalInterface(ctx)
+	name, err := EgressInterface(ctx, profile)
 	if err != nil {
 		return err
 	}
@@ -236,32 +235,22 @@ func startWindowsCore(ctx context.Context, profile string, s Store) error {
 		_ = cmd.Wait()
 		return err
 	}
+	exited := make(chan struct{})
 	go func() {
 		err := cmd.Wait()
 		_ = log.Close()
 		if err != nil {
 			_ = diagnostics.New(profile).Record("error", "proxy", "core exited: "+err.Error())
 		}
+		close(exited)
 	}()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	timeout := time.NewTimer(15 * time.Second)
-	defer timeout.Stop()
-	var lastReadiness error
-	for {
-		select {
-		case <-ctx.Done():
-			return stopWindowsCoreAfterFailure(profile, ctx.Err())
-		case <-timeout.C:
-			return stopWindowsCoreAfterFailure(profile, errors.Join(errors.New("代理核心启动超时，请查看私有代理日志"), lastReadiness))
-		case <-ticker.C:
-			lastReadiness = checkRunning(ctx, profile, s)
-			if lastReadiness == nil {
-				if err := host.ProtectFile(Socket(profile)); err != nil {
-					return stopWindowsCoreAfterFailure(profile, &coreError{stage: "socket.protect", err: err})
-				}
-				return nil
-			}
-		}
+	if err := waitForCoreReady(ctx, exited, coreReadyTimeout, func() error {
+		return checkRunning(ctx, profile, s)
+	}); err != nil {
+		return stopWindowsCoreAfterFailure(profile, err)
 	}
+	if err := host.ProtectFile(Socket(profile)); err != nil {
+		return stopWindowsCoreAfterFailure(profile, &coreError{stage: "socket.protect", err: err})
+	}
+	return nil
 }

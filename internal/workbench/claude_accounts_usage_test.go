@@ -110,6 +110,162 @@ func TestClaudeUsagePanelAndManualRefreshUseOfficialProbe(t *testing.T) {
 	}
 }
 
+func TestClaudeUsageManualOnly(t *testing.T) {
+	s, list := usageServer(t, 2)
+	var calls atomic.Int32
+	s.claudeAccounts.usageProbe = func(_ context.Context, id, subject string) (claudeGuestSnapshot, error) {
+		calls.Add(1)
+		return claudeGuestSnapshot{LoggedIn: true, Email: id + "@example.org", UsageStatus: "reported"}, nil
+	}
+	post := func(body string) claudePanel {
+		t.Helper()
+		w := request(s, "POST", "/api/claude-accounts", s.origin, body, true)
+		s.activities.Wait()
+		var v claudePanel
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &v) != nil {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		return v
+	}
+	post(`{"action":"scheduling","scheduling":{"mode":"balanced","switch_policy":"ask","manual_usage_only":true}}`)
+	// An already-open tab can still send the old scheduling fields.
+	post(`{"action":"scheduling","scheduling":{"mode":"sequential","switch_policy":"allow"}}`)
+	const open = `{"action":"usage_panel"}`
+	if v := post(open); !v.Scheduling.ManualUsageOnly || v.UsagePanelRunning || calls.Load() != 0 {
+		t.Fatalf("opening the panel started a batch in manual mode: %d", calls.Load())
+	}
+	a := list.Accounts[0]
+	if err := s.checkClaudeUsage(context.Background(), claudeUsageTarget{a.ID, a.guestID(), a.subject()}, usageHandoff); err != nil || calls.Load() != 0 {
+		t.Fatalf("handoff bypassed manual mode: calls=%d err=%v", calls.Load(), err)
+	}
+	v := post(`{"action":"refresh","id":"` + list.Accounts[0].ID + `"}`)
+	if calls.Load() != 1 || v.Accounts[0].UsageStatus != "reported" || v.Accounts[1].UsageCheckedAt != 0 {
+		t.Fatalf("manual refresh should check only the selected account: %+v", v.Accounts)
+	}
+	v = post(`{"action":"scheduling","scheduling":{"manual_usage_only":false}}`)
+	if v.Scheduling.Mode != "sequential" || v.Scheduling.SwitchPolicy != "allow" || v.Scheduling.ManualUsageOnly {
+		t.Fatalf("toggling automatic checks changed other settings: %+v", v.Scheduling)
+	}
+	post(open)
+	if calls.Load() != 2 {
+		t.Fatalf("re-enabling automatic checks should refresh only the other account: %d", calls.Load())
+	}
+}
+
+func TestClaudeUsageManualOnlySkipsIdleAccountChecks(t *testing.T) {
+	s, list := usageServer(t, 1)
+	previous := list
+	list.Scheduling.ManualUsageOnly = true
+	if err := s.saveClaudeAccounts(list); err != nil {
+		t.Fatal(err)
+	}
+	var checks atomic.Int32
+	probe := s.claudeAccounts.probe
+	s.claudeAccounts.probe = func(ctx context.Context, id string) (claudeGuestSnapshot, error) {
+		if id != "default" {
+			checks.Add(1)
+		}
+		return probe(ctx, id)
+	}
+	w := request(s, "GET", "/api/claude-accounts?panel=visible", s.origin, "", true)
+	s.activities.Wait()
+	if w.Code != http.StatusOK || checks.Load() != 0 {
+		t.Fatalf("panel read checked a managed account: status=%d checks=%d", w.Code, checks.Load())
+	}
+	// An earlier GET finishes writing its response after the setting changed.
+	s.pollClaudeAccounts(previous)
+	s.activities.Wait()
+	if checks.Load() != 0 {
+		t.Fatal("a delayed panel response started a managed login check after opting out")
+	}
+	list.Scheduling.ManualUsageOnly = false
+	if err := s.saveClaudeAccounts(list); err != nil {
+		t.Fatal(err)
+	}
+	s.pollClaudeAccounts(list)
+	s.activities.Wait()
+	if checks.Load() != 1 {
+		t.Fatal("automatic mode should still check an idle managed account")
+	}
+}
+
+func TestClaudeUsageManualOnlyRecoversBrowserLoginWithoutCheckingQuota(t *testing.T) {
+	s, list := usageServer(t, 1)
+	list.Scheduling.ManualUsageOnly = true
+	if err := s.saveClaudeAccounts(list); err != nil {
+		t.Fatal(err)
+	}
+	selection, err := s.selectClaudeAccount("", true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft, err := s.prepareAccountBrowser(selection.ID, selection.GuestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.claudeAccounts.usageProbe = func(context.Context, string, string) (claudeGuestSnapshot, error) {
+		t.Error("recovering a login queried quota")
+		return claudeGuestSnapshot{}, nil
+	}
+	probe := s.claudeAccounts.probe
+	s.claudeAccounts.probe = func(ctx context.Context, id string) (claudeGuestSnapshot, error) {
+		if id != draft.guestID() {
+			t.Error("checked an unrelated account")
+		}
+		return probe(ctx, id)
+	}
+	// A browser login may have finished just before the controller restarted.
+	list, err = s.loadClaudeAccounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.pollClaudeAccounts(list)
+	s.activities.Wait()
+	list, err = s.loadClaudeAccounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := list.find(draft.ID); a == nil || a.Status != "ready" || a.Email != draft.guestID()+"@example.org" {
+		t.Fatal("manual quota mode prevented the completed browser login from appearing")
+	}
+}
+
+func TestClaudeUsageManualOnlyStopsQueuedChecks(t *testing.T) {
+	s, _ := usageServer(t, 3)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	s.claudeAccounts.usageProbe = func(ctx context.Context, id, subject string) (claudeGuestSnapshot, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return claudeGuestSnapshot{}, ctx.Err()
+			}
+		}
+		return claudeGuestSnapshot{LoggedIn: true, Email: id + "@example.org", UsageStatus: "reported"}, nil
+	}
+	w := request(s, "POST", "/api/claude-accounts", s.origin, `{"action":"usage_panel"}`, true)
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("automatic check never started")
+	}
+	w = request(s, "POST", "/api/claude-accounts", s.origin, `{"action":"scheduling","scheduling":{"mode":"balanced","switch_policy":"ask","manual_usage_only":true}}`, true)
+	close(release)
+	s.activities.Wait()
+	if w.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("queued checks continued: status=%d calls=%d", w.Code, calls.Load())
+	}
+	list, err := s.loadClaudeAccounts()
+	if err != nil || !list.Scheduling.ManualUsageOnly || list.Accounts[0].UsageStatus != "reported" {
+		t.Fatalf("lost preference or in-flight result: %+v err=%v", list, err)
+	}
+}
+
 func TestClaudeUsageUnregisteredDefaultRequiresTheDisplayedIdentity(t *testing.T) {
 	s, _ := usageServer(t, 0)
 	a := claudeGuestSnapshot{LoggedIn: true, Email: "a@example.org", Organization: "team"}

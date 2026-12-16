@@ -29,6 +29,15 @@ func validSwitchPolicy(policy string) bool {
 	return policy == "ask" || policy == "allow" || policy == "wait"
 }
 
+// A session can omit switch_policy. Manual inspection and an automatic
+// handoff already treat that as the global scheduling policy.
+func effectiveSwitchPolicy(recordPolicy, globalPolicy string) string {
+	if recordPolicy != "" {
+		return recordPolicy
+	}
+	return globalPolicy
+}
+
 func canSwitchClaudeRecord(record *mobileRecord) bool {
 	if record == nil || record.Archived || record.Deleted || !record.Terminal || record.Account.ID == "" {
 		return false
@@ -137,10 +146,7 @@ func (s *Server) mobileSessionAccount(w http.ResponseWriter, r *http.Request) {
 		record.AccountLabel = a.Label
 	}
 	snapshot := record.snapshot()
-	policy := record.SwitchPolicy
-	if policy == "" {
-		policy = list.Scheduling.SwitchPolicy
-	}
+	policy := effectiveSwitchPolicy(record.SwitchPolicy, list.Scheduling.SwitchPolicy)
 	sourceID := record.CLIID
 	options := switchCandidates(list, record)
 	supported := canSwitchClaudeRecord(record)
@@ -195,10 +201,7 @@ func (s *Server) switchClaudeAccount(ctx context.Context, id string, input claud
 	}
 	if record.Switch == nil || record.Switch.ID != input.RequestID {
 		if automatic {
-			policy := record.SwitchPolicy
-			if policy == "" {
-				policy = list.Scheduling.SwitchPolicy
-			}
+			policy := effectiveSwitchPolicy(record.SwitchPolicy, list.Scheduling.SwitchPolicy)
 			a := list.find(record.Account.ID)
 			if policy != "allow" || record.AccountFailure != "rate_limit" || a == nil {
 				return errors.New("当前会话需要手动确认切换")
@@ -274,6 +277,12 @@ func (s *Server) switchClaudeAccount(ctx context.Context, id string, input claud
 			return fail(errors.New("原会话历史位置未就绪，请刷新会话列表后重试"))
 		}
 		query := map[string]any{"cli_id": sw.Source.CLIID, "config": sw.Source.Config, "connection": sw.Connection, "workspace": record.GuestWorkspace, "target_cli_id": sw.TargetID, "switch_id": sw.ID}
+		if record.Worktree != "" {
+			if _, err := s.connectProject(record.Workspace, false); err != nil {
+				return fail(err)
+			}
+			record.bindTerminalWorktree(query)
+		}
 		err = s.runCLIChannel(ctx, "account-switch", query, &result)
 		if err != nil {
 			return fail(err)
@@ -284,7 +293,7 @@ func (s *Server) switchClaudeAccount(ctx context.Context, id string, input claud
 		if !strings.HasPrefix(result.Transcript, "/") {
 			return fail(errors.New("原会话历史未确认，未启动目标账号"))
 		}
-		if old := s.terminals.get(record.TerminalID); old != nil {
+		if old := s.recordTerminal(record); old != nil {
 			s.terminals.remove(old.id)
 		}
 		record.Executions = append(record.Executions, sw.Source)
@@ -395,7 +404,15 @@ func (s *Server) saveClaudeSwitch(record *mobileRecord) error {
 	return writePrivate(mobileRecordPath(s.profile, record.ID), record)
 }
 
-func (s *Server) monitorClaudeAccount(terminal *terminalSession, id string) {
+// Tests shorten this interval. Production checks stay ten seconds apart.
+// Copy it before starting the monitor: another test can change the variable
+// while an earlier terminal's monitor is still starting.
+var claudeAccountMonitorInterval = 10 * time.Second
+
+// /clear keeps the PTY and replaces the CLI session. Follow the session the
+// terminal serves now, not the id captured when the terminal was created.
+func (s *Server) monitorClaudeAccount(terminal *terminalSession) {
+	interval := claudeAccountMonitorInterval
 	ctx, cancel := context.WithCancel(s.lifetimeContext())
 	s.activities.Add(1)
 	go func() {
@@ -403,7 +420,8 @@ func (s *Server) monitorClaudeAccount(terminal *terminalSession, id string) {
 		defer cancel()
 		var lastUsageCheck time.Time
 		var observation codeLoginObservation
-		ticker := time.NewTicker(10 * time.Second)
+		var watched string
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -412,6 +430,18 @@ func (s *Server) monitorClaudeAccount(terminal *terminalSession, id string) {
 			case <-terminal.done:
 				return
 			case <-ticker.C:
+			}
+			terminal.mu.Lock()
+			id := terminal.sharedID
+			terminal.mu.Unlock()
+			// Detach clears the binding. Do not keep acting on the previous session.
+			if id == "" {
+				continue
+			}
+			if id != watched {
+				watched = id
+				lastUsageCheck = time.Time{}
+				observation = codeLoginObservation{}
 			}
 			epoch, ok := s.account.access()
 			if !ok {
@@ -436,7 +466,7 @@ func (s *Server) maybeSwitchClaudeAccount(ctx context.Context, id string, lastUs
 	if err == nil && observation != nil && s.observeCodeLogin(ctx, view, observation) {
 		return
 	}
-	if err != nil || view.Paused || view.AccountFailure != "rate_limit" || view.SwitchPolicy != "allow" || view.AccountSwitch != nil && view.AccountSwitch.Phase != "completed" {
+	if err != nil || view.Paused || view.AccountFailure != "rate_limit" || view.AccountSwitch != nil && view.AccountSwitch.Phase != "completed" {
 		return
 	}
 	s.claudeAccounts.mu.Lock()
@@ -451,15 +481,21 @@ func (s *Server) maybeSwitchClaudeAccount(ctx context.Context, id string, lastUs
 	if err != nil {
 		return
 	}
+	if effectiveSwitchPolicy(record.SwitchPolicy, list.Scheduling.SwitchPolicy) != "allow" {
+		return
+	}
 	options := switchCandidates(list, record)
 	if len(options) == 0 {
 		return
 	}
 	// One bounded quota refresh on the failure path. The CLI owns this
 	// query and its tokens; no model prompt is generated for probing.
-	if time.Since(*lastUsageCheck) >= claudeUsageInterval {
+	if !list.Scheduling.ManualUsageOnly && time.Since(*lastUsageCheck) >= claudeUsageInterval {
 		*lastUsageCheck = time.Now()
-		_ = s.refreshClaudeUsage(ctx, claudeAccountInput{Action: "refresh", ID: record.Account.ID})
+		// switchCandidates matched the session's identity. After /login its
+		// archived profile may differ from the terminal's original directory.
+		account := list.find(record.Account.ID)
+		_ = s.checkClaudeUsage(ctx, claudeUsageTarget{account.ID, account.guestID(), record.Account.Subject}, usageHandoff)
 	}
 	// Apply the same scheduling mode to eligible handoff targets.
 	candidates := claudeAccountList{Scheduling: list.Scheduling}

@@ -18,6 +18,30 @@ export function isClaudeSignIn(address, explicitLogin = false) {
   } catch { return false; }
 }
 
+// Mail clients can open the link as an ordinary tab, outside a login target.
+export function magicLinkPage(address) {
+  if (!/^https:\/\/claude\.(ai|com)\/(?:cai\/)?magic-link\/?(?:[?#]|$)/.test(address)) return "";
+  return address.split(/[?#]/, 1)[0];
+}
+
+// Read only on request. No network interception, response bodies or polling.
+export async function verificationStatus(cdp, sessionId) {
+  const { result } = await cdp("Runtime.evaluate", {
+    expression: `(() => {
+      if (!(${magicLinkPage})(location.href)) return 0;
+      for (const entry of performance.getEntriesByType("resource").reverse()) {
+        const url = new URL(entry.name);
+        if (url.origin === location.origin && url.pathname.startsWith("/api/") &&
+            url.pathname.endsWith("/verify_magic_link")) return entry.responseStatus;
+      }
+      return 0;
+    })()`,
+    returnByValue: true,
+  }, sessionId);
+  const status = result?.value;
+  return Number.isInteger(status) && status >= 400 && status < 600 ? { status } : {};
+}
+
 // Chrome accepts TCP proxy URLs. The only upstream of this loopback listener
 // is the selected account's Unix socket; the relay resolves every name there.
 async function accountProxy(route) {
@@ -75,14 +99,18 @@ export class LoginBrowser {
     }
     if (entry?.external) return { ...raw, routeScoped: true };
     let origin = "about:blank";
+    let resumeAuthorization = false;
     try {
       const url = new URL(raw.url);
       if (["https:", "http:"].includes(url.protocol)) origin = url.origin;
+      resumeAuthorization = Boolean(entry?.authorization && entry.authorization.targetId === raw.targetId &&
+        ["https://claude.ai", "https://claude.com"].includes(origin) &&
+        /^\/(?:cai\/)?(?:new\/?)?$/.test(url.pathname));
     } catch {}
-    return { ...raw, login: true, incognito: entry?.private ?? previous?.incognito, url: origin, title: "账号授权" };
+    return { ...raw, login: true, emailVerification: Boolean(magicLinkPage(raw.url)), resumeAuthorization, incognito: entry?.private ?? previous?.incognito, url: origin, title: "账号授权" };
   }
 
-  async open(login, address, activate, { private: privateLogin = true, route, account, external = false } = {}) {
+  async open(login, address, activate, { private: privateLogin = false, route, account, external = false } = {}) {
     if (typeof login !== "string" || !/^[a-f0-9-]{16,64}$/.test(login)) throw new Error("登录任务无效");
     const url = new URL(address);
     if (url.protocol !== "https:" || url.username || url.password || url.port ||
@@ -95,7 +123,21 @@ export class LoginBrowser {
     let stage = "finish-previous";
     let profile, proxy, createdProfile = false;
     const profileKey = key ? (route || "shared") + ":" + key : "";
+    // The CLI may open a link automatically before the user clicks that same
+    // link in its terminal. Keep the active page and the callback tied to the same request.
+    const previous = this.logins.get(login);
+    const request = previous?.authorization;
+    const resume = !external && previous?.private === privateLogin && previous.profileKey === profileKey &&
+      request?.url === url.href && previous.targets.has(request.targetId);
     try {
+      if (resume) {
+        stage = "resume-authorization";
+        const { targetId } = request;
+        await this.resumeAuthorization(targetId, () => activate({
+          targetId, browserContextId: previous.profile?.browserContextId, type: "page", url: url.href,
+        }));
+        return { id: targetId, incognito: privateLogin };
+      }
       await this.finish(login);
       profile = !privateLogin && profileKey ? this.accountProfiles.get(profileKey) : undefined;
       if (!profile && (privateLogin || profileKey)) {
@@ -125,41 +167,22 @@ export class LoginBrowser {
       const context = profile ? { browserContextId: profile.browserContextId } : {};
       stage = "create-target";
       const { targetId } = await this.cdp("Target.createTarget", { ...context, url: "about:blank", newWindow: true }, undefined, this.commandTimeout);
+      // Keep the original request only in this live browser session. The host
+      // receives a button state and never receives the OAuth query string.
+      if (!external && official.has(url.hostname) && /^\/(?:cai\/)?oauth\/authorize\/?$/.test(url.pathname) && url.search) {
+        entry.authorization = { url: url.href, targetId };
+      }
       entry.targets.add(targetId);
       this.targets.set(targetId, entry);
       stage = "activate-target";
       const sessionId = await activate({ targetId, ...context, type: "page", url: url.href });
       stage = "navigate";
-      // Page.navigate waits for response headers/commit, which on a slow proxy
-      // can exceed a short command timeout. Once the prepared tab is active and
-      // navigation has been dispatched, wait briefly for immediate CDP errors
-      // without destroying the tab if the remote server is still responding.
-      const navigation = Promise.resolve(this.cdp("Page.navigate", { url: url.href }, sessionId, this.navigateTimeout));
-      let deferred = false;
-      let waitTimer;
-      try {
-        await Promise.race([
-          navigation,
-          new Promise(resolve => {
-            waitTimer = setTimeout(() => {
-              deferred = true;
-              resolve();
-            }, this.navigateWait);
-            waitTimer.unref?.();
-          }),
-        ]);
-      } finally {
-        clearTimeout(waitTimer);
-      }
-      if (deferred) {
-        void navigation.catch(error => {
-          console.error(`Login browser navigation failed after handoff (stage=navigate): ${formatCDPDiagnostic(error)}`);
-        });
-      }
+      await this.navigate(url.href, sessionId);
       return { id: targetId, incognito: privateLogin };
     } catch (error) {
       console.error(`Login browser open failed (stage=${stage}): ${formatCDPDiagnostic(error)}`);
-      if (this.logins.has(login)) {
+      // A failed retry must not discard an already signed-in session.
+      if (!resume && this.logins.has(login)) {
         await this.finish(login).catch(() => {});
       } else if (createdProfile && profile) {
         if (!privateLogin && profileKey && this.accountProfiles.get(profileKey) === profile) {
@@ -172,6 +195,43 @@ export class LoginBrowser {
       }
       throw new Error("授权页面未能打开");
     }
+  }
+
+  async navigate(url, sessionId) {
+    // Page.navigate waits for response headers/commit, which on a slow proxy
+    // can exceed a short command timeout. Once the prepared tab is active and
+    // navigation has been dispatched, wait briefly for immediate CDP errors
+    // without destroying the tab if the remote server is still responding.
+    const navigation = Promise.resolve(this.cdp("Page.navigate", { url }, sessionId, this.navigateTimeout));
+    let deferred = false;
+    let waitTimer, result;
+    try {
+      result = await Promise.race([
+        navigation,
+        new Promise(resolve => {
+          waitTimer = setTimeout(() => {
+            deferred = true;
+            resolve();
+          }, this.navigateWait);
+          waitTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(waitTimer);
+    }
+    if (deferred) {
+      void navigation.catch(error => {
+        console.error(`Login browser navigation failed after handoff (stage=navigate): ${formatCDPDiagnostic(error)}`);
+      });
+    }
+    return result;
+  }
+
+  async resumeAuthorization(id, session) {
+    const request = this.targets.get(id)?.authorization;
+    if (!request || request.targetId !== id) throw new Error("授权页面已关闭");
+    const result = await this.navigate(request.url, await session(id));
+    if (result?.errorText) throw new Error("授权页面未能打开");
   }
 
   async targetClosed(id) {

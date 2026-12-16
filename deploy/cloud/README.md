@@ -2,25 +2,31 @@
 
 本目录面向部署 Cage 的维护者。云端运行控制服务和持久容器，本地客户端通过 SSH 使用工作台。容器文件系统、浏览器资料、开发工具及网络出口留在服务器；控制端口保持回环监听。运行边界见[云端使用指南](../../docs/guide/cloud.md)。
 
-这里提供开发构建材料，尚未发布云端镜像或安装包。`Dockerfile.guest` 构建 Debian 13 基础层，完整工具与 Cage 服务继续使用仓库中的共同安装脚本。基础层本身不能当作完整工作环境交付。本轮镜像与实机验证使用 Linux amd64；终端、浏览器、编辑器及 Claude Desktop 的 Chat/Code 安装路径可在无 KVM 容器内运行，依赖嵌套虚拟机的 Cowork 不在支持承诺内。Desktop 已验证安装、启动及欢迎页，未使用真实第三方账户验收聊天。
+这里提供开发构建材料，尚未发布云端镜像或安装包。`Dockerfile.guest` 构建 Debian 13 基础层，完整工具与 Cage 服务继续使用仓库中的共同安装脚本。基础层本身不能当作完整工作环境交付。镜像可在 Linux amd64 和 ARM64 上原生构建。此前在 amd64 实测了无 KVM 容器内的终端、浏览器、编辑器及 Claude Desktop 的 Chat/Code 安装路径；依赖嵌套虚拟机的 Cowork 不在支持承诺内。Desktop 已验证安装、启动及欢迎页，未使用真实第三方账户验收聊天。
 
 ## 从 Cage 侧栏部署
 
-用普通 SSH 用户连接下文列出的 Linux amd64 主机。首次部署使用空的配置目录，用户核验指纹并点击「部署并连接」后，桌面端传输与客户端同版本的 Linux 服务端、代理核心和安装脚本。服务器下载并校验容器引擎和固定摘要的 Debian 基础镜像，执行与本机环境共用的工具安装脚本。服务器在配置目录的 `cloud-host/` 下保存程序和私有引擎，在 systemd 用户目录注册以配置路径区分的服务。工作台就绪后即可创建或解锁服务器上的 Cage 账户。再次连接会沿用该实例，服务停止时会自动启动。部署中断后可用同一安装包重试。
+用普通 SSH 用户连接下文列出的 Linux x86_64 或 ARM64 主机。首次部署使用空的配置目录，用户核验指纹并点击「部署并连接」后，桌面端根据服务器报告的架构选用同版本的部署包。服务器校验包及其中的架构，下载并校验容器引擎和固定摘要的 Debian 基础镜像，再执行与本机环境共用的工具安装脚本。服务器在配置目录的 `cloud-host/` 下保存程序和私有引擎，在 systemd 用户目录注册以配置路径区分的服务。工作台就绪后即可创建或解锁服务器上的 Cage 账户。再次连接会沿用该实例，服务停止时会自动启动。部署中断后可用同一安装包重试。
 
-桌面构建自动生成现场安装所需的材料。制作可选的私有离线包时，先准备 Linux amd64 的 Cage 后端、下文构建的完整镜像目录和两份校验过的 Docker 存档。设置 `CAGE_SERVER_BINARY`、`CAGE_GUEST_BUILD`、`CAGE_DOCKER_DOWNLOADS` 后运行 `bash deploy/cloud/pack-kit.sh`。用 `CAGE_CLOUD_KIT` 指定归档绝对路径。桌面程序按需从磁盘流式上传。
+桌面构建默认仍只生成 `cloud-linux-amd64.tar` 及其校验文件。需要同时支持两种服务器架构时，在构建桌面应用前设置 `CAGE_CLOUD_KIT_ARCHES=all`（PowerShell：`$env:CAGE_CLOUD_KIT_ARCHES = 'all'`）。已构建前端和 Tailscale 客体组件时，也可用 `node scripts/bundle-cloud-kit.mjs --arch arm64 <桌面后端程序所在目录>` 为尚未签名的开发产物补充 ARM64 包。两个文件（`.tar` 和 `.tar.sha256`）必须与桌面应用中的 Cage 后端在同一目录，且应从同一版本源码构建。缺少相应包时，客户端提示改用带该包的构建或手动部署。
+
+制作可选的私有离线包时，准备目标架构的 Cage 后端、下文构建的完整镜像目录和两份校验过的 Docker 存档。设置 `CAGE_SERVER_BINARY`、`CAGE_GUEST_BUILD`、`CAGE_DOCKER_DOWNLOADS` 后运行 `bash deploy/cloud/pack-kit.sh`（默认 amd64；ARM64 需设置 `CAGE_CLOUD_ARCH=arm64`）。构建桌面应用时，用 `CAGE_CLOUD_KIT` 或 `CAGE_CLOUD_KIT_ARM64` 指定对应离线包的绝对路径。桌面程序按需从磁盘流式上传。
 
 ## 服务器前提
 
-当前构建基线为 Linux x86_64、cgroup v2、systemd 用户服务及 rootless Docker 29.9.1。服务器无需 KVM。运行用户须有可用的多 UID/GID 用户命名空间、至少 65,536 个 subordinate UID/GID，以及可访问的 `/dev/fuse`、`/dev/net/tun`。`newuidmap`、`newgidmap` 可通过发行版的 setuid 或文件 capability 实现映射。
+自动部署预检会在 SSH 会话的 `PATH` 之外搜索 `/usr/sbin` 和 `/sbin`，无需为 `iptables` 创建符号链接。私有引擎通过 `/run/user/<UID>/bus` 使用 D-Bus 创建容器的资源控制组。即使 `systemctl --user show-environment` 成功，也需要确认此套接字可用。Debian 和 Ubuntu 的安装与检查步骤见[准备服务器](../../docs/guide/cloud.md#准备服务器)。
+
+当前构建支持 Linux x86_64（amd64）及 aarch64（arm64）服务器，要求 cgroup v2、systemd 用户服务及 rootless Docker 29.9.1。服务器无需 KVM。运行用户须有可用的多 UID/GID 用户命名空间、至少 65,536 个 subordinate UID/GID，以及可访问的 `/dev/fuse`、`/dev/net/tun`。`newuidmap`、`newgidmap` 可通过发行版的 setuid 或文件 capability 实现映射。
 
 宿主需提供 OpenSSH、curl、tar、sha256sum、iproute2 与 iptables；Cage 服务端不依赖 GTK 或 WebKit。部署预检要求 `user@<UID>.service` 委派 `cpu`、`memory`、`pids`（读不到用户管理器 cgroup 时不判定），实际运行还会检查父层资源上限。缺少前提时应修复服务器配置，不能通过 `--privileged`、宿主网络、宿主 PID、Docker socket 挂载或整个宿主 cgroup 的可写绑定启动工作环境。
+
+Ubuntu 24.04 等系统的 [AppArmor 策略](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/) 可能限制非特权用户命名空间。如果私有引擎的用户服务日志中 RootlessKit 报 `permission denied` 并提示 `apparmor_restrict_unprivileged_userns`，请管理员为实际安装路径的 RootlessKit 配置 `userns` 权限。自动部署使用配置目录下的 `cloud-host/engine/tools/rootlesskit`；其他路径已有的 AppArmor 规则不会自动覆盖它。
 
 每个用户的数据根默认为 `~/.claude-cage`。容器引擎的数据固定在 `~/.claude-cage/container-engine/data`，与版本号和可执行文件目录分开。显式使用其他 `CLAUDE_CAGE_CONFIG` 时，须同步修改两个用户服务中的绝对配置路径和引擎数据根；后续升级继续使用同一组路径。
 
 ## 准备独立的 rootless 引擎
 
-[runtime-artifacts.json](runtime-artifacts.json) 固定官方静态发行物及其 SHA-256。Docker 主程序与 rootless extras 必须使用同一版本。以下是首次安装流程，以普通用户执行，安装在自己的配置目录，不修改已运行的系统 Docker。已有 Cage 引擎先按文末的停止与更新流程处理，不能在运行期间直接解包覆盖程序。
+[runtime-artifacts.json](runtime-artifacts.json) 按架构固定官方静态发行物及其 SHA-256。Docker 主程序与 rootless extras 必须使用同一版本和架构。以下是 amd64 的首次安装示例；在 ARM64 上将两份下载 URL 和摘要一并替换为 `artifacts.arm64` 项。以普通用户执行，安装在自己的配置目录，不修改已运行的系统 Docker。已有 Cage 引擎先按文末的停止与更新流程处理，不能在运行期间直接解包覆盖程序。
 
 ```sh
 cage_engine_root="$HOME/.claude-cage/container-engine"
@@ -63,11 +69,13 @@ cage_engine="$HOME/.claude-cage/container-engine/tools/docker"
 
 输出必须包含 `name=rootless`，cgroup 驱动为 `systemd`、版本为 `2`。用户未启用 linger 时，最后一个登录会话结束后用户服务可能停止。无人登录时常驻需要服务器管理员为该用户启用 linger；测试环境不自动修改此设置。[Docker rootless 前提与用户服务说明](https://docs.docker.com/engine/security/rootless/)
 
+部分云内核未提供 `br_netfilter` 的桥接 sysctl。随附的独立引擎服务仍禁用默认桥接和 userland proxy，并设置 `DOCKER_IGNORE_BR_NETFILTER_ERROR=1`，以便建立临时镜像构建网络。该设置仅用于 Cage 的私有引擎服务。
+
 ## 构建完整客体镜像
 
 先从同一份源码构建 Linux Cage 后端：`make cage GOOS=linux GOARCH=amd64 CGO_ENABLED=0`。构建会生成工作台资产及 `_output/bin/cage`；不运行发布或版本修改流程。
 
-Linux ARM64（aarch64）服务器可在本机原生构建：后端改用 `GOARCH=arm64`，并自备 rootless Docker 与 ARM64 的 Mihomo，`build-guest.sh` 接受 `aarch64`，基础镜像为同一固定 digest 的多平台清单。项目 CI 与桌面端一键部署只覆盖 amd64；ARM64 构建由社区实测（[#449](https://github.com/Lee-xeo/Claude-Cage/issues/449)），未纳入官方验证，产物不得与 amd64 的发行文件混用。
+Linux ARM64（aarch64）服务器可在本机原生构建：后端改用 `GOARCH=arm64`，在服务器上准备同架构的 rootless Docker，并用 `bash scripts/fetch-linux-proxy-core.sh --arch arm64` 下载固定版本的 Mihomo（位于 `_output/linux-deps/arm64/mihomo`）。`build-guest.sh` 接受 `aarch64`，基础镜像为同一固定摘要的多平台清单。ARM64 服务器支持与本地 ARM64 桌面应用的支持范围独立。
 
 通过 `Dockerfile.guest` 构建基础层，再创建独立的镜像构建容器。构建容器不挂载项目、个人主目录、代理配置或账户；安装下载使用单独的构建网络。默认 Debian 镜像已经固定 digest，APT 继续验证发行版签名。若部署网络需要镜像站，只调整构建阶段的 Debian 软件源，保留签名验证；基础层和完整镜像提交前均恢复 `deb.debian.org` 官方源，以符合运行环境的维护下载来源限制。
 
@@ -182,6 +190,6 @@ systemctl --user enable --now cage-server.service
 
 ## 实机验证范围
 
-普通无 KVM VPS 上的 rootless Docker 已完成 systemd、FUSE/SSHFS、受控网络、资源父层、持久化与工作台真实操作验证。Podman 尚未实测，其他发行版和 ARM64 也不在本轮结论内。
+普通无 KVM VPS 上的 rootless Docker 已完成 systemd、FUSE/SSHFS、受控网络、资源父层、持久化与工作台真实操作验证。Podman 及其他云端发行版的行为未纳入此验证范围。
 
 构建脚本已检查 shell 语法，并实际运行到独立父 slice、网络、固定 Debian 基底构建、systemd 与共同工具安装入口；完整工具安装、身份清理、镜像检查和导出分别完成了真实验证。整段自动脚本未从头到尾重复执行完毕。测试用户未开启 linger，也未执行服务器重启，因此无人登录常驻与重启恢复仍需单独验收。

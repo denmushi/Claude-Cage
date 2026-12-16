@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { PhoneBrowser } from "./browser-phone.mjs";
+import { browserLauncher, defaultBrowserExecutable } from "./browser-launch.mjs";
 import { webAddress } from "./browser-phone-network.mjs";
 
 test("phone navigation accepts public web URLs", () => {
@@ -30,6 +31,49 @@ test("a failed Chromium launch reports an unavailable browser and releases the s
   await assert.rejects(phone.run("open", { id, profile: "b".repeat(64), width: 390, height: 640 }), { status: 503 });
 });
 
+test("phone handshake retries only after the failed pipe closes, never after cancellation or navigation", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "phone-start-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const mode of ["handshake", "abort", "navigate"]) {
+    const visits = [];
+    const controller = new AbortController();
+    const phone = new PhoneBrowser({
+      directory, launchBrowser: browserLauncher(() => "/opt/custom", () => {}),
+      pipeFactory(binary) {
+        visits.push(binary);
+        let close;
+        const closed = new Promise(resolve => { close = resolve; });
+        return {
+          closed,
+          async send(method) {
+            if (method === "Target.getTargets") {
+              if (mode === "abort") { controller.abort(); throw new Error("cancelled"); }
+              if (mode === "handshake" && binary === "/opt/custom") throw new Error("no response");
+              return { targetInfos: [{ type: "page", targetId: "test", url: "about:blank" }] };
+            }
+            if (method === "Target.attachToTarget") return { sessionId: "test" };
+            if (method === "Page.navigate" && mode === "navigate") throw new Error("navigation failed");
+            return {};
+          },
+          async close() { await delay(1); visits.push("closed"); close(); },
+        };
+      },
+    });
+    const id = randomUUID();
+    const task = phone.run("open", { id, profile: "e".repeat(64), url: "https://example.org/", width: 390, height: 640 }, controller.signal);
+    try {
+      if (mode === "handshake") {
+        assert.deepEqual(await task, { id });
+        assert.deepEqual(visits, ["/opt/custom", "closed", defaultBrowserExecutable]);
+      } else {
+        await assert.rejects(task, { status: 503 });
+        await assert.rejects(phone.run("frame", { id }), { status: 410 });
+        assert.deepEqual(visits, ["/opt/custom", "closed"]);
+      }
+    } finally { await phone.dispose(); }
+  }
+});
+
 test("separate paired device profiles run independent concurrent phone browser sessions", async t => {
   const directory = await mkdtemp(join(tmpdir(), "cage-phone-multi-"));
   const launched = [];
@@ -38,6 +82,7 @@ test("separate paired device profiles run independent concurrent phone browser s
   const phone = new PhoneBrowser({
     binary: "/fake/chromium",
     directory,
+    language: "ja-JP",
     pipeFactory: (_binary, args) => {
       const userDataArg = args.find(arg => arg.startsWith("--user-data-dir=")) || "";
       let currentURL = "about:blank";
@@ -45,6 +90,7 @@ test("separate paired device profiles run independent concurrent phone browser s
       const closed = new Promise(resolve => { closedResolve = resolve; });
       const pipe = {
         userDataArg,
+        args,
         closed,
         async send(method, params = {}) {
           switch (method) {
@@ -98,6 +144,11 @@ test("separate paired device profiles run independent concurrent phone browser s
   assert.deepEqual(await phone.run("open", { id: id2, profile: profile2, url: "https://example.org/two", width: 820, height: 1180 }), { id: id2 });
   assert.equal(launched.length, 2);
   assert.notEqual(launched[0].userDataArg, launched[1].userDataArg);
+  // Websites are offered the regional tag and its base language, from the
+  // profile alone (Issue #1559).
+  assert.equal(launched[0].args.some(arg => arg.startsWith("--accept-lang")), false);
+  const saved = JSON.parse(await readFile(join(launched[0].userDataArg.slice("--user-data-dir=".length), "Default", "Preferences"), "utf8"));
+  assert.equal(saved.intl.accept_languages, "ja-JP,ja");
 
   const [frame1, frame2] = await Promise.all([
     phone.run("frame", { id: id1 }),

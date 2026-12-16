@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/mounts"
+	"github.com/Lee-xeo/Claude-Cage/internal/mounts"
 )
 
 // NTFS junctions are available to ordinary users. Exercise the same private

@@ -9,13 +9,13 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestos"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostproxy"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/guestos"
-	"github.com/sylvinus/agent-vm/internal/guestprofile"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/hostimage"
-	"github.com/sylvinus/agent-vm/internal/hostproxy"
 )
 
 type guestInstallRequest struct {
@@ -55,6 +55,12 @@ func (s *Server) guestInstallView() (guestInstallView, error) {
 		return v, err
 	}
 	loc, err := cage.GetStorageLocation(s.profile)
+	if errors.Is(err, cage.ErrStorageMissing) {
+		// The saved environment folder is gone. Report a new environment so
+		// the folder picker stays available instead of failing the whole read.
+		v.Fresh = true
+		return v, nil
+	}
 	if err != nil {
 		return v, err
 	}
@@ -76,8 +82,9 @@ func (s *Server) guestInstallView() (guestInstallView, error) {
 		}
 		return v, nil
 	}
-	// Debian images matched to the host were offered on x86_64 Linux hosts.
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || pending.Source.Host.Arch != runtime.GOARCH {
+	// LoadInstallation validated the source architecture. Resume on a Linux
+	// host of the same architecture as the saved Debian image.
+	if runtime.GOOS != "linux" || pending.Source.Host.Arch != runtime.GOARCH {
 		return v, errors.New("客户机安装记录与这台宿主不匹配")
 	}
 	v.Available = true

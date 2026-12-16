@@ -16,4 +16,8 @@ type Inspection struct {
 	HostCheckPassed  bool   `json:"hostCheckPassed"`
 	WorkbenchSupport string `json:"workbenchSupport"`
 	Detail           string `json:"detail"`
+	// Undetermined means the probe could not observe the host from this
+	// context (for example a sandbox denied it): HostCheckPassed is false
+	// without saying that the host lacks virtualization.
+	Undetermined bool `json:"undetermined,omitempty"`
 }

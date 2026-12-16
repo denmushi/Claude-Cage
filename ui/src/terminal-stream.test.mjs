@@ -70,6 +70,20 @@ function fixture(t, pendingControl = () => false) {
   };
 }
 
+test("an unexpected close reconnects automatically with backoff, a completed session does not", async (t) => {
+  const f = fixture(t);
+  f.view.setVisible(true);
+  f.sockets[0].open();
+  f.sockets[0].close();
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.ok(f.sockets.length >= 2, "unexpected close must schedule a reconnect");
+  f.view.close();
+  const afterClose = f.sockets.length;
+  f.sockets[afterClose - 1].close();
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.equal(f.sockets.length, afterClose, "an explicit close must not reconnect");
+});
+
 test("a hidden pane opens no socket and resumes only bytes its xterm hasn't consumed", (t) => {
   const f = fixture(t);
   f.view.setVisible(false);

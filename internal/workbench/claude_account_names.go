@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/cagecmd"
+	"github.com/Lee-xeo/Claude-Cage/internal/cagecmd"
 )
 
 // A name selects a registry ID. Sessions, guest directories and identity
@@ -33,7 +33,14 @@ func (list *claudeAccountList) prepareCLIAccounts() error {
 		a.Name = ""
 		pending = append(pending, i)
 	}
-	list.assignSuggestedNames(claimed, func(a claudeAccount) string { return a.Label })
+	list.assignSuggestedNames(claimed, func(a claudeAccount) string {
+		// A command name survives sign-in. Use the numbered fallback for
+		// an unnamed draft instead of saving the temporary UI label.
+		if a.browserDraft() && a.Label == pendingBrowserLabel {
+			return ""
+		}
+		return a.Label
+	})
 	list.assignSuggestedNames(claimed, func(a claudeAccount) string {
 		// Email in the registry comes from an authenticated client observation.
 		email := (claudeGuestSnapshot{Email: a.Email, LoggedIn: true}).email()

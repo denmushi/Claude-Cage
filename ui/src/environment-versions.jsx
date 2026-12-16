@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "./api";
+import { RefreshCw } from "lucide-react";
+import { CLAUDE_DESKTOP_UPDATE_CONFIRM } from "./account-desktop-state.mjs";
 import { SafetyMessage } from "./safety-message";
 import { useTranslation } from "./interface-language.mjs";
 
@@ -44,12 +46,8 @@ export function EnvironmentVersions({ status, onConfirm }) {
     finally { setStarting(false); }
   };
   const updateDesktop = async () => {
-    const wasRunning = Boolean(desktop?.running);
-    if (wasRunning && !(await onConfirm({
-      title: "更新 Claude Desktop？",
-      body: "请先保存应用内的工作。更新会关闭 Claude Desktop，从官方软件源安装可用版本，再重新打开；登录资料继续保留。",
-      confirm: "更新应用",
-    }))) return;
+    const wasRunning = Boolean(desktop?.any_running ?? desktop?.running);
+    if (wasRunning && !(await onConfirm(CLAUDE_DESKTOP_UPDATE_CONFIRM))) return;
     setStarting(true); setError("");
     try {
       let job = await api("/claude-desktop/update", {});
@@ -58,14 +56,6 @@ export function EnvironmentVersions({ status, onConfirm }) {
         job = await api("/agent/jobs/" + job.id);
       }
       if (job?.error || job?.canceled) throw new Error(job.error || tr("操作已取消"));
-      if (wasRunning) {
-        let startJob = await api("/claude-desktop/start", {});
-        while (startJob?.running) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          startJob = await api("/agent/jobs/" + startJob.id);
-        }
-        if (startJob?.error || startJob?.canceled) throw new Error(startJob.error || tr("操作已取消"));
-      }
       await refresh();
     } catch (e) {
       setError(e.message);
@@ -86,13 +76,14 @@ export function EnvironmentVersions({ status, onConfirm }) {
       {(toolRows.length > 0 || desktop?.installed) && <table className="environment-tool-table">
         <thead><tr><th>{tr("工具")}</th><th>{tr("当前版本")}</th><th>{tr("受管版本")}</th></tr></thead>
         <tbody>
-          {toolRows.map(([key, name]) => <tr key={key}><td>{tr(name)}</td><td>{data.tools[key]?.current || "—"}</td><td>{data.tools[key]?.required || "—"}</td></tr>)}
+          {toolRows.map(([key, name]) => <tr key={key}><td>{tr(name)}</td><td>{data.tools[key]?.current || "—"}</td><td>{tr(data.tools[key]?.required || "—")}</td></tr>)}
           {desktop?.installed && <tr key="claude-desktop"><td>Claude Desktop</td><td>{desktop.version ? `v${desktop.version}` : "—"}</td><td>{tr("官方软件源")}</td></tr>}
         </tbody>
       </table>}
       {(error || data?.error) && <p role="alert" className="error-message"><SafetyMessage message={error || data.error} /></p>}
       <div className="environment-version-actions">
-        <button disabled={loading || busy} onClick={refresh}>{loading ? tr("正在读取…") : tr("刷新版本")}</button>
+        {/* A fixed label keeps the buttons after it in place while reading. */}
+        <button disabled={loading || busy} aria-busy={loading} onClick={refresh}><RefreshCw size={14} className={loading ? "spin" : undefined} aria-hidden="true" />{tr("刷新版本")}</button>
         {data?.components?.update_required && <button className="primary" disabled={busy || !status.vm_running} onClick={() => update(false)}>{tr("更新环境组件")}</button>}
         <button disabled={busy || !data?.tools_update_allowed} onClick={() => update(true)}>{tr("更新环境工具")}</button>
         {desktop?.installed && <button disabled={busy || !status.vm_running} onClick={updateDesktop}>{tr("更新 Claude Desktop")}</button>}

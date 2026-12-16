@@ -13,9 +13,42 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"go.yaml.in/yaml/v3"
 )
+
+func TestLegacyDefaultProxyPortCanMoveButExplicitPortIsPreserved(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		port int
+		flag string
+		auto bool
+	}{
+		{"old default", legacyDefaultPort, "", true},
+		{"old custom", 17897, "", false},
+		{"manual selection of former default", legacyDefaultPort, `,"auto_port":false`, false},
+		{"new automatic assignment", 51000, `,"auto_port":true`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := t.TempDir()
+			data := fmt.Sprintf(`{"version":1,"port":%d,"auth":%q,"revision":"old"%s}`, tc.port, Token(), tc.flag)
+			if err := Write(filepath.Join(Dir(profile), "sources.json"), []byte(data)); err != nil {
+				t.Fatal(err)
+			}
+			store, err := Load(profile)
+			if err != nil || store.Port != tc.port || store.AutoPort != tc.auto {
+				t.Fatalf("port %d, automatic %t, error %v", store.Port, store.AutoPort, err)
+			}
+			if err = store.Save(profile); err != nil {
+				t.Fatal(err)
+			}
+			store, err = Load(profile)
+			if err != nil || store.AutoPort != tc.auto {
+				t.Fatalf("automatic selection did not survive save: %t, %v", store.AutoPort, err)
+			}
+		})
+	}
+}
 
 func TestCumulativeImportsPreserveReadableStoreOnOverflow(t *testing.T) {
 	profile := t.TempDir()

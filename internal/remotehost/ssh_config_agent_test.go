@@ -69,7 +69,7 @@ func TestSSHConfigImportedHostAuthenticatesWithLocalAgent(t *testing.T) {
 		}
 	}()
 	for _, option := range []string{"", ` IdentityAgent "` + agentPath + "\"\n", " IdentityAgent SSH_AUTH_SOCK\n"} {
-		preview, err := parseSSHConfig(strings.NewReader("Host fixture\n IdentityFile C:/NEVER_OPEN\n"+option), "user")
+		preview, err := parseSSHConfig(strings.NewReader("Host fixture\n IdentityFile C:/NEVER_OPEN\n UseKeychain yes\n AddKeysToAgent yes\n"+option), "user")
 		if err != nil || len(preview.Hosts) != 1 {
 			t.Fatalf("preview: %+v %v", preview, err)
 		}

@@ -16,19 +16,30 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cagecmd"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 	"github.com/gorilla/websocket"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/cagecmd"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
 	"golang.org/x/term"
 )
 
+// Terminals is absent from services that predate it.
 type hostCLIStatus struct {
-	Ready         bool  `json:"ready"`
-	Running       bool  `json:"vm_running"`
-	NetworkOpen   *bool `json:"network_open"`
-	NetworkPaused bool  `json:"network_paused"`
-	Job           Job   `json:"job"`
+	Ready         bool            `json:"ready"`
+	Running       bool            `json:"vm_running"`
+	NetworkOpen   *bool           `json:"network_open"`
+	NetworkPaused bool            `json:"network_paused"`
+	Job           Job             `json:"job"`
+	Terminals     *terminalCounts `json:"terminals,omitempty"`
+}
+
+// cliTerminalLine reports the listed terminals; empty when there is no count.
+func cliTerminalLine(c *terminalCounts) string {
+	if c == nil || c.Running == 0 && c.Ended == 0 {
+		return ""
+	}
+	return fmt.Sprintf("终端：运行中 %d 个（Claude %d 个，本机终端控制 %d 个），已结束 %d 个。", c.Running, c.Claude, c.HostControlled, c.Ended)
 }
 
 const cliServiceRunning = "Cage 后台服务正在运行。"
@@ -139,7 +150,7 @@ func launchHostCLIDesktop(config string, windowOnly bool) error {
 	}
 	return startDetached(windowVisible, func() *exec.Cmd {
 		cmd := exec.Command(command, args...)
-		cmd.Env = append(os.Environ(), launchEnv...)
+		cmd.Env = append(vm.Environ(), launchEnv...)
 		return cmd
 	})
 }
@@ -373,9 +384,26 @@ func stopHostCage(ctx context.Context, config string, interactive bool, stderr i
 	return c.releaseLocal(ctx, view.DesktopLocalStatus, false)
 }
 
+// HostCLIOptions are Cage's own settings for a host CLI invocation. They are
+// never forwarded to the guest program.
+type HostCLIOptions struct {
+	// CloseOnDisconnect ends an interactive `cage claude` session started by
+	// this invocation when the host terminal or client disconnects, instead of
+	// leaving it running for the workbench. Pipe and --print runs already end
+	// with their connection.
+	CloseOnDisconnect bool
+}
+
 // HostCLI is the entry point of the installed local command. Management
 // requests never create a project and the execution socket is pinned locally.
 func HostCLI(ctx context.Context, config, action string, args []string, in, out, errOut *os.File) (int, error) {
+	return HostCLIWithOptions(ctx, config, action, args, HostCLIOptions{}, in, out, errOut)
+}
+
+func HostCLIWithOptions(ctx context.Context, config, action string, args []string, options HostCLIOptions, in, out, errOut *os.File) (int, error) {
+	if options.CloseOnDisconnect && action != "run" {
+		return 2, errors.New("--cage-close-on-disconnect 只能用于 cage claude")
+	}
 	if action == "up" {
 		if err := launchHostCLIDesktop(config, true); err != nil {
 			return 1, err
@@ -465,13 +493,20 @@ func HostCLI(ctx context.Context, config, action string, args []string, in, out,
 			}
 			return 1, err
 		}
+		terminals := cliTerminalLine(status.Terminals)
 		if status.Ready && status.Running {
 			fmt.Fprintln(out, "Cage 环境已就绪。")
+			if terminals != "" {
+				fmt.Fprintln(out, terminals)
+			}
 			return cliExchange(ctx, c, hostCLIRequest{Action: "account-status"}, in, out, errOut, out)
 		} else if status.Running {
 			fmt.Fprintln(out, "Cage 环境正在准备。")
 		} else {
 			fmt.Fprintln(out, "Cage 环境已停止。")
+		}
+		if terminals != "" {
+			fmt.Fprintln(out, terminals)
 		}
 		return 0, nil
 	}
@@ -559,7 +594,7 @@ func HostCLI(ctx context.Context, config, action string, args []string, in, out,
 			return 1, err
 		}
 	}
-	request := hostCLIRequest{Action: action, Account: selector, Name: name, Args: args, Directory: dir, TTY: tty}
+	request := hostCLIRequest{Action: action, Account: selector, Name: name, Args: args, Directory: dir, TTY: tty, CloseOnDisconnect: tty && options.CloseOnDisconnect}
 	if tty {
 		cols, rows, _ := term.GetSize(int(out.Fd()))
 		request.Cols, request.Rows = uint16(cols), uint16(rows)
@@ -607,6 +642,12 @@ func cliExchange(ctx context.Context, controller *controllerClient, in hostCLIRe
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { ws.Close() })
 	defer stop()
+	// Send only the calling terminal's color capability. The controller can
+	// outlive this terminal and have different environment variables.
+	if in.Action == "run" || in.Action == "run-by-name" {
+		color := os.Getenv("COLORTERM")
+		in.TrueColor = color == "truecolor" || color == "24bit"
+	}
 	if err = ws.WriteJSON(in); err != nil {
 		return 1, err
 	}

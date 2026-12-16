@@ -62,7 +62,9 @@ else
 fi
 
 # Exercise the real package transaction without installing on the host.
-chromium_block="$(awk '/^if \[\[ "\$INSTALL_CHROMIUM" == "1" \]\]; then/,/^fi$/' "$SETUP_SH")"
+# Standalone runs have no build revision and always execute the stage.
+eval "$(awk '/^setup_(done|finished)\(\) \{/,/^}/' "$SETUP_SH")"
+chromium_block="$(awk '/^if \[\[ "\$INSTALL_CHROMIUM" == "1" \]\]/,/^fi$/' "$SETUP_SH")"
 chromium_install="$(
   INSTALL_CHROMIUM=1 CLAUDE_CAGE=1
   sudo() { :; }
@@ -95,7 +97,7 @@ check "sudo keeps every proxy variable, both cases" "$dropped" ""
 
 # Shell history in the VM (#20): the block setup appends to ~/.zshrc, run by
 # zsh itself.
-sed -n "/^cat >> ~\/.zshrc <<'ZSHRC'/,/^ZSHRC\$/p" "$SETUP_SH" | sed '1d;$d' > "$SB/zshrc-history"
+sed -n "/^[[:blank:]]*cat >> ~\/.zshrc <<'ZSHRC'/,/^ZSHRC\$/p" "$SETUP_SH" | sed '1d;$d' > "$SB/zshrc-history"
 if command -v zsh >/dev/null 2>&1; then
   check "zsh history: saved to a file, space-prefixed commands left out" \
     "$(HOME="$SB" zsh -fc '. "$1"; print -r -- "$HISTFILE $SAVEHIST"; [[ -o histignorespace && -o incappendhistory ]] && print opts' _ "$SB/zshrc-history")" \
@@ -107,7 +109,7 @@ fi
 
 # The sshfs wrapper, run against a stub that stands for /usr/bin/sshfs:
 # no_contain_symlinks is added only when that sshfs knows it (#22).
-sed -n '/^sudo tee \/usr\/local\/bin\/sshfs/,/^EOF$/p' "$SETUP_SH" | sed '1d;$d' \
+sed -n '/^[[:blank:]]*sudo tee \/usr\/local\/bin\/sshfs/,/^EOF$/p' "$SETUP_SH" | sed '1d;$d' \
   | sed "s|/usr/bin/sshfs|$SB/sshfs-real|g" > "$SB/sshfs-wrapper"
 sshfs_stub() {  # <help text>
   printf '#!/bin/sh\n[ "$1" = -h ] && { echo "%s"; exit 1; }\necho "$*"\n' "$1" > "$SB/sshfs-real"
@@ -221,7 +223,7 @@ else
   SCH="$SB/schemas"; mkdir -p "$SCH/ext/a" "$SCH/ext/b" "$SCH/web"
   web() { printf '%s' "$1" | tr -c 'a-zA-Z0-9' _; }
   echo '{"contributes":{"jsonValidation":[{"fileMatch":"a.json","url":"https://h.test/s/a"},{"fileMatch":"x","url":"vscode://schemas/x"}]}}' > "$SCH/ext/a/package.json"
-  echo '{"contributes":{"jsonValidation":[{"fileMatch":"b.json","url":"https://json.schemastore.org/b"},{"fileMatch":"g","url":"https://h.test/gone"}]}}' > "$SCH/ext/b/package.json"
+  echo '{"contributes":{"jsonValidation":[{"fileMatch":"b.json","url":"https://json.schemastore.org/b"},{"fileMatch":"g","url":"https://h.test/gone"},{"fileMatch":"*.schema.json","url":"http://json-schema.org/draft-07/schema#"}]}}' > "$SCH/ext/b/package.json"
   # a: an absolute ref, a relative one with ./ and a fragment, a local one,
   # and one to the editor's own schemas.
   echo '{"$ref":"#/definitions/x","definitions":{"x":{"$ref":"https://h.test/abs.json"},"y":{"$ref":"./rel.json#/z"},"z":{"$ref":"vscode://schemas/settings"},"w":{"properties":{"$ref":{"type":"string"}}}}}' > "$SCH/web/$(web https://h.test/s/a)"
@@ -231,6 +233,8 @@ else
   echo '{"$ref":"../top.json"}' > "$SCH/web/$(web https://h.test/s/rel.json)"
   echo '{"type":"string"}' > "$SCH/web/$(web https://h.test/top.json)"
   echo '{"type":"number"}' > "$SCH/web/$(web https://www.schemastore.org/b)"
+  # Only the HTTPS address of the draft-07 meta-schema is reachable.
+  echo '{"$id":"http://json-schema.org/draft-07/schema#","type":["object","boolean"]}' > "$SCH/web/$(web https://json-schema.org/draft-07/schema)"
   # c: listed at one URL, its $id another, which its relative references
   # follow, as the editor's do. d: references up two folders.
   mkdir -p "$SCH/ext/c"
@@ -260,12 +264,15 @@ else
             code_server_schemas "$SCH/ext" "$SCH/machine/settings.json"; echo "rc=$?" ) 2>&1)"
   check "every schema named, and every one they refer to, by the URL the editor asks" \
     "$(jq -r '."json.schemas"[].url' "$SCH/machine/settings.json" 2>/dev/null | sort | tr '\n' ' ')" \
-    "https://h.test/abs.json https://h.test/s/a https://h.test/s/a/b/d.json https://h.test/s/c.json https://h.test/s/rel.json https://h.test/top.json https://h.test/true.json https://json.schemastore.org/b https://json.schemastore.org/eslintrc.json https://www.schemastore.org/package "
+    "http://json-schema.org/draft-07/schema https://h.test/abs.json https://h.test/s/a https://h.test/s/a/b/d.json https://h.test/s/c.json https://h.test/s/rel.json https://h.test/top.json https://h.test/true.json https://json.schemastore.org/b https://json.schemastore.org/eslintrc.json https://www.schemastore.org/package "
   check "a level of references fetched in one call" "$(wc -l < "$SCH/calls" | tr -d ' ')" "3"
   check "each with its content" \
     "$(jq -r '."json.schemas"[] | select(.url == "https://h.test/top.json") | .schema.type' "$SCH/machine/settings.json" 2>/dev/null)" "string"
   check "json.schemastore.org fetched from www.schemastore.org, where it redirects" \
     "$(grep -c 'json.schemastore.org' "$SCH/fetched"; grep -c '^https://www.schemastore.org/b$' "$SCH/fetched")" "$(printf '0\n1')"
+  check "the draft-07 meta-schema fetched over HTTPS, kept under its HTTP identifier" \
+    "$(grep -c '^http://' "$SCH/fetched"; jq -r '."json.schemas"[] | select(.url == "http://json-schema.org/draft-07/schema") | .schema.type | join(",")' "$SCH/machine/settings.json" 2>/dev/null)" \
+    "$(printf '0\nobject,boolean')"
   check "the editor's own schemas are left alone" "$(grep -c vscode "$SCH/fetched")" "0"
   case "$out" in
     *"could not download the JSON schema https://h.test/gone"*"rc=0") pass "a failed download is a warning, not a failure" ;;
@@ -282,7 +289,7 @@ if ! command -v jq >/dev/null 2>&1; then
   printf '  skip code-server install tests (jq not installed)\n'
 else
   cs_block="$(awk '/^toml_prepend\(\) \{/,/^\}/' "$SETUP_SH")
-$(awk '/^if \[\[ "\$INSTALL_CODE_SERVER" == "1" \]\]; then/,/^fi$/' "$SETUP_SH")
+$(awk '/^if \[\[ "\$INSTALL_CODE_SERVER" == "1" \]\]/,/^fi$/' "$SETUP_SH")
 $(awk '/^configure_mcp\(\) \{/,/^\}/' "$SETUP_SH")"
   # <home> <claude> <opencode> <codex> <vibe>: the extensions asked for.
   # Under set -e, as the script runs: a failing step must show here. Twice:

@@ -1,16 +1,29 @@
 {
-  "platform": "linux-amd64",
   "dockerVersion": "29.9.1",
-  "artifacts": [
-    {
-      "file": "docker-29.9.1.tgz",
-      "url": "https://download.docker.com/linux/static/stable/x86_64/docker-29.9.1.tgz",
-      "sha256": "c158ecc55adb3afb01bbd3539ed3b997d20c26dbdc418080506cc1bf5243ff57"
-    },
-    {
-      "file": "docker-rootless-extras-29.9.1.tgz",
-      "url": "https://download.docker.com/linux/static/stable/x86_64/docker-rootless-extras-29.9.1.tgz",
-      "sha256": "c87668896a3fced2e715324e9fb6a0634aba3e5d8408a471f6bc23dc476662af"
-    }
-  ]
+  "artifacts": {
+    "amd64": [
+      {
+        "file": "docker-29.9.1.tgz",
+        "url": "https://download.docker.com/linux/static/stable/x86_64/docker-29.9.1.tgz",
+        "sha256": "c158ecc55adb3afb01bbd3539ed3b997d20c26dbdc418080506cc1bf5243ff57"
+      },
+      {
+        "file": "docker-rootless-extras-29.9.1.tgz",
+        "url": "https://download.docker.com/linux/static/stable/x86_64/docker-rootless-extras-29.9.1.tgz",
+        "sha256": "c87668896a3fced2e715324e9fb6a0634aba3e5d8408a471f6bc23dc476662af"
+      }
+    ],
+    "arm64": [
+      {
+        "file": "docker-29.9.1.tgz",
+        "url": "https://download.docker.com/linux/static/stable/aarch64/docker-29.9.1.tgz",
+        "sha256": "3e93cc6d1a686456a3b18eefdde26467a837a7a2b257af22e27cba1dbc1b2018"
+      },
+      {
+        "file": "docker-rootless-extras-29.9.1.tgz",
+        "url": "https://download.docker.com/linux/static/stable/aarch64/docker-rootless-extras-29.9.1.tgz",
+        "sha256": "6775e2fa1d128f9bf2ad5d5b3f4402314c16a1583ad204f06bb72044ee7cd840"
+      }
+    ]
+  }
 }

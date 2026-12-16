@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 	"golang.org/x/mod/semver"
 )
 

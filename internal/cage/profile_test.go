@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/durable"
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 )
 
 func TestConfigChangeRequiresStop(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "settings [personal]")
 	os.MkdirAll(filepath.Join(dir, "lima", "test"), 0700)
 	c := DefaultConfig()
 	if err := c.RecordRunning(dir, "test"); err != nil {

@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
-	"github.com/sylvinus/agent-vm/internal/remotelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
 )
 
 // Opt-in host for the independently driven Android App. The driver imports

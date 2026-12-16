@@ -66,6 +66,15 @@ export function canDrainQueue({
   );
 }
 
+// Draft editing is separate from sending: while a terminal-backed session is
+// still connecting (can_send === false), the draft stays editable; sending
+// remains gated by can_send. Paused, single-turn, missing sessions, hosts that
+// are not ready and sessions without a terminal stay read-only.
+export function canEditDraft({ ready, session }) {
+  if (!ready || !session || session.single_turn || session.paused) return false;
+  return session.can_send !== false || Boolean(session.terminal_available);
+}
+
 export function shouldRetryOnQueueAction({
   readError,
   connectionError,

@@ -34,6 +34,7 @@ for (const [system, name, available, reason] of [
 ]) {
   let pending = { id: "11111111-1111-4111-8111-111111111111", system }, withdrawn = 0;
   const fixture = await createWorkbench({
+    viewport: { width: 820, height: 580 },
     clientContext: {mode:"local", connection_id:"local", client_platform:"linux", server_platform:"linux"},
     async beforeNavigate(page, state) {
       state.status.local_vm_storage = true;
@@ -53,6 +54,8 @@ for (const [system, name, available, reason] of [
     await region.getByText(name, {exact:true}).waitFor();
     assert.equal(await region.getByRole("combobox").count(), 0);
     if (available) {
+      assert.ok(await page.locator(".welcome").evaluate(el => el.scrollHeight <= el.clientHeight + 1),
+        "the recorded installation and its actions should fit at minimum window height");
       const submitted = page.waitForRequest(req => req.url().endsWith("/api/start") && req.method()==="POST");
       await page.getByRole("button",{name:"继续安装",exact:true}).click();
       assert.deepEqual((await submitted).postDataJSON(), {guest_system:system});

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/bashref"
+	"github.com/Lee-xeo/Claude-Cage/internal/bashref"
 )
 
 // simulateWindows makes the host a Windows one for the test.

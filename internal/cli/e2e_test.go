@@ -17,9 +17,9 @@ import (
 
 	"github.com/lima-vm/lima/v2/pkg/instance"
 
-	"github.com/sylvinus/agent-vm/internal/state"
-	"github.com/sylvinus/agent-vm/internal/vm"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	"github.com/Lee-xeo/Claude-Cage/internal/state"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 // agent-vm as a user runs it, on real VMs: setup, then a command in a
@@ -118,7 +118,7 @@ func TestE2E(t *testing.T) {
 	if code, out := run(proj, "run", "sh", "-c", `cd / && sudo umount -l "$1"`, "sh", proj); code != 0 {
 		t.Fatalf("umount: %d %s", code, out)
 	}
-	code, out = run(proj, "run", "cat", "f")
+	code, out = run(proj, "--repair", "run", "cat", "f")
 	if code != 0 || !strings.Contains(out, "the project share is not mounted") || !strings.Contains(out, "v2, longer") {
 		t.Errorf("lost share: %d %s", code, out)
 	}

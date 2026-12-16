@@ -25,9 +25,12 @@ func retiredRouteCheck(profile string) error {
 	return nil
 }
 
+// ErrNoNodeSelected is Applied's error when no node is selected yet.
+var ErrNoNodeSelected = errors.New("尚未选择代理节点，请在网络与代理中添加来源并选择节点")
+
 func (p Store) checkApplied(profile, endpoint, revision string) error {
 	if _, ok := p.Find(p.Selected); !ok {
-		return errors.New("尚未选择代理节点，请在网络与代理中添加来源并选择节点")
+		return ErrNoNodeSelected
 	}
 	if _, err := p.Route(); err != nil {
 		return err

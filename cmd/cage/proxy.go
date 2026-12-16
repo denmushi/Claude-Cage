@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 	"os"
 	"path/filepath"
 )
@@ -17,8 +17,7 @@ var (
 )
 
 func checkProxyTransport(ctx context.Context, profile string, cfg cage.Config) error {
-	configPath := filepath.Join(managedproxy.Dir(profile), "config.yaml")
-	if err := checkProxyInterfaceBinding(ctx, configPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := checkProxyInterfaceBinding(ctx, profile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		var stale *managedproxy.StaleInterfaceError
 		if errors.As(err, &stale) {
 			return fmt.Errorf("%w（可运行 cage proxy-start 重新绑定）", err)
@@ -48,7 +47,7 @@ func proxyCommand(command, profile string, cfg cage.Config) error {
 	if err != nil {
 		return err
 	}
-	name, err := managedproxy.PhysicalInterface(context.Background())
+	name, err := managedproxy.EgressInterface(context.Background(), profile)
 	if err != nil {
 		_ = closeManagedGates(profile)
 		return err

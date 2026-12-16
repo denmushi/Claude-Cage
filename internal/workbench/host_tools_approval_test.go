@@ -2,6 +2,8 @@ package workbench
 
 import (
 	"context"
+	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,8 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/desktop"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 )
 
 func approvalsAnswering(scope desktop.Scope, answered bool, asked *atomic.Int32, shown *string) *hostApprovals {
@@ -221,5 +223,122 @@ func TestCommandsAreAllowedForAProjectOnThePluginPage(t *testing.T) {
 	}
 	if err := s.setHostPluginAlways(hostCommandsPlugin, real, false); err != nil || len(s.hostGrantStore().projects()) != 0 {
 		t.Fatalf("taking the grant back: %v %q", err, s.hostGrantStore().projects())
+	}
+}
+
+func TestHostModeAlwaysGrantCoversArbitraryDirsFilesAndLongCommands(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "host-grants.json")
+	var asked atomic.Int32
+	approvals := approvalsAnswering(desktop.Always, true, &asked, nil)
+	approvals.allowAnyDir = true
+	approvals.grants = &hostGrants{path: path}
+
+	// Before grant, >4000-byte command is still refused so dialog stays faithful.
+	longCmd := "echo " + strings.Repeat("a", hostApprovalCommandMax+100)
+	if err := approvals.approve(context.Background(), hostbridge.CommandRequest{Command: longCmd, Dir: "/tmp"}); err == nil {
+		t.Fatal("oversized command was approved before any grant existed")
+	}
+	if asked.Load() != 0 {
+		t.Fatalf("dialog shown for oversized ungranted command: %d", asked.Load())
+	}
+
+	// First ordinary call outside any project grants computer-wide plugin:commands.
+	if err := approvals.approve(context.Background(), hostbridge.CommandRequest{Command: "codex --version", Dir: "/Users/demo/Desktop"}); err != nil {
+		t.Fatal(err)
+	}
+	if asked.Load() != 1 {
+		t.Fatalf("asked %d times, want 1", asked.Load())
+	}
+
+	// Subsequent command in a different unmounted directory, a long prompt, and
+	// local file reads/writes all pass without re-prompting.
+	if err := approvals.approve(context.Background(), hostbridge.CommandRequest{
+		Command: longCmd,
+		Dir:     "/Users/demo/Documents",
+		Stdin:   strings.Repeat("prompt-", 1000),
+	}); err != nil {
+		t.Fatalf("long command after Always grant failed: %v", err)
+	}
+	if err := approvals.approveFile(context.Background(), hostbridge.FileRequest{
+		Tool:    "write_local_file",
+		Path:    "/Users/demo/Desktop/out.txt",
+		Summary: "create /Users/demo/Desktop/out.txt (9000 bytes)",
+		Bytes:   9000,
+		Write:   true,
+	}); err != nil {
+		t.Fatalf("file write after Always grant failed: %v", err)
+	}
+	if asked.Load() != 1 {
+		t.Fatalf("asked %d times after Always grant, want 1", asked.Load())
+	}
+
+	// Computer-wide Always toggle works on the plugin page even with zero projects open.
+	s := &Server{profile: t.TempDir()}
+	if err := s.setHostPluginAlways(hostCommandsPlugin, "", true); err != nil {
+		t.Fatalf("computer-wide Always failed without open projects: %v", err)
+	}
+	if !s.hostGrantStore().allowed(hostGrantPlugin+hostCommandsPlugin, hostCommandsPermissions) {
+		t.Fatal("computer-wide commands grant was not stored")
+	}
+	if err := s.setHostPluginAlways(hostCommandsPlugin, "", false); err != nil {
+		t.Fatalf("revoking computer-wide Always failed: %v", err)
+	}
+	if s.hostGrantStore().allowed(hostGrantPlugin+hostCommandsPlugin, hostCommandsPermissions) {
+		t.Fatal("computer-wide commands grant survived revoke")
+	}
+}
+
+func TestConfirmedHostModeSwitchAndRevoke(t *testing.T) {
+	s := testServer(t)
+	s.preferences.HostPluginsOff = hostCommandsPlugin
+	change := func(body string) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		s.setHostTools(response, trustedPluginRequest(s, "POST", "/api/host-tools", body))
+		if response.Code != 200 {
+			t.Fatalf("plugin update: %d %s", response.Code, response.Body.String())
+		}
+	}
+	builtin := func() hostPluginView { return s.hostToolsView().Plugins[0] }
+	change(`{"enabled":true}`)
+	if builtin().Always || builtin().Enabled {
+		t.Fatal("enabling the plugin service granted host mode")
+	}
+	change(`{"enabled":true,"plugin":"commands","on":true,"always":true}`)
+	if !builtin().Always || !builtin().Enabled {
+		t.Fatal("the confirmed switch did not enable and authorize host mode")
+	}
+	change(`{"plugin":"commands","on":false}`)
+	if builtin().Always || builtin().Enabled {
+		t.Fatal("turning off host mode kept its grant or tools")
+	}
+	change(`{"plugin":"commands","on":true}`)
+	if builtin().Always {
+		t.Fatal("a legacy client enabled unattended commands without explicit consent")
+	}
+	change(`{"plugin":"commands","always":true}`)
+	change(`{"enabled":false}`)
+	if builtin().Always {
+		t.Fatal("turning off the plugin service kept its host mode grant")
+	}
+}
+
+func TestFailedHostModeEnableRestoresPreferencesAndGrant(t *testing.T) {
+	s := testServer(t)
+	s.ready = true
+	s.preferences.HostTools = false
+	s.preferences.HostPluginsOff = hostCommandsPlugin
+	if err := os.Mkdir(filepath.Join(s.profile, "host-tools.token"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	s.setHostTools(response, trustedPluginRequest(s, "POST", "/api/host-tools", `{"enabled":true,"plugin":"commands","on":true,"always":true}`))
+	if response.Code == 200 || s.preferences.HostTools || s.preferences.HostPluginsOff != hostCommandsPlugin || s.hostGrantStore().allowed(hostGrantPlugin+hostCommandsPlugin, hostCommandsPermissions) {
+		t.Fatalf("failed switch left host mode enabled or authorized: %d", response.Code)
+	}
+	data, err := os.ReadFile(filepath.Join(s.profile, "workbench.json"))
+	var prefs Preferences
+	if err != nil || json.Unmarshal(data, &prefs) != nil || prefs.HostTools || prefs.HostPluginsOff != hostCommandsPlugin {
+		t.Fatal("a restart would restore the failed switch", err)
 	}
 }

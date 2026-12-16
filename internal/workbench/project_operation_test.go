@@ -23,7 +23,7 @@ func holdProjectNetworkMonitor(t *testing.T, s *Server) func() {
 	monitorStopped := make(chan struct{})
 	go func() {
 		defer close(monitorStopped)
-		runNetworkMonitor(ctx, func(skipped *int) {
+		runMonitorRounds(ctx, func(skipped *int) {
 			s.withNetworkMonitorLock(s.startMonitorTiming(), skipped, func() {
 				close(probeStarted)
 				<-releaseProbe
@@ -175,7 +175,7 @@ func TestNetworkMonitorSeparatesProjectYieldFromLockSkips(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runNetworkMonitor(ctx, func(skipped *int) {
+			runMonitorRounds(ctx, func(skipped *int) {
 				timing := s.startMonitorTiming()
 				s.withNetworkMonitorLock(timing, skipped, func() { panic("monitor acquired held lock") })
 				s.recordMonitorTiming("network", timing)
@@ -217,6 +217,67 @@ func TestNetworkMonitorSeparatesProjectYieldFromLockSkips(t *testing.T) {
 		}
 		if records[1]["result"] != "project_operations_waiting" || records[1]["consecutive_lock_skips"] != "" {
 			t.Fatalf("project yield counted as contention: %v", records[1])
+		}
+	})
+}
+
+// A slow round (e.g. a 15s attach holding s.op) must be followed by a full
+// interval with the lock free, not an immediate next round.
+func TestMonitorRoundsLeaveLockWindowAfterSlowRound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := testServer(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		origin := time.Now()
+		var mu sync.Mutex
+		var starts, ends []time.Duration
+		record := func(list *[]time.Duration) {
+			mu.Lock()
+			*list = append(*list, time.Since(origin))
+			mu.Unlock()
+		}
+		snapshot := func() ([]time.Duration, []time.Duration) {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]time.Duration(nil), starts...), append([]time.Duration(nil), ends...)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runMonitorRounds(ctx, func(*int) {
+				s.op.Lock()
+				record(&starts)
+				time.Sleep(15 * time.Second)
+				record(&ends)
+				s.op.Unlock()
+			})
+		}()
+		synctest.Wait()
+		if starts, _ := snapshot(); len(starts) != 1 || starts[0] != 0 {
+			t.Fatalf("first round starts = %v; want immediate", starts)
+		}
+		time.Sleep(15*time.Second + time.Nanosecond)
+		synctest.Wait()
+		if !s.op.TryLock() {
+			t.Fatal("lifecycle lock not acquirable right after a slow round")
+		}
+		s.op.Unlock()
+		time.Sleep(monitorRoundInterval)
+		synctest.Wait()
+		if starts, ends := snapshot(); len(starts) != 2 || len(ends) != 1 || starts[1]-ends[0] != monitorRoundInterval {
+			t.Fatalf("starts = %v ends = %v; want next round %v after completion", starts, ends, monitorRoundInterval)
+		}
+		time.Sleep(15*time.Second + time.Nanosecond)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("monitor did not stop promptly when cancelled during the interval")
+		}
+		if starts, _ := snapshot(); len(starts) != 2 {
+			t.Fatalf("rounds after cancel = %d; want 2", len(starts))
 		}
 	})
 }

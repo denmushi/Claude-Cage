@@ -70,7 +70,7 @@ func TestDesktopAppResizeScriptReachesTheAppDisplay(t *testing.T) {
 	if units := read(filepath.Join(root, "units")); !strings.Contains(units, "desktop-"+id+".service") {
 		t.Fatalf("not the application's unit: %q", units)
 	}
-	if modes := read(filepath.Join(root, "modes")); !strings.Contains(modes, ":5 "+run+"/Xauthority --output VNC-0 --mode cage-1000x800") {
+	if modes := read(filepath.Join(root, "modes")); !strings.Contains(modes, ":5 "+run+"/Xauthority --output VNC-0 --mode mode-1000x800") {
 		t.Fatalf("size not applied on the application's display: %q", modes)
 	}
 	if entered := read(filepath.Join(root, "sudo")); !strings.HasPrefix(entered, "-n nsenter --target 4242 ") {

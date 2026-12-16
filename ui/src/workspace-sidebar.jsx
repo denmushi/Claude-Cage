@@ -1,17 +1,21 @@
+import { desktopTitle } from "./account-desktop-state.mjs";
 import { DesktopList } from "./account-desktops";
+import { rememberDragRelease, reorderedTap } from "./reordered-tap.mjs";
 import { HostPluginsNav, HostPluginsSidebar, PluginPagesNav } from "./host-plugins";
 import { shortcut } from "./platform.mjs";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  ChevronDown,
+  ChevronRight,
   CircleAlert,
   FileCode2,
   Folder,
-  FolderOpen,
   Globe2,
   Monitor,
   MoreHorizontal,
   Network,
+  Palette,
   PanelLeftClose,
   Pencil,
   PencilLine,
@@ -28,9 +32,11 @@ import {
 } from "lucide-react";
 import logo from "./logo.png";
 import claudeLogo from "./claude-logo.svg";
-import { dropAfter, isClientProjectPath, moveItem, orderedProjects as sortProjects, projectName } from "./workspace-state.mjs";
+import { dropAfter, isClientProjectPath, moveItem, orderedProjects as sortProjects, projectAppearance, projectName } from "./workspace-state.mjs";
+import { ProjectAppearanceDialog, ProjectIcon } from "./project-appearance";
 import { WorkspaceTabs } from "./workspace-tabs";
-import { SESSION_PREVIEW_LIMIT, previewSessionRows, projectSessionRows, sessionKey, unassignedTerminalTabs } from "./session-order.mjs";
+import { SESSION_PREVIEW_LIMIT, endedTerminalTargets, previewSessionRows, projectSessionRows, runningTerminalTargets, sessionKey, terminalCounts, unassignedTerminalTabs } from "./session-order.mjs";
+import "./terminal-overview.css";
 import { AccountMenu } from "./account";
 import { useSSHNavigation } from "./remote-hosts";
 import { useTranslation } from "./interface-language.mjs";
@@ -46,6 +52,7 @@ function ProjectActionMenu({
   onEditor,
   onPin,
   onRename,
+  onAppearance,
   onEdit,
   onRemove,
 }) {
@@ -180,6 +187,15 @@ function ProjectActionMenu({
       <button
         type="button"
         role="menuitem"
+        disabled={busy || !onAppearance}
+        onClick={() => act(onAppearance)}
+      >
+        <Palette size={15} aria-hidden="true" />
+        {tr("外观")}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
         disabled={busy || !ready || clientShare || !onEdit}
         onClick={() => act(onEdit)}
       >
@@ -208,6 +224,7 @@ export function WorkspaceSidebar({
   projectGroups = [],
   projectOrder = [],
   pinnedProjects = [],
+  projectAppearances = {},
   tabs,
   sessions = [],
   sessionError,
@@ -236,12 +253,15 @@ export function WorkspaceSidebar({
   onProjectReorder,
   onProjectPin,
   onProjectRename,
+  onProjectAppearance,
   onProjectEdit,
   onProjectRemove,
   onSelect,
   onClose,
   onRename,
   onPin,
+  onDismissEndedTerminals,
+  onStopRunningTerminals,
   onSessionReorder,
   splitDrag,
   onNewTerminal,
@@ -270,8 +290,11 @@ export function WorkspaceSidebar({
   const tr = useTranslation();
   const ssh = useSSHNavigation();
   const [collapsed, setCollapsed] = useState({});
+  const [browsersOpen, setBrowsersOpen] = useState(false);
+  const browsers = accountDesktops?.catalog?.instances?.filter(item => item.browser_profile) || [];
   const [allSessionsShown, setAllSessionsShown] = useState({});
   const [projectMenu, setProjectMenu] = useState(null);
+  const [appearanceFor, setAppearanceFor] = useState("");
   const sessionBaseline = useRef(new Map());
   const scroll = useRef(null);
   const projectPointer = useRef(null);
@@ -305,7 +328,15 @@ export function WorkspaceSidebar({
   };
   useEffect(() => {
     if (projectMenu && !projects.includes(projectMenu.path)) setProjectMenu(null);
-  }, [projectMenu, projects]);
+    if (appearanceFor && !projects.includes(appearanceFor)) setAppearanceFor("");
+  }, [projectMenu, appearanceFor, projects]);
+  const closeAppearance = () => {
+    const path = appearanceFor;
+    setAppearanceFor("");
+    // Return focus to the row's "..." button; compare datasets instead of building a selector from the path.
+    requestAnimationFrame(() => [...document.querySelectorAll("[data-sidebar-project]")]
+      .find(node => node.dataset.sidebarProject === path)?.querySelector(".project-more-button")?.focus());
+  };
   useEffect(() => {
     if (!projectDrag) return;
     const cancel = event => {
@@ -327,6 +358,9 @@ export function WorkspaceSidebar({
   const healthy = ready && network.mode === "open";
   // Terminals whose project was removed still count toward the host limit and must stay closable.
   const otherTerminals = projectSessionRows(unassignedTerminalTabs(tabs, projects, projectGroups), [], saved, undefined, sessionBaseline.current);
+  const terminalSummary = terminalCounts(tabs);
+  const dismissableTerminals = endedTerminalTargets(tabs).length;
+  const stoppableTerminals = runningTerminalTargets(tabs).length;
   const mainSidebar = (
     <aside className="workspace-sidebar" aria-label={tr("项目与终端")} inert={plugins?.open}>
       <div className="sidebar-top">
@@ -363,6 +397,11 @@ export function WorkspaceSidebar({
             <Globe2 size={17} />
             {tr("浏览器")}
           </button>
+          {browsers.length > 0 && <button className="icon-button" aria-expanded={browsersOpen}
+            aria-label={tr("账号浏览器")} title={tr("账号浏览器")}
+            onClick={() => setBrowsersOpen(value => !value)}>
+            {browsersOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+          </button>}
           <button
             className="icon-button sidebar-claude-shortcut"
             onClick={onClaudeWeb}
@@ -373,6 +412,25 @@ export function WorkspaceSidebar({
             <img src={claudeLogo} width="18" height="18" alt="" />
           </button>
         </div>
+        {browsersOpen && browsers.length > 0 && <div className="account-desktop-list">
+          {browsers.map(item => {
+            const name = desktopTitle(item);
+            const selected = desktopOpen && accountDesktops.panes.some(p => p.id === item.id && p.browser_only);
+            return <div key={item.id} className={"account-desktop-row" + (selected ? " active" : "")}>
+              <button className="sidebar-link" title={name} disabled={!ready || busy || !!accountDesktops.pending}
+                onClick={() => accountDesktops.act(item, "browser")}>
+                <Globe2 size={16} /><span className="account-desktop-label">{name}</span>
+                {item.browser_only && item.running && <span className="account-desktop-status" aria-hidden="true">●</span>}
+              </button>
+              {item.browser_only && item.running && <div className="terminal-row-actions">
+                <button className="icon-button" aria-label={tr("关闭 {0}", name)} title={tr("关闭 {0}", name)}
+                  disabled={busy || !!accountDesktops.pending} onClick={event => accountDesktops.act(item, "stop", false, false, event.currentTarget)}>
+                  <Power size={14} />
+                </button>
+              </div>}
+            </div>;
+          })}
+        </div>}
         {accountDesktops ? (
           <DesktopList
             model={accountDesktops}
@@ -459,6 +517,29 @@ export function WorkspaceSidebar({
             </button>
           </span>
         </div>
+        {terminalSummary.running + terminalSummary.ended > 0 && (
+          <div className="terminal-overview">
+            <p role="status">
+              {tr("运行中 {0} · Claude {1} · 本机控制 {2} · 已结束 {3}", terminalSummary.running,
+                terminalSummary.claude, terminalSummary.hostControlled, terminalSummary.ended)}
+            </p>
+            <div className="terminal-overview-actions">
+              {onDismissEndedTerminals && (
+                <button type="button" disabled={busy || !dismissableTerminals} onClick={() => onDismissEndedTerminals()}>
+                  {tr("清除已结束的终端")}
+                </button>
+              )}
+              {onStopRunningTerminals && (
+                <button type="button" disabled={busy || !stoppableTerminals}
+                  aria-label={tr("停止全部运行中的终端")}
+                  onClick={(event) => onStopRunningTerminals(event.currentTarget)}>
+                  <Power size={13} aria-hidden="true" />
+                  {tr("停止全部终端")}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         {sessionError && (
           <div className="sidebar-session-error">
             <div role="alert">
@@ -483,6 +564,7 @@ export function WorkspaceSidebar({
           const folders = group?.folders || [path];
           const project = projectName(path, projectGroups);
           const pinned = pinnedSet.has(path);
+          const appearance = projectAppearance(projectAppearances, path);
           const rows = projectSessionRows(tabs.filter(tab => tab.kind === "terminal" && folders.includes(tab.workspace)),
             sessions.filter(session => folders.includes(session.workspace)), saved, saved.sessionOrder?.[path], sessionBaseline.current);
           const rowMetadata = { ...saved };
@@ -497,6 +579,8 @@ export function WorkspaceSidebar({
               aria-label={tr("项目 {0}", (project))}
               data-sidebar-project={path}
               data-project-pinned={pinned || undefined}
+              data-project-color={appearance.color || undefined}
+              data-project-icon={appearance.icon || undefined}
               data-drop-position={projectDrag?.drop?.to === path ? projectDrag.drop.after ? "after" : "before" : undefined}
               data-project-dragging={projectDrag?.from === path || undefined}
             >
@@ -514,10 +598,11 @@ export function WorkspaceSidebar({
                     const more = event.currentTarget.parentElement?.querySelector(".project-more-button") || event.currentTarget;
                     openProjectMenu(path, more, { x: event.clientX, y: event.clientY });
                   }}
+                  onPointerUpCapture={rememberDragRelease}
                   onPointerDown={event => {
                     if (event.button !== 0 || !event.isPrimary) return;
                     suppressProjectClick.current = false;
-                    if (projects.length < 2) return;
+                    if (projects.length < 2 || reorderedTap(event)) return;
                     projectPointer.current = { path, pointerId: event.pointerId, x: event.clientX, y: event.clientY };
                     event.currentTarget.setPointerCapture(event.pointerId);
                   }}
@@ -563,7 +648,7 @@ export function WorkspaceSidebar({
                     onProjectSelect(path);
                   }}
                 >
-                  {expanded ? <FolderOpen size={16} /> : <Folder size={16} />}
+                  <ProjectIcon icon={appearance.icon} expanded={expanded} />
                   <span>{project}</span>
                   {pinned && <Pin size={11} className="project-pin" aria-label={tr("已置顶")} />}
                 </button>
@@ -710,6 +795,7 @@ export function WorkspaceSidebar({
       onEditor={() => onEditor(projectMenu.path)}
       onPin={onProjectPin ? () => onProjectPin(projectMenu.path) : undefined}
       onRename={onProjectRename ? () => onProjectRename(projectMenu.path) : undefined}
+      onAppearance={onProjectAppearance ? () => setAppearanceFor(projectMenu.path) : undefined}
       onEdit={onProjectEdit ? () => onProjectEdit(projectMenu.path) : undefined}
       onRemove={onProjectRemove ? () => onProjectRemove(projectMenu.path) : undefined}
     />
@@ -718,6 +804,19 @@ export function WorkspaceSidebar({
     <div className="workspace-sidebar-stack">
       {mainSidebar}
       {activeProjectMenu}
+      {appearanceFor && onProjectAppearance && projects.includes(appearanceFor) && createPortal(
+        <ProjectAppearanceDialog
+          key={appearanceFor}
+          path={appearanceFor}
+          project={projectName(appearanceFor, projectGroups)}
+          saved={projectAppearances}
+          onClose={closeAppearance}
+          onSave={value => {
+            if (onProjectAppearance(appearanceFor, value)) closeAppearance();
+          }}
+        />,
+        document.body,
+      )}
       {plugins && <HostPluginsSidebar visible={plugins.open} model={plugins.model} page={plugins.page} onPage={plugins.onPage}
         onBack={plugins.onBack} onConfirm={plugins.onConfirm} />}
     </div>

@@ -16,7 +16,7 @@ import { setCapture } from './util/events.js';
 import EventTargetMixin from './util/eventtarget.js';
 import CageDisplay from "./cage-display.js";
 import CageBrowserDisplay from "./cage-browser-display.js";
-import CageWheel, { cageWheelCapability, cageWheelEncoding, cageWheelNotched, cageWheelPacket } from "./cage-wheel.js";
+import CageWheel, { cageStepWheelCount, cageWheelCapability, cageWheelEncoding, cageWheelNotched, cageWheelPacket } from "./cage-wheel.js";
 import Inflator from "./inflator.js";
 import Deflator from "./deflator.js";
 import Keyboard from "./input/keyboard.js";
@@ -273,7 +273,11 @@ export default class RFB extends EventTargetMixin {
         // before this point, since this can throw an exception
         try {
             const DisplayClass = options.cageBrowserDisplay ? CageBrowserDisplay : CageDisplay;
-            this._display = new DisplayClass(this._canvas);
+            this._display = new DisplayClass(this._canvas, () => {
+                if (this._rfbConnectionState === 'connected') {
+                    this.dispatchEvent(new CustomEvent("firstframe"));
+                }
+            });
         } catch (exc) {
             Log.Error("Display exception: " + exc);
             throw exc;
@@ -326,16 +330,21 @@ export default class RFB extends EventTargetMixin {
 
     get viewOnly() { return this._viewOnly; }
     set viewOnly(viewOnly) {
-        this._viewOnly = viewOnly;
-
         if (this._rfbConnectionState === "connecting" ||
             this._rfbConnectionState === "connected") {
             if (viewOnly) {
+                // ungrab() sends the releases for keys still down on the server.
                 this._keyboard.ungrab();
+                // Releases queued behind a pending transfer will be blocked
+                // in view-only mode. Release any held wire modifiers now.
+                for (const [code, sym] of this._cageModifiers || []) {
+                    this._cageSendKey(sym, code, false);
+                }
             } else {
                 this._keyboard.grab();
             }
         }
+        this._viewOnly = viewOnly;
     }
 
     get capabilities() { return this._capabilities; }
@@ -657,6 +666,8 @@ export default class RFB extends EventTargetMixin {
         clearTimeout(this._resizeTimeout);
         clearTimeout(this._mouseMoveTimer);
         this._cageWheel.stop();
+        // Cage: the screen is detached and this object never reconnects.
+        this._display.dispose();
         Log.Debug("<< RFB.disconnect");
     }
 
@@ -1275,17 +1286,17 @@ export default class RFB extends EventTargetMixin {
             return;
         }
 
-        // Pixel units unless it's non-zero.
-        // Note that if deltamode is line or page won't matter since we aren't
-        // sending the mouse wheel delta to the server anyway.
-        // The difference between pixel and line can be important however since
-        // we have a threshold that can be smaller than the line height.
-        if (ev.deltaMode !== 0) {
+        // Convert line and page scroll units to pixels before stepping.
+        if (ev.deltaMode === 1) {
             dX *= WHEEL_LINE_HEIGHT;
             dY *= WHEEL_LINE_HEIGHT;
+        } else if (ev.deltaMode === 2) {
+            dX *= this._canvas.clientWidth || 100;
+            dY *= this._canvas.clientHeight || 100;
         }
 
-        this._cageStepWheel(pos.x, pos.y, bmask, dX, dY);
+        const notched = ev.deltaMode === 2 || (ev.deltaMode === 0 && cageWheelNotched(ev));
+        this._cageStepWheel(pos.x, pos.y, bmask, dX, dY, notched);
     }
 
     // Cage: framebuffer pixels per pixel of the canvas as it is shown.
@@ -1303,8 +1314,15 @@ export default class RFB extends EventTargetMixin {
         if (!this._cageWheelSink || ev.deltaMode !== 0) return false;
         const now = performance.now(), continuing = now - this._cageWheelAt < 200;
         this._cageWheelAt = now;
+        const notched = !isMac() && cageWheelNotched(ev);
         if (!continuing) {
-            this._cageWheelSteps = (!isMac() && cageWheelNotched(ev)) || now < this._cageWheelRetry;
+            this._cageWheelNotchedLock = notched;
+            this._cageWheelSteps = notched || now < this._cageWheelRetry;
+        } else if (this._cageWheelNotchedLock && !notched) {
+            // A Precision Touchpad gesture whose first event happened to equal
+            // a multiple of 120 sends fractional deltas next: return to smooth scrolling.
+            this._cageWheelNotchedLock = false;
+            this._cageWheelSteps = now < this._cageWheelRetry;
         }
         if (this._cageModifiers && this._cageModifiers.size) this._cageWheelSteps = true;
         return !this._cageWheelSteps;
@@ -1332,40 +1350,31 @@ export default class RFB extends EventTargetMixin {
         });
     }
 
-    _cageStepWheel(x, y, bmask, dX, dY) {
+    _cageStepWheel(x, y, bmask, dX, dY, notched = false) {
         const pos = { x, y };
 
-        // Mouse wheel events are sent in steps over VNC. This means that the VNC
-        // protocol can't handle a wheel event with specific distance or speed.
-        // Therefor, if we get a lot of small mouse wheel events we combine them.
+        // Mouse wheel events are sent in steps over VNC. Preserve remaining
+        // delta so fast mouse spins and page-scroll settings are not capped to 1 step.
         this._accumulatedWheelDeltaX += dX;
         this._accumulatedWheelDeltaY += dY;
 
-
-        // Generate a mouse wheel step event when the accumulated delta
-        // for one of the axes is large enough.
-        if (Math.abs(this._accumulatedWheelDeltaX) >= WHEEL_STEP) {
-            if (this._accumulatedWheelDeltaX < 0) {
-                this._handleMouseButton(pos.x, pos.y, bmask | 1 << 5);
-                this._handleMouseButton(pos.x, pos.y, bmask);
-            } else if (this._accumulatedWheelDeltaX > 0) {
-                this._handleMouseButton(pos.x, pos.y, bmask | 1 << 6);
-                this._handleMouseButton(pos.x, pos.y, bmask);
-            }
-
-            this._accumulatedWheelDeltaX = 0;
+        const stepX = notched && Math.abs(this._accumulatedWheelDeltaX) >= 100 ? 100 : WHEEL_STEP;
+        const moveX = cageStepWheelCount(this._accumulatedWheelDeltaX, stepX);
+        for (let i = 0; i < moveX.steps; i++) {
+            const bit = moveX.direction < 0 ? (1 << 5) : (1 << 6);
+            this._handleMouseButton(pos.x, pos.y, bmask | bit);
+            this._handleMouseButton(pos.x, pos.y, bmask);
         }
-        if (Math.abs(this._accumulatedWheelDeltaY) >= WHEEL_STEP) {
-            if (this._accumulatedWheelDeltaY < 0) {
-                this._handleMouseButton(pos.x, pos.y, bmask | 1 << 3);
-                this._handleMouseButton(pos.x, pos.y, bmask);
-            } else if (this._accumulatedWheelDeltaY > 0) {
-                this._handleMouseButton(pos.x, pos.y, bmask | 1 << 4);
-                this._handleMouseButton(pos.x, pos.y, bmask);
-            }
+        this._accumulatedWheelDeltaX = moveX.remainder;
 
-            this._accumulatedWheelDeltaY = 0;
+        const stepY = notched && Math.abs(this._accumulatedWheelDeltaY) >= 100 ? 100 : WHEEL_STEP;
+        const moveY = cageStepWheelCount(this._accumulatedWheelDeltaY, stepY);
+        for (let i = 0; i < moveY.steps; i++) {
+            const bit = moveY.direction < 0 ? (1 << 3) : (1 << 4);
+            this._handleMouseButton(pos.x, pos.y, bmask | bit);
+            this._handleMouseButton(pos.x, pos.y, bmask);
         }
+        this._accumulatedWheelDeltaY = moveY.remainder;
     }
 
     _cageSendWheel(x, y, dx, dy) {
@@ -2736,6 +2745,11 @@ export default class RFB extends EventTargetMixin {
                 this._display.flush()
                     .then(() => {
                         this._flushing = false;
+                        // Cage: a disconnect ends the flush; leave the old
+                        // connection's queued messages unread.
+                        if (this._rfbConnectionState !== 'connected') {
+                            return;
+                        }
                         // Resume processing
                         if (!this._sock.rQwait("message", 1)) {
                             this._handleMessage();

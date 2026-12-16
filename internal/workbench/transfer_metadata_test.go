@@ -16,7 +16,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/transfermeta"
+	"github.com/Lee-xeo/Claude-Cage/internal/transfermeta"
 )
 
 func locationPNG(t *testing.T) []byte {

@@ -35,7 +35,24 @@ export function openTerminalStream({
     drain = 0;
   let historyMayContinue = false,
     liveC1Lead = false;
+  let retry = null,
+    retryDelay = 1000,
+    closed = false;
   const open = () => link?.ws.readyState === WebSocket.OPEN;
+  const clearRetry = () => {
+    if (retry !== null) {
+      clearTimeout(retry);
+      retry = null;
+    }
+  };
+  const scheduleReconnect = () => {
+    if (!visible || retry !== null || link || closed) return;
+    retry = setTimeout(() => {
+      retry = null;
+      connect();
+    }, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, 15000);
+  };
   const notifyReady = () => {
     if (
       !link ||
@@ -117,7 +134,8 @@ export function openTerminalStream({
     connection(false, park);
   }
   function connect() {
-    if (!visible || link) return;
+    clearRetry();
+    if (!visible || link || closed) return;
     const address = new URL(url());
     address.searchParams.set("replay", "1");
     if (cursor) {
@@ -145,6 +163,7 @@ export function openTerminalStream({
     };
     ws.onopen = () => {
       if (link !== current) return;
+      retryDelay = 1000;
       connection(true, false);
       // Legacy services can have no history and wait for the first keystroke.
       if (!seen) ready();
@@ -219,7 +238,8 @@ export function openTerminalStream({
     };
     ws.onclose = () => {
       if (link !== current) return;
-      if (!current.completed && !ended()) {
+      const unexpected = !current.completed && !ended();
+      if (unexpected) {
         link = null;
         backlog = [];
         outstanding = 0;
@@ -227,6 +247,9 @@ export function openTerminalStream({
       }
       connection(false, false);
       pump(); // A completed PTY may close before its final frame is painted.
+      // An unexpected close (including the 10MB stream cap) must not leave
+      // the UI showing "connecting" forever with no way back.
+      if (unexpected) scheduleReconnect();
     };
   }
   return {
@@ -242,14 +265,21 @@ export function openTerminalStream({
       if (value === visible) return;
       visible = value;
       if (value) connect();
-      else if (link) drop(true);
+      else {
+        clearRetry();
+        if (link) drop(true);
+      }
     },
     reconnect() {
+      clearRetry();
+      retryDelay = 1000;
       drop(false);
       connect();
     },
     close() {
       visible = false;
+      closed = true;
+      clearRetry();
       drop(false);
     },
   };

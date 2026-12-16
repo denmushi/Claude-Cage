@@ -23,6 +23,29 @@ bash scripts/build-app.sh --intel-macos-test
 
 输出 `_output/Cage Intel.app`，可通过 `CAGE_BUILD_OUTPUT` 指定另一个绝对 `.app` 路径。包内包含独立运行时、许可证及所需源码材料，不包含系统盘、账户或代理配置。测试包使用独立的应用标识和 `~/.claude-cage-intel-test` 默认配置目录；更新使用新的测试包。
 
+### QEMU 下游补丁
+
+Intel 运行时在固定的 `qemu-11.1.3.tar.xz` 上应用 `patches/qemu-intel-macos/` 中的补丁（按文件名顺序、`patch -p1 -F 0`），该目录只用于 Intel Mac；Windows 运行时只读取 `patches/qemu/`，Apple Silicon 不带 QEMU。`0001-hvf-unmap-only-mapped-ranges.patch` 修复 #1423：HVF 内存监听器按 MemoryRegion 的当前状态判断，对从未映射的 section（非 romd 模式的 ROM 设备、未按页对齐的范围）也调用 `hv_vm_unmap()`；固件 flash 退出 romd 时，`region_del` 解除旧范围后，新范围的 `region_add` 又解除一次，导致 UEFI 开机时退出。QEMU 的 FlatRange 本已记录 `romd_mode`（`flatrange_equal()` 比较它），`region_del` 收到的正是当初 `region_add` 的旧快照，只是 `MemoryRegionSection` 没有携带该位。补丁在 `section_from_flat_range()` 中复制 `romd_mode`，`hvf_set_phys_mem()` 对不映射的 section（非 RAM 且快照不在 romd 模式、未对齐或长度为 0）直接返回；会被映射的 section 保留原有的 map/unmap、权限 flags 与 `assert_hvf_ok()` 检查。
+
+构建脚本把归档摘要与各补丁的 SHA-256 写入 `_output/intel-runtime/source/qemu-11.1.3/.cage-qemu-patches`，并在配置时写入构建目录。补丁集变化时源码树整体重新解压并打补丁（从不在已打补丁的树上重复应用），构建目录与安装前缀一并丢弃后重新配置；CI 缓存键同时包含补丁目录。打包时核对两处标记与随附补丁一致，补丁复制到运行时 `licenses/sources/patches/qemu-intel-macos/` 并记入 `provenance.json`。
+
+PCRE2 只构建静态库（`--disable-shared`），`libpcre2-8.pc` 直接指向 `libpcre2-8.a`，静态链接进私有构建的 GLib 共享库，运行时中不带 `libpcre2` 动态库（#1673：旧缓存中的共享 PCRE2 导致 `qemu-img --version` 在 dyld 加载时缺少 `_pcre2_default_compile_context_8`）。`_output/intel-runtime/dependencies/.cage-pcre2` 记录 PCRE2 版本与配置；标记不符、缺少静态库或仍有 `libpcre2-*.dylib` 时，私有依赖前缀与 PCRE2、GLib、QEMU 的构建目录和安装前缀一并丢弃重建，已校验的下载与源码树照常复用。打包时拒绝收入 `libpcre2` 动态库或非私有构建的 GLib，核对改写后的每个非系统依赖都位于 `runtime/lib`，随后按启动器的方式（`runtime/bin` 置于 `PATH` 前端、不设置 `DYLD_*` 变量）在打包好的目录结构中运行随包 `qemu-img --version` 与 `qemu-system-x86_64 --version`，加载错误在构建时即失败。
+
+从安装包重建 Intel 运行时时，将 `Cage.app/Contents/Resources/intel-macos/licenses/sources/` 整个复制到可写目录。进入该目录后，将随包源码归档放入 `_output/intel-runtime/downloads/` 可复用已下载的文件。准备好上文列出的 Intel Mac 构建依赖后，运行 `bash scripts/build-intel-macos-runtime.sh "$PWD/rebuilt-runtime"`，输出目录须为尚不存在的路径。
+
+受控回归（不使用 Hypervisor.framework，不启动客体）：
+
+```sh
+# 固定版本源码：校验 SHA-256 后解压、patch -F 0 打补丁，再用 ${CC:-cc}（可附加 CFLAGS）编译运行
+bash scripts/test-intel-hvf-mapping.sh _output/intel-runtime/downloads/qemu-11.1.3.tar.xz
+# 或构建已准备好的源码树
+bash scripts/test-intel-hvf-mapping.sh _output/intel-runtime/source/qemu-11.1.3
+# 源码准备、打包身份与上述回归（CAGE_QEMU_SOURCE 可指向归档或源码树）
+node --test scripts/build-intel-macos-runtime.test.mjs
+```
+
+回归从已打补丁的源码中原样取出 `struct MemoryRegionSection`、`struct FlatRange`、`section_from_flat_range()` 和 `hvf_set_phys_mem()` 编译，只替换 QEMU 与 Hypervisor.framework 调用：模拟的 `hv_vm_unmap()` 只接受曾映射的范围，`hv_vm_map()` 不接受重叠。按 `address_space_update_topology_pass()` 的顺序以各自 FlatRange 的快照重放 ROMD 切换、覆盖层拆分与合并、未对齐/MMIO/空 section、监听器注册与注销及权限 flags，并确认真实的 hypervisor 错误仍到达 `assert_hvf_ok()`。它验证映射生命周期逻辑，不代表已在 Intel Mac 实机上启动客体。
+
 ## GitHub Actions 产物
 
 三平台检查在 `macos-15-intel` 上独立运行 Intel 构建，产物名为 `cage-macos-amd64-test`，与 `cage-macos-arm64-test` 并列。Intel 任务使用标准的 `scripts/build-app.sh` 构建完整 `Cage.app`，包含 QEMU/HVF、Linux 启动固件和相应源代码材料；本地独立测试包只是额外的应用标识与配置隔离选项。

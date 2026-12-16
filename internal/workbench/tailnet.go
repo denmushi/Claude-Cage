@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
 )
 
 const tailnetConfigFile = "tailscale.json"
@@ -146,9 +146,8 @@ func (s *Server) tailnet(w http.ResponseWriter, r *http.Request) {
 		s.launchRequest(w, r, "tailscale-install", s.installTailnetNow)
 		return
 	}
-	switch action {
-	case "status", "connect", "login", "disconnect", "logout", "control-server", "add-key", "remove-key", "open-service":
-	default:
+	tool, ok := tailnetTools[action]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -216,7 +215,7 @@ func (s *Server) tailnet(w http.ResponseWriter, r *http.Request) {
 		Port       int     `json:"port,omitempty"`
 		ControlURL *string `json:"control_url,omitempty"`
 	}{input.Key, input.Host, input.Port, controlArg})
-	called, err := s.callTailnet(ctx, tailnetTools[action], arguments)
+	called, err := s.callTailnet(ctx, tool, arguments)
 	var refused *hostbridge.RefusedError
 	switch {
 	case errors.As(err, &refused):

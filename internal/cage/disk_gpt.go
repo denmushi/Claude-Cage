@@ -17,16 +17,16 @@ const (
 )
 
 type gptHeader struct {
-	raw             []byte
-	headerSize      uint32
-	currentLBA      uint64
-	backupLBA       uint64
-	firstUsableLBA  uint64
-	lastUsableLBA   uint64
-	partEntryLBA    uint64
-	numPartEntries  uint32
-	partEntrySize   uint32
-	partEntriesCRC  uint32
+	raw            []byte
+	headerSize     uint32
+	currentLBA     uint64
+	backupLBA      uint64
+	firstUsableLBA uint64
+	lastUsableLBA  uint64
+	partEntryLBA   uint64
+	numPartEntries uint32
+	partEntrySize  uint32
+	partEntriesCRC uint32
 }
 
 func readPrimaryGPT(r io.ReaderAt) (*gptHeader, []byte, error) {
@@ -74,22 +74,31 @@ func readPrimaryGPT(r io.ReaderAt) (*gptHeader, []byte, error) {
 	return h, entries, nil
 }
 
-// VerifyAndRelocateGPT validates that every non-empty partition fits strictly
-// inside targetBytes (leaving room for the backup GPT table and header), then
-// updates the primary GPT header and writes a matching backup GPT at the new
-// end of a raw disk image before truncation.
-func VerifyAndRelocateGPT(f *os.File, targetBytes int64) error {
+type gptLayout struct {
+	primary    []byte
+	backup     []byte
+	entries    []byte
+	entriesLBA uint64
+	backupLBA  uint64
+}
+
+// validateGPTShrink performs a read-only check of every non-empty partition
+// against targetBytes and prepares the replacement tables. Callers must run it
+// before cloning the disk, so a rejected shrink never copies or replaces an
+// image.
+func validateGPTShrink(f *os.File, targetBytes int64) (gptLayout, error) {
+	var layout gptLayout
 	if targetBytes < 1<<30 || targetBytes%gptSectorSize != 0 {
-		return fmt.Errorf("invalid GPT target size: %d", targetBytes)
+		return layout, fmt.Errorf("invalid GPT target size: %d", targetBytes)
 	}
 	h, entries, err := readPrimaryGPT(f)
 	if err != nil {
-		return err
+		return layout, err
 	}
 	tableSectors := (uint64(len(entries)) + gptSectorSize - 1) / gptSectorSize
 	targetSectors := uint64(targetBytes / gptSectorSize)
 	if targetSectors <= h.firstUsableLBA+tableSectors+2 {
-		return errors.New("target disk size is too small for GPT layout")
+		return layout, errors.New("target disk size is too small for GPT layout")
 	}
 	newBackupHeaderLBA := targetSectors - 1
 	newBackupEntriesLBA := newBackupHeaderLBA - tableSectors
@@ -105,11 +114,10 @@ func VerifyAndRelocateGPT(f *os.File, targetBytes int64) error {
 		firstLBA := binary.LittleEndian.Uint64(entry[32:40])
 		lastLBA := binary.LittleEndian.Uint64(entry[40:48])
 		if lastLBA < firstLBA || lastLBA > newLastUsableLBA {
-			return fmt.Errorf("partition %d (LBA %d..%d) exceeds target disk usable end %d", i+1, firstLBA, lastLBA, newLastUsableLBA)
+			return layout, fmt.Errorf("partition %d (LBA %d..%d) exceeds target disk usable end %d", i+1, firstLBA, lastLBA, newLastUsableLBA)
 		}
 	}
 
-	// Update primary header in place.
 	primary := make([]byte, gptSectorSize)
 	copy(primary, h.raw)
 	binary.LittleEndian.PutUint64(primary[24:32], 1)
@@ -118,7 +126,6 @@ func VerifyAndRelocateGPT(f *os.File, targetBytes int64) error {
 	binary.LittleEndian.PutUint32(primary[16:20], 0)
 	binary.LittleEndian.PutUint32(primary[16:20], crc32.ChecksumIEEE(primary[:h.headerSize]))
 
-	// Build matching backup header for newBackupHeaderLBA.
 	backup := make([]byte, gptSectorSize)
 	copy(backup, primary)
 	binary.LittleEndian.PutUint64(backup[24:32], newBackupHeaderLBA)
@@ -127,18 +134,32 @@ func VerifyAndRelocateGPT(f *os.File, targetBytes int64) error {
 	binary.LittleEndian.PutUint32(backup[16:20], 0)
 	binary.LittleEndian.PutUint32(backup[16:20], crc32.ChecksumIEEE(backup[:h.headerSize]))
 
-	// Pad backup entries to whole sectors.
 	paddedEntries := make([]byte, tableSectors*gptSectorSize)
 	copy(paddedEntries, entries)
+	return gptLayout{primary: primary, backup: backup, entries: paddedEntries, entriesLBA: newBackupEntriesLBA, backupLBA: newBackupHeaderLBA}, nil
+}
 
-	if _, err := f.WriteAt(paddedEntries, int64(newBackupEntriesLBA)*gptSectorSize); err != nil {
+// relocateGPT writes a validated layout. This mutates the image in place and
+// must only run after the recovery clone exists.
+func relocateGPT(f *os.File, layout gptLayout) error {
+	if _, err := f.WriteAt(layout.entries, int64(layout.entriesLBA)*gptSectorSize); err != nil {
 		return fmt.Errorf("write backup GPT entries: %w", err)
 	}
-	if _, err := f.WriteAt(backup, int64(newBackupHeaderLBA)*gptSectorSize); err != nil {
+	if _, err := f.WriteAt(layout.backup, int64(layout.backupLBA)*gptSectorSize); err != nil {
 		return fmt.Errorf("write backup GPT header: %w", err)
 	}
-	if _, err := f.WriteAt(primary, gptSectorSize); err != nil {
+	if _, err := f.WriteAt(layout.primary, gptSectorSize); err != nil {
 		return fmt.Errorf("write primary GPT header: %w", err)
 	}
 	return f.Sync()
+}
+
+// VerifyAndRelocateGPT validates then writes; kept for callers that already
+// hold a recovery copy of the image.
+func VerifyAndRelocateGPT(f *os.File, targetBytes int64) error {
+	layout, err := validateGPTShrink(f, targetBytes)
+	if err != nil {
+		return err
+	}
+	return relocateGPT(f, layout)
 }

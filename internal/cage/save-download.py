@@ -8,6 +8,15 @@ import re
 import secrets
 import stat
 import sys
+import zipfile
+
+_MAX_ZIP_ENTRIES = 10000
+_ODF_MIMETYPES = {
+    b'application/epub+zip': '.epub',
+    b'application/vnd.oasis.opendocument.text': '.odt',
+    b'application/vnd.oasis.opendocument.spreadsheet': '.ods',
+    b'application/vnd.oasis.opendocument.presentation': '.odp',
+}
 
 
 def checked_download(source_name, name):
@@ -17,12 +26,121 @@ def checked_download(source_name, name):
         raise ValueError('下载文件名无效')
 
 
+# Pages often name downloads without a suffix (e.g. AI image exports); hosts
+# then cannot open them. Only such names get a suffix, from the file header.
+SIGNATURES = (
+    (rb'\x89PNG\r\n\x1a\n', '.png'),
+    (rb'\xff\xd8\xff', '.jpg'),
+    (rb'GIF8[79]a', '.gif'),
+    (rb'RIFF.{4}WEBP', '.webp'),
+    (rb'%PDF-', '.pdf'),
+    (rb'PK\x03\x04', '.zip'),
+    (rb'MThd', '.mid'),
+    (rb'(?:\xef\xbb\xbf)?\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*|<!DOCTYPE[^>]*>\s*)*<svg[\s>]', '.svg'),
+)
+
+
+def _ftyp_extension(head):
+    if len(head) < 12 or head[4:8] != b'ftyp':
+        return ''
+    box_size = int.from_bytes(head[0:4], 'big')
+    if box_size < 12:
+        return ''
+    limit = min(len(head), box_size, 128)
+    brands = [head[8:12]]
+    for offset in range(16, limit - 3, 4):
+        brands.append(head[offset:offset + 4])
+    for brand in brands:
+        if brand in (b'avif', b'avis'):
+            return '.avif'
+        if brand in (b'heic', b'heix', b'hevc', b'hevx'):
+            return '.heic'
+    if brands[0] in (b'mif1', b'msf1'):
+        return '.heic'
+    if brands[0] in (b'M4A ', b'M4B '):
+        return '.m4a'
+    if brands[0] == b'qt  ':
+        return '.mov'
+    for brand in brands:
+        if brand in (b'isom', b'iso2', b'mp41', b'mp42', b'avc1', b'dash', b'M4V '):
+            return '.mp4'
+    return ''
+
+
+def _zip_extension(directory_fd, filename):
+    """Distinguish OOXML / EPUB / ODF containers from plain ZIP without decompression."""
+    if directory_fd is None or not filename:
+        return '.zip'
+    fd = None
+    try:
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+        with os.fdopen(fd, 'rb') as stream:
+            fd = None
+            with zipfile.ZipFile(stream, 'r') as archive:
+                infos = archive.infolist()
+                if len(infos) > _MAX_ZIP_ENTRIES:
+                    return '.zip'
+                names = {info.filename for info in infos}
+                if 'mimetype' in names:
+                    mime_info = archive.getinfo('mimetype')
+                    if mime_info.compress_type == zipfile.ZIP_STORED and mime_info.file_size <= 128:
+                        raw_mime = archive.read(mime_info).strip()
+                        if raw_mime in _ODF_MIMETYPES:
+                            return _ODF_MIMETYPES[raw_mime]
+                if '[Content_Types].xml' in names:
+                    if any(entry.startswith('word/') for entry in names):
+                        return '.docx'
+                    if any(entry.startswith('xl/') for entry in names):
+                        return '.xlsx'
+                    if any(entry.startswith('ppt/') for entry in names):
+                        return '.pptx'
+    except Exception:
+        return '.zip'
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return '.zip'
+
+
+def _append_extension(name, extension):
+    stem = name.rstrip('.')
+    if not stem:
+        return name
+    # Leave room for up to " (999)" (6 bytes) deduplication within the 255-byte
+    # filename limit on ext4/APFS/NTFS.
+    max_stem_bytes = 249 - len(extension.encode('utf-8'))
+    if max_stem_bytes <= 0:
+        return name
+    encoded = stem.encode('utf-8')
+    if len(encoded) > max_stem_bytes:
+        stem = encoded[:max_stem_bytes].decode('utf-8', errors='ignore').rstrip('.')
+        if not stem:
+            return name
+    return stem + extension
+
+
+def with_extension(name, head, directory_fd=None, filename=None):
+    # Preserve any non-empty suffix verbatim (including names like "Report v1.2"
+    # or "data.001"). Only bare names or trailing-dot names like "image." get an
+    # inferred extension.
+    _, existing = os.path.splitext(name)
+    if existing and existing != '.':
+        return name
+    extension = _ftyp_extension(head)
+    if not extension:
+        for pattern, candidate in SIGNATURES:
+            if re.match(pattern, head, re.S):
+                extension = _zip_extension(directory_fd, filename) if candidate == '.zip' else candidate
+                break
+    return _append_extension(name, extension) if extension else name
+
+
 def copy_to_workspace(source, size, workspace, name):
     """Run as the coding user; final names only become visible after fsync."""
     parent = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     destination = None
     published = None
-    temporary = '.cage-download-' + secrets.token_hex(12) + '.part'
+    temporary = '.download-' + secrets.token_hex(12) + '.part'
     try:
         try:
             os.mkdir('Downloads', mode=0o755, dir_fd=parent)
@@ -32,10 +150,13 @@ def copy_to_workspace(source, size, workspace, name):
         output = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=destination)
         with os.fdopen(output, 'wb') as dst:
             remaining = size
+            head = b''
             while remaining:
                 chunk = os.read(source, min(remaining, 1024 * 1024))
                 if not chunk:
                     raise OSError(errno.EIO, '下载源文件在保存过程中发生变化')
+                if len(head) < 512:
+                    head += chunk[:512 - len(head)]
                 dst.write(chunk)
                 remaining -= len(chunk)
             dst.flush()
@@ -43,6 +164,7 @@ def copy_to_workspace(source, size, workspace, name):
                 raise OSError(errno.EIO, '下载源文件在保存过程中发生变化')
             os.fchmod(dst.fileno(), 0o644)
             os.fsync(dst.fileno())
+            name = with_extension(name, head, destination, temporary)
             root, extension = os.path.splitext(name)
             for number in range(1000):
                 candidate = name if number == 0 else f'{root} ({number}){extension}'
@@ -100,7 +222,7 @@ def error_message(error):
 def main():
     source_name, name = sys.argv[1:] if len(sys.argv) == 3 else ('', '')
     checked_download(source_name, name)
-    with open('/etc/claude-cage/browser-control.json') as config:
+    with open('/etc/workbench/browser-control.json') as config:
         workspace = json.load(config)['workspace']
     directory = os.open('/home/cage-browser/Downloads', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     source = None

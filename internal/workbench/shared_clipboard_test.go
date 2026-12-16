@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -11,14 +12,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/clipboardfiles"
 	"github.com/gorilla/websocket"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/clipboardfiles"
 )
 
 func TestLinuxClipboardCommandFitsWindowsProcessLimit(t *testing.T) {
@@ -111,10 +115,14 @@ func TestClipboardSlotHandoffAcrossDesktopTargets(t *testing.T) {
 	if _, _, _, dup := s.acquireClipboardSlot(t.Context(), ""); dup {
 		t.Fatal("duplicate default clipboard slot should be rejected")
 	}
-	// Switching to an account Desktop supersedes the outgoing default slot.
+	// Switching to an account Desktop supersedes the outgoing default slot,
+	// once the outgoing connection has finished closing.
 	id := strings.Repeat("a", 24)
+	var closed atomic.Bool
 	go func() {
 		<-ctx1.Done()
+		time.Sleep(200 * time.Millisecond)
+		closed.Store(true)
 		release1()
 	}()
 	ctx2, _, release2, ok := s.acquireClipboardSlot(t.Context(), id)
@@ -122,15 +130,63 @@ func TestClipboardSlotHandoffAcrossDesktopTargets(t *testing.T) {
 		t.Fatal("expected account desktop clipboard slot to supersede default slot")
 	}
 	defer release2()
+	if !closed.Load() {
+		t.Fatal("the new connection got the slot before the outgoing one had closed")
+	}
 	if ctx2.Err() != nil {
 		t.Fatalf("new slot context cancelled unexpectedly: %v", ctx2.Err())
+	}
+}
+
+// An ended clipboard connection closes the helper's stdin and lets it
+// finish, so SSH closes its guest connection itself; only a helper that
+// does not exit is killed, after the grace period.
+func TestClipboardStopLetsTheHelperExitBeforeKilling(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell as the helper")
+	}
+	start := func(script string) (*exec.Cmd, func()) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", script)
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopClipboardGently(cmd, in)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd, cancel
+	}
+	marker := filepath.Join(t.TempDir(), "finished")
+	// Like the helper: wait for stdin's EOF, then take a moment to clean up.
+	cmd, cancel := start("cat >/dev/null; sleep 0.3; echo done >" + marker)
+	cancel()
+	_ = cmd.Wait()
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the helper was stopped before it finished on its own: %v", err)
+	}
+	if !cmd.ProcessState.Exited() || cmd.ProcessState.ExitCode() != 0 {
+		t.Fatalf("the helper did not exit on its own: %v", cmd.ProcessState)
+	}
+
+	// A helper that ignores the EOF still ends, killed after the grace period.
+	cmd, cancel = start("exec sleep 30")
+	began := time.Now()
+	cancel()
+	_ = cmd.Wait()
+	if elapsed := time.Since(began); elapsed < clipboardExitGrace || elapsed > clipboardExitGrace+3*time.Second {
+		t.Fatalf("a helper ignoring EOF ended after %v, want about %v", elapsed, clipboardExitGrace)
+	}
+	if cmd.ProcessState.Exited() {
+		t.Fatalf("a helper ignoring EOF exited on its own: %v", cmd.ProcessState)
 	}
 }
 
 func TestClipboardFileReleaseWaitsForArchiveReader(t *testing.T) {
 	s := testServer(t)
 	var released [][]string
-	s.clipboardRelease = func(paths []string) { released = append(released, append([]string(nil), paths...)) }
+	s.clipboardSelections.setRelease(func(paths []string) { released = append(released, append([]string(nil), paths...)) })
 	id := s.registerClipboardFiles([]string{"/created/fixture"}, "guest")
 	selection, finish := s.acquireClipboardFiles(id)
 	if len(selection.Paths) != 1 {
@@ -405,5 +461,38 @@ func TestSharedClipboardArchiveRejectsSelectedSymlinks(t *testing.T) {
 	var wire bytes.Buffer
 	if err := writeClipboardArchive(&wire, []string{filepath.Join(root, "link")}); err == nil {
 		t.Fatal("selected symlink accepted")
+	}
+}
+
+// The selections need no Server.
+func TestClipboardSelectionsKeepOneReferencePerCopyAndReleaseOnce(t *testing.T) {
+	var selections clipboardSelections
+	var released [][]string
+	selections.setRelease(func(paths []string) { released = append(released, paths) })
+
+	first := selections.register([]string{"/a", "/b"}, "guest", "")
+	if again := selections.register([]string{"/a", "/b"}, "guest", ""); again != first {
+		t.Fatal("the same copy got a second reference")
+	}
+	if other := selections.register([]string{"/a", "/b"}, "guest", "desktop-1"); other == first {
+		t.Fatal("another desktop shares the reference")
+	}
+	// A reader keeps a retired selection alive; the guest hears once.
+	_, done := selections.acquire(first)
+	selections.retire(first)
+	if len(selections.selection(first).Paths) != 0 || len(released) != 0 {
+		t.Fatal("retiring interrupted a reader or released early")
+	}
+	done()
+	selections.retire(first)
+	if len(released) != 1 || len(released[0]) != 2 {
+		t.Fatalf("released = %v", released)
+	}
+	// Later selections are told the way that is current when they are made.
+	selections.setRelease(nil)
+	silent := selections.register([]string{"/c"}, "guest", "")
+	selections.clear()
+	if len(released) != 2 || len(selections.selection(silent).Paths) != 0 {
+		t.Fatalf("clear: released = %v", released)
 	}
 }

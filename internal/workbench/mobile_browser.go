@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 )
 
 type phoneSurface string
@@ -404,7 +404,7 @@ func (s *Server) phoneSurfaceRequest(surface phoneSurface, w http.ResponseWriter
 		// start job could never succeed, so say so instead of queueing it.
 		if !s.hasDefaultDesktop() {
 			s.retirePhoneSurfaceState(state, surface, b)
-			http.Error(w, "电脑上的默认 Claude Desktop 已删除或已并入其他实例，手机暂时只能打开默认 Desktop", http.StatusConflict)
+			http.Error(w, "请在电脑的「新建 Desktop」中选择「恢复默认 Desktop」，然后从手机重试", http.StatusConflict)
 			return
 		}
 		job := s.jobs.snapshot()

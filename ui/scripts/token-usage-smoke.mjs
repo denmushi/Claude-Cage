@@ -17,6 +17,7 @@ let stored={enabled:true,available:true,cutoff:0,sources:{default:"默认配置�
 let fail=false;
 const operations=[];
 const {browser,page,errors}=await createWorkbench({beforeNavigate:async page=>{
+  await page.clock.install();
   await page.route("**/api/token-usage",route=>{
     const body=route.request().postDataJSON();
     if(body){
@@ -64,6 +65,25 @@ try {
   const classificationRows=main.getByRole("table",{name:"运行入口用量"}).locator("tbody tr");
   assert.equal(await classificationRows.count(),6);
   const day=main.getByRole("button",{name:/^2026-11-16，/});
+  const dayRow=rows.find(row=>row.date==="2026-11-16");
+  const dayTokens=dayRow.input_tokens+dayRow.output_tokens+dayRow.cache_read_input_tokens+dayRow.cache_creation_input_tokens;
+  const dayBgBefore=await day.evaluate(el=>getComputedStyle(el).backgroundColor);
+  await day.hover();
+  const tooltip=main.locator("#token-heat-tooltip");
+  await tooltip.waitFor({state:"visible"});
+  const tipText=await tooltip.textContent();
+  assert.ok(tipText.includes(`${dayTokens.toLocaleString()} Token`),`tooltip should include exact tokens: ${tipText}`);
+  assert.ok(tipText.includes("2026-11-16"),`tooltip should include hovered date: ${tipText}`);
+  assert.ok(tipText.includes(`${dayRow.requests} 次请求`),`tooltip should include request count: ${tipText}`);
+  const dayBgHover=await day.evaluate(el=>getComputedStyle(el).backgroundColor);
+  assert.equal(dayBgHover,dayBgBefore,"hovering a heatmap cell must preserve its heat color");
+  const tipBox=await tooltip.boundingBox(), dayBox=await day.boundingBox();
+  assert.ok(tipBox.y+tipBox.height<=dayBox.y+1,"tooltip should appear above the hovered cell");
+  const emptyDay=main.locator("#token-day-2026-04-15");
+  await emptyDay.hover();
+  assert.ok((await tooltip.textContent()).includes("2026-04-15") && (await tooltip.textContent()).includes("无记录"));
+  await totals.hover();
+  await tooltip.waitFor({state:"hidden"});
   await day.click();
   await page.keyboard.press("ArrowUp");
   assert.equal(await page.locator(":focus").getAttribute("id"),"token-day-2026-11-15");
@@ -73,14 +93,22 @@ try {
   }
   if(output) {
     await page.locator(".settings-content").evaluate(el=>el.scrollTop=0);
+    const activeCell=main.locator("#token-day-2026-10-15");
+    await activeCell.hover();
+    await tooltip.waitFor({state:"visible"});
     await page.screenshot({path:output+"/desktop.png",animations:"disabled"});
+    await totals.hover();
+    await tooltip.waitFor({state:"hidden"});
   }
   if(output)await main.locator(".token-trend").screenshot({path:output+"/curve.png",animations:"disabled"});
   if(output)await main.locator(".token-breakdown").screenshot({path:output+"/clients.png",animations:"disabled"});
   await page.setViewportSize({width:375,height:812});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   assert.ok(await main.locator(".token-curve-scroll").evaluate(el=>el.scrollWidth>el.clientWidth));
-  assert.ok(await main.getByRole("table",{name:"运行入口用量"}).evaluate(el=>el.getBoundingClientRect().width<=innerWidth));
+  assert.ok(await main.getByRole("table",{name:"运行入口用量"}).evaluate(el=>el.getBoundingClientRect().right<=innerWidth+1));
+  const filtersBox=await main.locator(".token-filters").boundingBox();
+  const refreshBox=await main.locator(".token-refresh").boundingBox();
+  assert.ok(refreshBox.y>=filtersBox.y+filtersBox.height-1,"refresh button must not overlap filters on narrow screens");
   if(output)await page.screenshot({path:output+"/narrow.png",animations:"disabled"});
   if(output)await main.locator(".token-breakdown").screenshot({path:output+"/clients-narrow.png",animations:"disabled"});
   await page.setViewportSize({width:1280,height:850});
@@ -110,6 +138,19 @@ try {
   fail=false;
   await main.getByRole("button",{name:"重试",exact:true}).click();
   await main.getByRole("alert").waitFor({state:"hidden"});
+  const dailyCurve=main.getByRole("group",{name:"每日全部 Token曲线",exact:true});
+  const curvePoint=dailyCurve.getByRole("img",{name:/^2026-11-16，/});
+  const guide=dailyCurve.locator(".token-curve-guide");
+  const caption=main.locator(".token-chart-caption");
+  await curvePoint.hover();
+  await guide.waitFor({state:"attached"});
+  assert.match(await caption.textContent(),/^2026-11-16，/);
+  stored.snapshot.days=rows.filter(row=>row.date!==dayRow.date);
+  await page.clock.fastForward(15000);
+  await curvePoint.waitFor({state:"hidden"});
+  assert.ok(await dailyCurve.isVisible(),"the curve must survive a refresh that removes the hovered point");
+  assert.equal(await guide.count(),0);
+  assert.equal(await caption.textContent(),"无记录的日期留空；周用量汇总该周已有记录。");
   await main.getByRole("button",{name:"清除统计",exact:true}).click();
   await page.getByRole("dialog").getByRole("button",{name:"取消",exact:true}).click();
   assert.equal(operations.filter(op=>op.action==="clear").length,0);
@@ -119,5 +160,5 @@ try {
   assert.equal(operations.filter(op=>op.action==="clear").length,1);
   assert.equal(await totals.locator("dd").first().textContent(),"0");
   assert.deepEqual(errors,[]);
-  console.log("PASS: heatmap and curves, entrypoint distribution and filtering, matching request totals, model filter, inline keyboard selection, day navigation, 375px/200% layout, pause persistence, retry, clear/cancel and empty state.");
+  console.log("PASS: heatmap and curves, entrypoint distribution and filtering, matching request totals, model filter, inline keyboard selection, day navigation, 375px/200% layout, pause persistence, retry, removal of a hovered point on refresh, clear/cancel and empty state.");
 }finally{await browser.close();}

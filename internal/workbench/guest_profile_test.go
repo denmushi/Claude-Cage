@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/guestprofile"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 )
 
 func TestCreationPreferencesSurviveRetry(t *testing.T) {
@@ -74,17 +74,7 @@ func TestLegacyContainerRetainsItsGuestAccounts(t *testing.T) {
 	if err := s.prepareGuestProfile(nil); err == nil {
 		t.Fatal("unreachable engine treated as a new container")
 	}
-	fixture := fmt.Sprintf(`#!/bin/sh
-case "$1 $2" in
-  "container ls") echo existing ;;
-  "container inspect") echo '[{"Id":"existing","Config":{"Labels":{"cn.cage.profile":"%s"}}}]' ;;
-  "info --format") echo /var/lib/containers ;;
-  *) exit 1 ;;
-esac
-`, strings.TrimPrefix(r.Name(), "cage-"))
-	if err := os.WriteFile(engine, []byte(fixture), 0700); err != nil {
-		t.Fatal(err)
-	}
+	installContainerFixture(t, engine, r, false)
 	if err := s.prepareGuestProfile(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -108,5 +98,20 @@ func TestReselectValidatesSavedGraphicsWhenPreferencesOmitted(t *testing.T) {
 	got, err := guestprofile.Load(s.profile)
 	if err != nil || *got != *p {
 		t.Fatal("reselection changed the saved profile")
+	}
+}
+
+func installContainerFixture(t *testing.T, engine string, r *containerenv.Runtime, running bool) {
+	t.Helper()
+	fixture := fmt.Sprintf(`#!/bin/sh
+case "$1 $2" in
+  "container ls") echo existing ;;
+  "container inspect") echo '[{"Id":"existing","State":{"Running":%t},"Config":{"Labels":{"cn.cage.profile":"%s"}}}]' ;;
+  "info --format") echo /var/lib/containers ;;
+  *) exit 1 ;;
+esac
+`, running, strings.TrimPrefix(r.Name(), "cage-"))
+	if err := os.WriteFile(engine, []byte(fixture), 0700); err != nil {
+		t.Fatal(err)
 	}
 }

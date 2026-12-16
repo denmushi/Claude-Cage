@@ -55,7 +55,7 @@ try {
     const hold = new Promise(resolve => {release = resolve;});
     return {entered,release,wait:() => {enter(); return hold;}};
   };
-  let desktopEnabled = false, desktopStartupReads = 0;
+  let desktopEnabled = false, desktopStartupReads = 0, desktopFrameFailure = 0;
   let favoritesAvailable = false, favoritesGate;
   const favoriteWrites = [];
   const favorites = {folders:[{id:"ref",title:"参考资料"}],items:[
@@ -90,6 +90,7 @@ try {
       if (op !== "frame") graphicCalls.push({tool:"desktop",op,body});
       if (op === "open") {frame = {...body, document:"desktop-doc", focus:"", window:"desktop", image}; return reply({id:frame.id});}
       assert.ok(path.includes("/" + frame.id + "/"));
+      if (op === "frame" && desktopFrameFailure) return route.fulfill({status:desktopFrameFailure});
       if (op === "frame" && !desktopStartupReads++) return route.fulfill({status:425});
       if (op === "frame") return reply(frame);
       if (op === "action") {
@@ -211,7 +212,7 @@ try {
   await drawer.waitFor({state:"hidden"});
   assert.equal(await page.locator(".topbar button").count(),1);
   assert.ok(await menu.getByRole("img",{name:"Cage"}).count());
-  await page.getByRole("img",{name:"Claude Code",exact:true}).waitFor();
+  await page.locator(".topbar").getByText("Claude Code",{exact:true}).waitFor();
   await menu.click();
   await page.waitForFunction(() => document.querySelector(".workspace-drawer")?.getAnimations().some(animation => animation.transitionProperty === "transform"));
   await page.keyboard.press("Escape");
@@ -219,7 +220,7 @@ try {
   await menu.click();
   await drawer.getByRole("button", {name:"浏览器",exact:true}).click();
   await drawer.waitFor({state:"hidden"});
-  await page.getByRole("img",{name:"浏览器",exact:true}).waitFor();
+  await page.getByRole("region",{name:"远程浏览器",exact:true}).waitFor();
   await page.getByText("请先在电脑上允许远程浏览器。").waitFor();
   enabled = true;
   await page.getByRole("button",{name:"重新打开",exact:true}).click();
@@ -380,7 +381,7 @@ try {
   assert.equal(sessionList.at(-1).workspace,"/work/web");
   await menu.click(); await drawer.getByRole("button",{name:"Claude.ai",exact:true}).click();
   await ready();
-  await page.getByRole("img",{name:"Claude.ai",exact:true}).waitFor();
+  await page.getByRole("region",{name:"Claude.ai",exact:true}).waitFor();
   assert.equal(await address.count(),0);
   const claudeBox = await imageView.boundingBox();
   assert.equal(claudeBox.width,390);
@@ -393,12 +394,12 @@ try {
   await firstFolder.click();
   assert.equal(await firstFolder.getAttribute("aria-expanded"),"true");
   assert.equal(await secondFolder.getAttribute("aria-expanded"),"true");
-  await page.getByRole("img",{name:"Claude.ai",exact:true}).waitFor();
+  await page.getByRole("region",{name:"Claude.ai",exact:true}).waitFor();
   await drawer.getByRole("button",{name:"测试会话",exact:true}).click();
   await composer.waitFor();
   assert.equal(await composer.inputValue(), "尚未发送的草稿");
   await menu.click(); await drawer.getByRole("button",{name:"Claude Desktop",exact:true}).click();
-  await page.getByRole("img",{name:"Claude Desktop",exact:true}).waitFor();
+  await page.locator(".topbar").getByText("Claude Desktop",{exact:true}).waitFor();
   await page.getByText("请在电脑上允许 Claude Desktop。").waitFor();
   desktopEnabled = true;
   await page.getByRole("button",{name:"重新打开",exact:true}).click();
@@ -445,6 +446,31 @@ try {
     assert.equal(frame.requested_pixel_ratio,ratio);
     assert.equal(graphicCalls.filter(call=>call.body?.pixel_ratio===ratio).length,1);
   }
+  // #1427: the native resume event can precede or follow the page becoming
+  // visible. A paused display may only read its existing session, never replay input.
+  await desktop.waitFor();
+  const writesBeforeResume = graphicCalls.length;
+  const fire = event => page.evaluate(type => window.dispatchEvent(new Event(type)),event);
+  await fire("offline");
+  await desktop.waitFor({state:"detached"});
+  await fire("pagehide");
+  await fire("online");
+  await fire("pageshow");
+  await desktop.waitFor();
+  desktopFrameFailure = 503;
+  await page.getByRole("button",{name:"重新读取画面",exact:true}).waitFor();
+  desktopFrameFailure = 0;
+  await fire("online");
+  await desktop.waitFor();
+  assert.equal(graphicCalls.length,writesBeforeResume,"resume must not reopen or replay a write");
+  desktopFrameFailure = 410;
+  const reopenDisplay = page.getByRole("button",{name:"重新打开",exact:true});
+  await reopenDisplay.waitFor();
+  desktopFrameFailure = 0;
+  await fire("pagehide"); await fire("pageshow"); await fire("online");
+  await reopenDisplay.waitFor();
+  assert.equal(graphicCalls.length,writesBeforeResume,"an expired display needs a user gesture");
+
   await menu.click(); await exit.click();
   await page.waitForFunction(() => window.deviceCommands.some(m => m.action === "home"));
   await desktop.waitFor({state:"detached"});
@@ -490,6 +516,8 @@ try {
   await page.mouse.move(x,y-56); await page.mouse.move(x,y-84); await page.mouse.up();
   firstWrite.release();
   await page.getByText("输入结果待确认",{exact:false}).waitFor();
+  await fire("pagehide"); await fire("pageshow"); await fire("online");
+  await page.getByText("输入结果待确认",{exact:false}).waitFor();
   assert.deepEqual(actions.slice(startActions).map(a=>a.dy),[24]);
   await page.getByRole("button",{name:"重新读取画面"}).click(); await ready();
   await page.waitForTimeout(330);
@@ -534,7 +562,14 @@ try {
   const saveBookmark = panel.getByRole("button",{name:"保存收藏"});
   const saveTop = (await saveBookmark.boundingBox()).y;
   await destination.focus(); await destination.press("Enter");
-  assert.ok((await saveBookmark.boundingBox()).y >= saveTop + 72);
+  const destinations = page.getByRole("listbox",{name:"保存到选项"});
+  await destinations.getByRole("option",{selected:true}).waitFor();
+  assert.equal((await saveBookmark.boundingBox()).y,saveTop);
+  await destination.press("Escape");
+  await destinations.waitFor({state:"hidden"});
+  assert.equal(await destination.evaluate(el => document.activeElement === el),true);
+  assert.equal((await saveBookmark.boundingBox()).y,saveTop);
+  await destination.press("Enter");
   await destination.press("ArrowDown"); await destination.press("Enter");
   assert.equal(await destination.evaluate(el => document.activeElement === el),true);
   assert.equal((await saveBookmark.boundingBox()).y,saveTop);
@@ -579,14 +614,15 @@ try {
   assert.equal(await legacy.getByRole("dialog").count(),0);
   const headingY = (await newSession.boundingBox()).y;
   await project.focus(); await project.press("Enter");
-  assert.ok((await newSession.boundingBox()).y > headingY + 50);
+  await legacy.getByRole("listbox",{name:"选择项目选项"}).getByRole("option",{selected:true}).waitFor();
+  assert.ok(Math.abs((await newSession.boundingBox()).y - headingY) <= 1);
   await project.press("ArrowDown"); await project.press("Enter");
   assert.equal(await project.getAttribute("aria-expanded"),"false");
   assert.equal(await project.evaluate(el => el === document.activeElement),true);
   assert.ok(Math.abs((await newSession.boundingBox()).y - headingY) <= 1);
   await legacy.getByRole("button",{name:"测试会话",exact:true}).click();
   await legacy.getByRole("textbox",{name:"消息"}).waitFor();
-  console.log(engine + ": logo, project tree, drafts, fixed exit, shared favorites, viewport, Desktop pan and login keyboard passed");
+  console.log(engine + ": logo, project tree, drafts, fixed exit, shared favorites, viewport, Desktop pan, login keyboard, read-only resume, expired session and uncertain input passed");
 } finally {
   await browser?.close();
   await new Promise(resolve => httpd.close(resolve));

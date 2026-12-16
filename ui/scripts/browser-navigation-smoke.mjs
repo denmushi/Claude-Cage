@@ -61,6 +61,11 @@ try {
   ]);
   await navigate(back, "back", "second");
   assert.equal(reads(), before, "live history updates must work without REST polling");
+  const resume = page.getByRole("button", { name: "返回 Code 授权页" });
+  assert.equal(await resume.count(), 0);
+  Object.assign(state.tabs[1], { login: true, incognito: true, resumeAuthorization: true, url: "https://claude.ai" });
+  await send({ active: "second" });
+  await navigate(resume, "resume-authorization", "second");
   assert.deepEqual(errors, []);
   console.log("PASS: back/forward state via events, correct action targets, no stale history on tab switch and no REST polling");
 } finally {

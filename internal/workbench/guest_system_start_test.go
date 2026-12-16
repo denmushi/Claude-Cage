@@ -1,12 +1,37 @@
 package workbench
 
 import (
-	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/guestos"
 	"net/http"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/guestos"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
+	"github.com/google/uuid"
 )
+
+func TestRecordedDebianInstallationRequiresMatchingLinuxHost(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run(arch, func(t *testing.T) {
+			s := testServer(t)
+			plan := hostimage.Plan{
+				Host:    hostimage.Identity{System: "debian-12", Version: "12", Arch: arch},
+				Version: "12", Format: "qcow2", Path: filepath.Join(s.profile, "debian.qcow2"),
+			}
+			install := guestos.Installation{Version: 1, System: plan.Host.System, ID: uuid.New(), Source: plan}
+			if err := guestos.SaveInstallation(s.profile, install); err != nil {
+				t.Fatal(err)
+			}
+			v, err := s.guestInstallView()
+			match := runtime.GOOS == "linux" && runtime.GOARCH == arch
+			if v.Available != match || (err == nil) != match {
+				t.Fatalf("saved %s on %s/%s: available=%t, err=%v", arch, runtime.GOOS, runtime.GOARCH, v.Available, err)
+			}
+		})
+	}
+}
 
 func TestUnsupportedGuestSystemCannotStartDebian(t *testing.T) {
 	s := testServer(t)

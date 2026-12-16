@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 )
 
 // localGuest runs what the VM would, on this machine: the project is at its

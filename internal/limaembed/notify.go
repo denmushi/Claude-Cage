@@ -11,8 +11,8 @@ import (
 
 	"github.com/lima-vm/lima/v2/pkg/hostagent/events"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/desktop"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
 )
 
 // eventWatch passes the hostagent's events (one JSON object a line) to w,

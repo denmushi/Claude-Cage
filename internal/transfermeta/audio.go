@@ -1,6 +1,7 @@
 package transfermeta
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"io"
@@ -248,7 +249,7 @@ func sanitizeMP3(src io.ReadSeeker, dst io.Writer, size int64) (bool, error) {
 		return false, ErrUnsupported
 	}
 	if string(h[:3]) != "ID3" {
-		return false, ErrUnsupported
+		return stripID3v1(src, dst, size)
 	}
 	version := h[3]
 	if version != 3 && version != 4 || h[5]&^byte(0x10) != 0 || version == 3 && h[5] != 0 {
@@ -350,4 +351,49 @@ func sanitizeMP3(src io.ReadSeeker, dst io.Writer, size int64) (bool, error) {
 	}
 	_, err = io.Copy(dst, src)
 	return changed, err
+}
+
+// mpeg1Layer3FrameSize accepts only MPEG-1 Layer III with a declared bitrate
+// and sample rate. Free-format streams need a different framing algorithm.
+func mpeg1Layer3FrameSize(h []byte) int {
+	if len(h) < 4 || h[0] != 0xff || h[1]&0xfe != 0xfa || h[3]&3 == 2 {
+		return 0
+	}
+	rates := [16]int{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0}
+	hz := [4]int{44100, 48000, 32000, 0}
+	bitrate, sampleRate := rates[h[2]>>4], hz[(h[2]>>2)&3]
+	if bitrate == 0 || sampleRate == 0 {
+		return 0
+	}
+	return 144000*bitrate/sampleRate + int((h[2]>>1)&1)
+}
+
+func stripID3v1(src io.ReadSeeker, dst io.Writer, size int64) (bool, error) {
+	const tagSize = 128
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	audio := bufio.NewReader(io.LimitReader(src, size))
+	for left := size; left > 0; {
+		h, err := audio.Peek(4)
+		if err != nil {
+			return false, ErrUnsupported
+		}
+		if left == tagSize && left < size && string(h[:3]) == "TAG" {
+			if _, err := src.Seek(0, io.SeekStart); err != nil {
+				return false, err
+			}
+			_, err = io.CopyN(dst, src, size-tagSize)
+			return true, err
+		}
+		length := mpeg1Layer3FrameSize(h)
+		if length == 0 || int64(length) > left {
+			return false, ErrUnsupported
+		}
+		if _, err := audio.Discard(length); err != nil {
+			return false, ErrUnsupported
+		}
+		left -= int64(length)
+	}
+	return false, nil // Valid audio with no trailing tag.
 }

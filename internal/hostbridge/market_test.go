@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type tarFile struct {
@@ -333,5 +334,148 @@ func TestLoadI18nReadsPlainFileOnly(t *testing.T) {
 		if linked := LoadI18n(linkDir); linked != nil {
 			t.Fatalf("symlinked i18n.json must be ignored, got %+v", linked)
 		}
+	}
+}
+
+func TestMarketInstallsFromReleaseAndFallsBackToRaw(t *testing.T) {
+	good := packTar(t, tarFile{name: "notes/", kind: tar.TypeDir}, tarFile{name: "notes/plugin.json", body: marketManifest})
+	bad := packTar(t, tarFile{name: "notes/plugin.json", body: strings.Replace(marketManifest, "1.2.0", "9.9.9", 1)})
+
+	var releaseMode string
+	var releaseHits, rawHits int
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	mux.HandleFunc("/releases/download/packages/", func(w http.ResponseWriter, r *http.Request) {
+		releaseHits++
+		switch releaseMode {
+		case "redirect":
+			http.Redirect(w, r, "/cdn/notes-1.2.0.tar.gz", http.StatusFound)
+		case "corrupt":
+			_, _ = w.Write(bad)
+		case "hung":
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	mux.HandleFunc("/cdn/notes-1.2.0.tar.gz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(good)
+	})
+	mux.HandleFunc("/dist/notes-1.2.0.tar.gz", func(w http.ResponseWriter, r *http.Request) {
+		rawHits++
+		_, _ = w.Write(good)
+	})
+
+	market := Market{
+		IndexURL:             server.URL + "/index.json",
+		ArchivePrefix:        server.URL + "/dist/",
+		ReleaseArchivePrefix: server.URL + "/releases/download/packages/",
+	}
+	entry := entryFor(market.ArchivePrefix, "notes-1.2.0.tar.gz", good)
+
+	// 1. Release succeeds via 302 redirect: raw archive is never hit.
+	releaseMode = "redirect"
+	if err := market.Install(context.Background(), server.Client(), entry, t.TempDir()); err != nil {
+		t.Fatalf("install via release redirect: %v", err)
+	}
+	if releaseHits != 1 || rawHits != 0 {
+		t.Fatalf("hits after release redirect: release=%d raw=%d, want 1/0", releaseHits, rawHits)
+	}
+
+	// 2. Release 404: falls back transparently to raw archive.
+	releaseMode = "missing"
+	if err := market.Install(context.Background(), server.Client(), entry, t.TempDir()); err != nil {
+		t.Fatalf("install fallback on 404: %v", err)
+	}
+	if releaseHits != 2 || rawHits != 1 {
+		t.Fatalf("hits after 404 fallback: release=%d raw=%d, want 2/1", releaseHits, rawHits)
+	}
+
+	// 3. Release digest mismatch: falls back transparently to raw archive.
+	releaseMode = "corrupt"
+	if err := market.Install(context.Background(), server.Client(), entry, t.TempDir()); err != nil {
+		t.Fatalf("install fallback on digest mismatch: %v", err)
+	}
+	if releaseHits != 3 || rawHits != 2 {
+		t.Fatalf("hits after corrupt fallback: release=%d raw=%d, want 3/2", releaseHits, rawHits)
+	}
+
+	// 4. Release never answers: the install does not wait out the client's
+	// timeout before it uses the raw archive.
+	previous := marketReleaseTimeout
+	marketReleaseTimeout = 50 * time.Millisecond
+	defer func() { marketReleaseTimeout = previous }()
+	releaseMode = "hung"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := market.Install(ctx, server.Client(), entry, t.TempDir()); err != nil {
+		t.Fatalf("install fallback on a hung release: %v", err)
+	}
+	if rawHits != 3 {
+		t.Fatalf("raw hits after hung release = %d, want 3", rawHits)
+	}
+}
+
+func TestMarketFetchDoesNotBlockOnHungStatsAndValidatesStats(t *testing.T) {
+	good := packTar(t, tarFile{name: "notes/plugin.json", body: marketManifest})
+	statsStatus := http.StatusOK
+	statsBody := `{"version":1,"updatedAt":"2026-12-03T00:00:00Z","downloads":{"notes":128,"zero":0,"neg":-5,"../bad":99}}`
+	releaseStats := make(chan struct{})
+	defer close(releaseStats)
+	blockStats := true
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	market := Market{
+		IndexURL:      server.URL + "/index.json",
+		ArchivePrefix: server.URL + "/dist/",
+		StatsURL:      server.URL + "/releases/download/packages/stats.json",
+	}
+	mux.HandleFunc("/index.json", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"version": 1, "plugins": []MarketEntry{entryFor(market.ArchivePrefix, "notes-1.2.0.tar.gz", good)}})
+	})
+	mux.HandleFunc("/releases/download/packages/stats.json", func(w http.ResponseWriter, r *http.Request) {
+		if blockStats {
+			select {
+			case <-releaseStats:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.WriteHeader(statsStatus)
+		_, _ = w.Write([]byte(statsBody))
+	})
+
+	start := time.Now()
+	entries, err := market.Fetch(context.Background(), server.Client())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("Fetch with hung stats: %+v, err=%v", entries, err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("Fetch blocked on stats for %v", elapsed)
+	}
+
+	blockStats = false
+	counts, err := market.FetchStats(context.Background(), server.Client())
+	if err != nil {
+		t.Fatalf("FetchStats: %v", err)
+	}
+	if len(counts) != 1 || counts["notes"] != 128 {
+		t.Fatalf("unexpected FetchStats result: %+v", counts)
+	}
+
+	statsStatus = http.StatusNotFound
+	if _, err := market.FetchStats(context.Background(), server.Client()); err == nil {
+		t.Fatal("expected FetchStats to fail on 404")
+	}
+
+	statsStatus = http.StatusOK
+	statsBody = `{"version":2,"downloads":{"notes":999}}`
+	if _, err := market.FetchStats(context.Background(), server.Client()); err == nil {
+		t.Fatal("expected FetchStats to reject version 2")
 	}
 }

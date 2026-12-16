@@ -4,7 +4,9 @@ import { createWorkbench } from "./workbench-fixture.mjs";
 for (const platform of ["darwin", "windows", "linux"]) {
   let imports = 0, applies = 0, scans = 0, stale = true;
   let proxy = { active: false, selected: "", route: [], sources: [], port: 17896, running: false, core_available: true };
+  let openedGuide = "";
   const f = await createWorkbench({
+    nativeRequest: async body => { if (body.action === "appReference") openedGuide = body.kind; },
     viewport: { width: platform === "linux" ? 540 : 1280, height: 850 },
     clientContext: { mode: "local", connection_id: "local", client_platform: platform, server_platform: platform },
     initialization: { required: true, tracked: true, started: false },
@@ -15,7 +17,9 @@ for (const platform of ["darwin", "windows", "linux"]) {
       await page.route("**/api/proxy", route => route.fulfill({ json: proxy }));
       await page.route("**/api/proxy/local-configs", route => {
         scans++;
-        return route.fulfill({ json: { configs: platform === "linux" && scans === 1 ? [] : [{ id: `config-${scans}`, client: "Clash Verge Rev", name: "当前生效配置", current: true, nodes: 1, skipped: 0, refreshable: false }] } });
+        const configs = platform === "linux" && scans === 1 ? [] : [{ id: `config-${scans}`, client: "Clash Verge Rev", name: "当前生效配置", current: true, nodes: 1, skipped: 0, refreshable: false }];
+        if (platform === "darwin") configs.push({ id: "shared-cache", client: "Vortex (蓝天云 / SakuraCat)", name: "本机配置", error: "测试：私有缓存", migration_guide: true });
+        return route.fulfill({ json: { configs } });
       });
       await page.route("**/api/proxy/import-local", async route => {
         imports++;
@@ -46,7 +50,14 @@ for (const platform of ["darwin", "windows", "linux"]) {
       assert.ok(await page.getByRole("button", { name: "添加来源", exact: true }).isVisible());
       await local.getByRole("button", { name: "重新检测", exact: true }).click();
     }
-    const button = local.getByRole("button", { name: "导入此配置", exact: true });
+    if (platform === "darwin") {
+      const notice = local.getByRole("listitem").filter({hasText: "Vortex"});
+      assert.equal(await notice.getByRole("button").isDisabled(), true);
+      await notice.getByRole("link").click();
+      await page.waitForFunction(() => document.activeElement?.tagName === "A");
+      assert.equal(openedGuide, "proxy-migration");
+    }
+    const button = local.getByRole("listitem").filter({hasText:"Clash Verge Rev"}).getByRole("button", {name:"导入此配置",exact:true});
     await button.waitFor();
     await button.evaluate(button => { button.click(); button.click(); });
     await page.getByRole("alert").filter({ hasText: "这份配置已经更新" }).waitFor();

@@ -7,8 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
 )
 
 // Tailscale runs as a plugin inside the environment: its node is the
@@ -36,7 +36,7 @@ const tailnetPluginManifest = `{
 // tailnetTools are the plugin's tools for the actions of the workbench.
 var tailnetTools = map[string]string{
 	"status": "status", "connect": "connect", "login": "login", "disconnect": "disconnect", "logout": "logout",
-	"control-server": "set_control_url", "add-key": "add_key", "remove-key": "remove_key", "open-service": "open_service",
+	"control-server": "set_control_url", "add-key": "add_key", "remove-key": "remove_key", "open-service": "open_service", "acknowledge-rename": "acknowledge_rename",
 }
 
 func (s *Server) tailnetPluginDir() string { return filepath.Join(s.hostPluginDir(), tailnetPlugin) }

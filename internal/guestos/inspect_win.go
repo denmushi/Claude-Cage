@@ -6,18 +6,25 @@ import (
 	"strings"
 )
 
-// Windows 10 22H2 is the oldest release whose Hypervisor Platform runs the
-// bundled QEMU. Windows 10 and 11 have the same Debian workbench conditions.
-const windowsMinimumBuild = 19045
+// Minimum OS builds for the Windows Hypervisor Platform backend.
+const (
+	windowsMinimumBuild      = 19045
+	windowsARM64MinimumBuild = 26100
+)
 
 // windowsInspection reports the Debian workbench prerequisites of a Windows
 // host. check runs the host preflight and writes its reason when it fails.
 // It has no build constraint so the decision is testable on every platform.
 func windowsInspection(goarch string, build uint32, check func(io.Writer) bool) Inspection {
 	r := Inspection{Guest: Debian13, WorkbenchSupport: "supported"}
-	if goarch != "amd64" {
+	if goarch != "amd64" && goarch != "arm64" {
 		r.WorkbenchSupport = "unsupported-host"
-		r.Detail = "Windows 发行包面向 x64 处理器，暂不支持 Windows on ARM。"
+		r.Detail = "Debian 工作台需要原生 x64 或 ARM64 Windows。"
+		return r
+	}
+	if goarch == "arm64" && build < windowsARM64MinimumBuild {
+		r.WorkbenchSupport = "unsupported-host"
+		r.Detail = "ARM64 Debian 工作台需要安装了 Windows Hypervisor Platform 更新的 Windows 11 24H2 或更高版本。"
 		return r
 	}
 	if build < windowsMinimumBuild {

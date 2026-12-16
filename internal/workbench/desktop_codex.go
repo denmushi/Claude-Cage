@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
-	"github.com/sylvinus/agent-vm/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
 )
 
 //go:embed desktop_codex.py
@@ -51,7 +51,7 @@ os.execv(sys.executable,[sys.executable,"-I",str(p),sys.argv[1]])`
 	var buf bytes.Buffer
 	// The sync runs every five seconds and each endpoint keeps a request
 	// waiting; share the control connection instead of one SSH session each.
-	reply, sent, err := s.controlSession.runInput(ctx, s.lifetimeContext(), s.guestSessionCommand, script, data, 1<<20)
+	reply, sent, err := s.link().shared(ctx, script, data, 1<<20)
 	if sent {
 		if err != nil || reply.code != 0 || len(reply.stdout) > 1<<20 {
 			return unavailable

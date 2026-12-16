@@ -20,7 +20,7 @@ func pendingInput(f *os.File) bool {
 	switch kind {
 	case windows.FILE_TYPE_DISK:
 		info, err := f.Stat()
-		return err == nil && info.Size() > 0
+		return err == nil && pendingFileInput(f, info.Size())
 	case windows.FILE_TYPE_PIPE:
 		var available uint32
 		ok, _, _ := peekNamedPipe.Call(uintptr(handle), 0, 0, 0, uintptr(unsafe.Pointer(&available)), 0)

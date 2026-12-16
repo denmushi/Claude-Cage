@@ -264,7 +264,7 @@ func createVM(ctx context.Context, inst *limatype.Instance) (*vz.VirtualMachine,
 // createVMForMacInstaller is similar to createVM but only used for VZMacOSInstaller.
 // - Only the primary disk is attached.
 // - No network.
-func createVMForMacInstaller(_ context.Context, inst *limatype.Instance, disk string) (*vz.VirtualMachine, error) {
+func createVMForMacInstaller(_ context.Context, inst *limatype.Instance) (*vz.VirtualMachine, error) {
 	vmConfig, err := createInitialConfig(inst)
 	if err != nil {
 		return nil, err
@@ -275,6 +275,7 @@ func createVMForMacInstaller(_ context.Context, inst *limatype.Instance, disk st
 	}
 
 	// Only attach the primary disk here. cidata.iso is not existent at this point.
+	disk := filepath.Join(inst.Dir, filenames.Disk)
 	diffDiskAttachment, err := vz.NewDiskImageStorageDeviceAttachmentWithCacheAndSync(disk, false, diskImageCachingMode, vz.DiskImageSynchronizationModeFsync)
 	if err != nil {
 		return nil, err
@@ -633,17 +634,11 @@ func attachDisks(ctx context.Context, inst *limatype.Instance, vmConfig *vz.Virt
 
 func attachDisplay(inst *limatype.Instance, vmConfig *vz.VirtualMachineConfiguration) error {
 	switch *inst.Config.Video.Display {
-	case "vz", "default", "offscreen":
+	case "vz", "default":
 		var graphicsDeviceConfiguration vz.GraphicsDeviceConfiguration
 		if *inst.Config.OS == limatype.DARWIN {
 			var err error
-			if *inst.Config.Video.Display == "offscreen" {
-				// macOS uses the display's physical density to select Retina backing.
-				// Keep a 1920 x 1200 point workspace for the embedded application.
-				graphicsDeviceConfiguration, err = newMacGraphicsDeviceConfiguration(3840, 2400, 220)
-			} else {
-				graphicsDeviceConfiguration, err = newMacGraphicsDeviceConfiguration(1920, 1200, 80)
-			}
+			graphicsDeviceConfiguration, err = newMacGraphicsDeviceConfiguration(1920, 1200, 80)
 			if err != nil {
 				return err
 			}
@@ -1003,11 +998,4 @@ func ensureIPSW(instDir string) error {
 		return fmt.Errorf("failed to create hard link from %#q to %#q: %w", ipswBase, ipsw, err)
 	}
 	return nil
-}
-
-// restoreImagePath returns the physical pathname of an instance's restore image.
-// Cage may keep LIMA_HOME behind a symlink to custom storage, and
-// Virtualization.framework reports such a restore image as missing.
-func restoreImagePath(instDir string) (string, error) {
-	return filepath.EvalSymlinks(filepath.Join(instDir, filenames.ImageIPSW))
 }

@@ -16,8 +16,9 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
 )
 
 //go:embed cli_channel.py
@@ -43,7 +44,7 @@ func resumeChannelRequest(record *mobileRecord) map[string]any {
 // guest by digest. Command lines then stay small on every host: Windows limits
 // CreateProcessW to 32767 UTF-16 units, including the ssh.exe arguments.
 var cliChannelBundle = sync.OnceValue(func() []byte {
-	helper, _ := json.Marshal([]string{cliChannelHelper, terminalJobHelper})
+	helper, _ := json.Marshal([]string{cliChannelHelper, terminalJobHelper, cage.ClientRuntimeHelper})
 	var compressed bytes.Buffer
 	writer, _ := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
 	_, _ = writer.Write(helper)
@@ -54,13 +55,16 @@ var cliChannelBundle = sync.OnceValue(func() []byte {
 // Exit status of the bootstrap when this helper version is not yet installed.
 const cliChannelMissing = 75
 
+// Exit status of cli_channel.py when the guest has no runnable Claude Code.
+const cliChannelClaudeMissing = 77
+
 // cliChannelTimeout bounds each helper install and each channel attempt. A
 // guest answers within a second or two; tests that run the helper on a loaded
 // host interpreter raise it.
 var cliChannelTimeout = 15 * time.Second
 
 func cliChannelDigest() string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(cliChannelHelper+terminalJobHelper+cliResumePrompt+claudeAccountResumePrompt)))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(cliChannelHelper+terminalJobHelper+cage.ClientRuntimeHelper+cliResumePrompt+claudeAccountResumePrompt)))
 }
 
 // Installs the compressed helper read from standard input. The file name is
@@ -68,13 +72,16 @@ func cliChannelDigest() string {
 func cliChannelInstallCommand() string {
 	content := sha256.Sum256(cliChannelBundle())
 	script := fmt.Sprintf(`import gzip,hashlib,json,os,pathlib,sys,tempfile
-d=pathlib.Path.home()/".local/share/cage/cli-channel-code"
+h=pathlib.Path.home()/".local/share"
+d=h/"workbench"
+if not os.path.lexists(d) and (h/"cage").is_dir():d=h/"cage"
+d=d/"cli-channel-code"
 d.mkdir(parents=True,exist_ok=True,mode=0o700)
 p=d/"%s.py"
 b=sys.stdin.buffer.read()
 if hashlib.sha256(b).hexdigest()!="%x":sys.exit(2)
-core,job=json.loads(gzip.decompress(b))
-for target,source in [(p.with_suffix(".terminal.py"),job),(p,core)]:
+core,job,runtime=json.loads(gzip.decompress(b))
+for target,source in [(p.with_suffix(".terminal.py"),job),(p.with_suffix(".runtime.py"),runtime),(p,core)]:
  if target.is_file():continue
  with tempfile.NamedTemporaryFile(dir=d,delete=False) as f:
   f.write(source.encode())
@@ -90,7 +97,7 @@ func (s *Server) installCLIChannel(ctx context.Context) error {
 	script := "exec /bin/bash -lc " + shellescape.Quote("exec "+cliChannelInstallCommand())
 	bundle := cliChannelBundle()
 	var err error
-	if reply, sent, runErr := s.controlSession.runInput(ctx, s.lifetimeContext(), s.guestSessionCommand, script, bundle, 64<<10); sent {
+	if reply, sent, runErr := s.link().shared(ctx, script, bundle, 64<<10); sent {
 		err = runErr
 		if err == nil && reply.code != 0 {
 			err = fmt.Errorf("exit status %d", reply.code)
@@ -177,11 +184,34 @@ func cliChannelCommand(mode, argument string) string {
 	// Versioned helpers let an open terminal keep its original protocol while a
 	// rebuilt host begins new sessions. No account configuration is overwritten.
 	bootstrap := fmt.Sprintf(`import os,pathlib,sys
-p=pathlib.Path.home()/".local/share/cage/cli-channel-code"/"%s.py"
+h=pathlib.Path.home()/".local/share"
+d=h/"workbench"
+if not os.path.lexists(d) and (h/"cage").is_dir():d=h/"cage"
+p=d/"cli-channel-code"/"%s.py"
 if not p.is_file():sys.exit(%d)
 os.execv(sys.executable,[sys.executable,"-I",str(p),*sys.argv[1:]])
 `, cliChannelDigest(), cliChannelMissing)
 	return shellescape.QuoteCommand([]string{"python3", "-I", "-c", bootstrap, mode, argument})
+}
+
+// The traceback can include account paths, prompts and arbitrary exception
+// text. Only recognize a fixed set of exception types on the final line.
+func discoveryException(stderr []byte) string {
+	stderr = bytes.TrimSpace(stderr)
+	last := stderr[bytes.LastIndexByte(stderr, '\n')+1:]
+	name, _, ok := strings.Cut(string(last), ":")
+	if ok {
+		switch name {
+		case "json.decoder.JSONDecodeError", "JSONDecodeError":
+			return " exception=JSONDecodeError"
+		case "subprocess.TimeoutExpired", "TimeoutExpired":
+			return " exception=TimeoutExpired"
+		case "PermissionError", "FileNotFoundError", "OSError", "UnicodeDecodeError", "UnicodeEncodeError",
+			"ValueError", "TypeError", "KeyError", "AttributeError", "OverflowError":
+			return " exception=" + name
+		}
+	}
+	return ""
 }
 
 func (s *Server) runCLIChannel(parent context.Context, mode string, input any, output any) error {
@@ -212,7 +242,7 @@ func (s *Server) runCLIChannel(parent context.Context, mode string, input any, o
 		// Session views and discovery run every few seconds for each terminal.
 		// The shared control connection avoids an SSH session and the user's
 		// shell startup per call; a request that was never sent uses its own.
-		reply, usedShared, runErr := s.controlSession.runInput(ctx, s.lifetimeContext(), s.guestSessionCommand, script, data, 4<<20)
+		reply, usedShared, runErr := s.link().shared(ctx, script, data, 4<<20)
 		sent = usedShared
 		if sent {
 			result.Write(reply.stdout)
@@ -248,6 +278,15 @@ func (s *Server) runCLIChannel(parent context.Context, mode string, input any, o
 			return err
 		}
 	}
+	if exit == 76 { // cli_channel.py could not find Claude while the installer held its lock.
+		return errors.New(claudeInstallPendingMessage)
+	}
+	if exit == cliChannelClaudeMissing {
+		// No installer is running and the CLI is missing.
+		// Lists keep the saved sessions under this notice (#1490).
+		_ = diagnostics.New(s.profile).Record("warn", "cli-channel", fmt.Sprintf("operation=%s failure=claude_missing", mode))
+		return errors.New(claudeMissingMessage)
+	}
 	if err != nil || json.Unmarshal(result.Bytes(), output) != nil {
 		failure := "guest_response"
 		message := "电脑未能读取会话状态，聊天记录已保留。"
@@ -261,7 +300,11 @@ func (s *Server) runCLIChannel(parent context.Context, mode string, input any, o
 		}
 		// Record transport and protocol evidence without terminal output,
 		// prompts, account paths or raw SSH/Python error messages.
-		_ = diagnostics.New(s.profile).Record("warn", "cli-channel", fmt.Sprintf("operation=%s failure=%s exit=%d elapsed_ms=%d context=%v output_bytes=%d stderr_bytes=%d shared=%t", mode, failure, exit, time.Since(started).Milliseconds(), lastCtxErr, result.Len(), len(stderr.data), sent))
+		detail := ""
+		if mode == "discover" && failure == "guest_command" && exit == 1 {
+			detail = discoveryException(stderr.data)
+		}
+		_ = diagnostics.New(s.profile).Record("warn", "cli-channel", fmt.Sprintf("operation=%s failure=%s exit=%d elapsed_ms=%d context=%v output_bytes=%d stderr_bytes=%d shared=%t%s", mode, failure, exit, time.Since(started).Milliseconds(), lastCtxErr, result.Len(), len(stderr.data), sent, detail))
 		return errors.New(message)
 	}
 	return nil
@@ -355,6 +398,7 @@ func (s *Server) discoverConversations(ctx context.Context, paths []string, reus
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	known := map[string]*mobileRecord{}
+	byID := map[string]*mobileRecord{}
 	running := map[string]bool{}
 	desktop := map[string]bool{}
 	for id := range m.catalog {
@@ -362,6 +406,7 @@ func (s *Server) discoverConversations(ctx context.Context, paths []string, reus
 		if err != nil {
 			return err
 		}
+		byID[record.ID] = record
 		known[record.CLIID] = record
 		for _, execution := range record.Executions {
 			known[execution.CLIID] = record
@@ -409,6 +454,10 @@ func (s *Server) discoverConversations(ctx context.Context, paths []string, reus
 		next.Active = item.Active
 		next.Title, next.GuestConfig, next.Connection = item.Title, item.Config, item.Connection
 		next.GuestWorkspace = item.Workspace
+		if newRecord {
+			// /clear in a worktree terminal starts a new CLI session there.
+			next.Worktree = discoveredTerminalWorktree(item.Workspace, matched)
+		}
 		var terminal *terminalSession
 		if item.ExternalRunning {
 			next.TerminalID = ""
@@ -416,6 +465,13 @@ func (s *Server) discoverConversations(ctx context.Context, paths []string, reus
 			terminal = s.terminals.forConversation(item.Connection)
 			if terminal != nil {
 				next.TerminalID = terminal.id
+				// /clear keeps this PTY and starts a new CLI session. The new
+				// record has no switch_policy; keep the authorization the
+				// terminal was already using. An empty policy still falls
+				// back to the global scheduling policy at handoff time.
+				if next.SwitchPolicy == "" {
+					next.SwitchPolicy = inheritedSwitchPolicy(terminal, byID, next.ID)
+				}
 			}
 		}
 		next.UpdatedAt = time.UnixMilli(int64(item.UpdatedAt * 1000)).UTC()
@@ -431,13 +487,44 @@ func (s *Server) discoverConversations(ctx context.Context, paths []string, reus
 		if terminal != nil {
 			terminal.mu.Lock()
 			terminal.sharedID = record.ID
+			terminal.conversationEnded = !item.Running
 			terminal.paused = next.Paused
+			terminal.worktree = record.Worktree
 			terminal.mu.Unlock()
 		}
 		m.catalog[record.ID] = record.summary()
 		running[record.ID] = running[record.ID] || item.Running
 		desktop[record.ID] = desktop[record.ID] || item.Running && item.ClaudeDesktop
 		known[record.CLIID] = record
+		byID[record.ID] = record
+	}
+	// One PTY and guest connection can move to another CLI session, as with
+	// /clear. The terminal names the record it now serves; an older record
+	// keeps its history and metadata but no longer refers to that PTY, so
+	// opening, switching or archiving it cannot reach the current session.
+	for _, record := range byID {
+		if record.TerminalID == "" {
+			continue
+		}
+		terminal := s.terminals.get(record.TerminalID)
+		if terminal == nil {
+			continue
+		}
+		terminal.mu.Lock()
+		owner := terminal.sharedID
+		terminal.mu.Unlock()
+		if owner == "" || owner == record.ID {
+			continue
+		}
+		next := *record
+		next.TerminalID = ""
+		// Revision only: the history keeps its place in the list.
+		next.Revision++
+		if err := writePrivate(mobileRecordPath(s.profile, next.ID), &next); err != nil {
+			return err
+		}
+		*record = next
+		m.catalog[record.ID] = record.summary()
 	}
 	m.running = running
 	m.desktop = desktop
@@ -445,8 +532,44 @@ func (s *Server) discoverConversations(ctx context.Context, paths []string, reus
 	return nil
 }
 
+// inheritedSwitchPolicy is the switch_policy of the session this terminal
+// served before recordID. The same session, a missing record, or a policy
+// that was never set yields an empty result.
+func inheritedSwitchPolicy(terminal *terminalSession, sessions map[string]*mobileRecord, recordID string) string {
+	if terminal == nil {
+		return ""
+	}
+	terminal.mu.Lock()
+	previousID := terminal.sharedID
+	terminal.mu.Unlock()
+	if previousID == "" || previousID == recordID {
+		return ""
+	}
+	previous := sessions[previousID]
+	if previous == nil || !validSwitchPolicy(previous.SwitchPolicy) {
+		return ""
+	}
+	return previous.SwitchPolicy
+}
+
 func (s *Server) terminalConversationView(ctx context.Context, id string) (mobileSession, error) {
 	return s.readTerminalConversation(ctx, id, nil)
+}
+
+// A record's TerminalID is only a pointer; the terminal's sharedID names the
+// session it serves now. After one PTY moves on to another CLI session the
+// older record must not act on it, even before discovery has released it.
+func (s *Server) recordTerminal(record *mobileRecord) *terminalSession {
+	terminal := s.terminals.get(record.TerminalID)
+	if terminal == nil {
+		return nil
+	}
+	terminal.mu.Lock()
+	defer terminal.mu.Unlock()
+	if terminal.sharedID != record.ID {
+		return nil
+	}
+	return terminal
 }
 
 // A hand-started CLI may reuse the transcript after the managed job exits.
@@ -533,7 +656,7 @@ func (s *Server) readTerminalConversation(ctx context.Context, id string, observ
 	if !cliWorkspaceWithin(current.Workspace, root) {
 		return mobileSession{}, errors.New("终端的项目已变化，请重新读取会话列表")
 	}
-	if terminal := s.terminals.get(record.TerminalID); terminal != nil && current.Connection != "" && current.Workspace != "" {
+	if terminal := s.recordTerminal(record); terminal != nil && current.Connection != "" && current.Workspace != "" {
 		terminal.mu.Lock()
 		if terminal.connectionID == current.Connection {
 			terminal.conversationEnded = !current.Running
@@ -682,7 +805,12 @@ func (s *Server) terminalConversationAction(ctx context.Context, id string, inpu
 	return s.terminalConversationView(ctx, id)
 }
 
-func (s *Server) prepareTerminalConversation(workspace string, selection claudeSelection, existing string, autoHandoff *bool) (string, *mobileRecord, error) {
+// worktree is a validated Claude Code worktree name for a new conversation
+// only; an existing conversation keeps the worktree recorded at its creation.
+func (s *Server) prepareTerminalConversation(workspace string, selection claudeSelection, existing string, autoHandoff *bool, terminalID string, worktree string) (string, *mobileRecord, error) {
+	if worktree != "" && (existing != "" || !validTerminalWorktree(worktree)) {
+		return "", nil, errTerminalWorktreeKind
+	}
 	directories, err := s.projectAdditionalDirectories(workspace)
 	if err != nil {
 		return "", nil, err
@@ -720,7 +848,21 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if err != nil {
 		return "", nil, err
 	}
+	// Decide the directory before changing the record: a refused reopen
+	// leaves it exactly as it was.
+	probe := *record
+	if existing == "" {
+		probe.Worktree = worktree
+	}
+	directory, launchWorktree, err := terminalWorktreeLaunch(&probe, guestPath(workspace))
+	if err != nil {
+		return "", nil, err
+	}
+	if launchWorktree != "" && launcher != "claude" {
+		return "", nil, errTerminalWorktreeLauncher
+	}
 	record.Terminal, record.Account, record.Launcher = true, selection, launcher
+	record.Worktree = probe.Worktree
 	if record.SwitchPolicy == "" {
 		record.SwitchPolicy = list.Scheduling.SwitchPolicy
 		if existing == "" && autoHandoff != nil {
@@ -740,6 +882,7 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		record.Connection = record.Switch.ID
 	}
 	payload := map[string]any{"id": record.Connection, "session_id": record.CLIID, "prefix": prefix, "config": record.GuestConfig}
+	record.bindTerminalWorktree(payload)
 	if s.codexWindow() != "" && !isClientMountPath(workspace) {
 		payload["codex_enabled"] = true
 	}
@@ -755,19 +898,20 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		payload["switch_id"] = record.Switch.ID
 		payload["continue_after_switch"] = record.Switch.Continue
 	}
+	if launchWorktree != "" {
+		// A fresh launch only: the guest adds the literal pair
+		// ["--worktree", name]. Resume and handoff run in the recorded worktree.
+		payload["worktree"] = launchWorktree
+	}
 	data, _ := json.Marshal(payload)
 	record.CanSend = new(bool)
 	record.ConnectionNotice = ""
 	body := "exec " + cliChannelCommand("terminal", string(data))
-	directory := record.GuestWorkspace
-	if directory == "" {
-		directory = guestPath(workspace)
-	}
 	record.GuestWorkspace = directory
 	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
 		return "", nil, err
 	}
-	script := "cd " + shellescape.Quote(directory) + " && exec env TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 bash -lic " + shellescape.Quote(body)
+	script := terminalEnvironment(directory, terminalID) + "bash -lic " + shellescape.Quote(body)
 	return script, record, nil
 }
 
@@ -791,7 +935,7 @@ func (s *Server) stopTerminalConversation(ctx context.Context, view mobileSessio
 	if err != nil {
 		return view, err
 	}
-	terminal := s.terminals.get(record.TerminalID)
+	terminal := s.recordTerminal(record)
 	if terminal == nil {
 		return view, errors.New("请在电脑终端停止这次运行")
 	}

@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/sylvinus/agent-vm/internal/durable"
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 )
 
 // EnsurePrivateDir creates host-only storage and removes inherited access.

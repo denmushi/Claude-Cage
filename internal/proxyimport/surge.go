@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 // Surge keeps its profiles as INI-style .conf files. Its [Proxy] lines are
@@ -302,16 +304,17 @@ func surgeNode(name string, positional []string, params map[string]string) (node
 		if flow := params["flow"]; flow != "" {
 			node["flow"] = flow
 		}
-		if key := params["reality-public-key"]; key != "" {
-			node["tls"] = true
-			opts := map[string]any{"public-key": key}
-			if id := params["reality-short-id"]; id != "" {
-				opts["short-id"] = id
+		var mlkem []string
+		for _, field := range []string{"reality-" + managedproxy.RealityMLKEMOption, managedproxy.RealityMLKEMOption} {
+			if value, ok := params[field]; ok {
+				mlkem = append(mlkem, value)
 			}
-			node["reality-opts"] = opts
-			// Surge has no fingerprint option and its REALITY client sends a
-			// Chrome ClientHello; the core's default Go ClientHello fails here.
-			node["client-fingerprint"] = "chrome"
+		}
+		if key := params["reality-public-key"]; key != "" || len(mlkem) > 0 {
+			if err := managedproxy.SetRealityOptions(node, key, params["reality-short-id"], mlkem); err != nil {
+				return nil, err.Error(), false
+			}
+			node["tls"] = true
 			surgeTLS(node, params, "servername")
 		} else if surgeBool(params["tls"]) {
 			node["tls"] = true

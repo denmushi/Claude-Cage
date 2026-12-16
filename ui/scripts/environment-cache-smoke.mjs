@@ -4,11 +4,17 @@ import { createWorkbench } from "./workbench-fixture.mjs";
 
 for (const system of ["macos", "windows-11", "debian"]) {
   const calls = [];
+  const diskCalls = [];
   let moved = false;
   let failInventory = false;
   const fixture = await createWorkbench({ beforeNavigate: async (page, state) => {
     state.account.guest_system = state.status.guest_system = system;
     state.status.ready = state.status.vm_running = true;
+    await page.route("**/api/environment/disk-space", async route => {
+      const body = route.request().postDataJSON();
+      diskCalls.push(body);
+      return route.fulfill({json: body.action === "inspect" ? {total: 8e9,available:0,packages:2e9,plan_id:"disk-plan"} : {total:8e9,available:2e9,packages:0}});
+    });
     await page.route("**/api/environment/cache/**", async route => {
       const action = new URL(route.request().url()).pathname.split("/").at(-1);
       const input = route.request().postDataJSON();
@@ -41,9 +47,17 @@ for (const system of ["macos", "windows-11", "debian"]) {
     await page.getByRole("button", { name: "设置", exact: true }).click();
     await page.getByRole("navigation", { name: "设置分组" }).getByRole("button", { name: "环境与恢复", exact: true }).click();
     const panel = page.getByRole("region", { name: "环境清理" });
-    await panel.getByRole("button", { name: "只读盘点", exact: true }).waitFor();
     assert.equal(calls.length, 0, "Opening settings must not inspect or clean");
     await panel.getByRole("button", { name: "只读盘点", exact: true }).click();
+    await panel.getByText("客机磁盘空间不足",{exact:true}).waitFor();
+    await panel.getByRole("button",{name:"清理 APT 安装包缓存"}).click();
+    let diskDialog=page.getByRole("dialog",{name:"清理 APT 安装包缓存"});
+    await diskDialog.getByRole("button",{name:"取消"}).click();
+    assert.deepEqual(diskCalls,[{action:"inspect"}]);
+    await panel.getByRole("button",{name:"清理 APT 安装包缓存"}).click();
+    await diskDialog.getByRole("button",{name:"清理 APT 安装包缓存"}).click();
+    await panel.getByText("客机磁盘空间不足",{exact:true}).waitFor({state:"hidden"});
+    assert.deepEqual(diskCalls[1],{action:"clean-packages",plan_id:"disk-plan"});
     const cli = panel.getByRole("checkbox", { name: "Claude Code · 默认账户缓存", exact: true });
     await cli.waitFor();
     assert.equal(await cli.isChecked(), false);
@@ -71,6 +85,13 @@ for (const system of ["macos", "windows-11", "debian"]) {
     await panel.getByRole("alert").filter({ hasText: "请重新盘点" }).waitFor();
     assert.equal(await panel.getByRole("checkbox").count(), 0, "Failed inventory must not retain stale selections");
     assert.deepEqual(calls.map(call => call.action), ["inventory", "clean", "inventory", "restore", "inventory", "inventory"]);
+    fixture.state.status.ready = false;
+    await page.reload();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await page.getByRole("navigation", { name: "设置分组" }).getByRole("button", { name: "环境与恢复", exact: true }).click();
+    await panel.getByRole("button", { name: "查看客机磁盘用量", exact: true }).click();
+    await panel.getByText("客机磁盘空间不足", { exact: true }).waitFor();
+    assert.equal(calls.length, 6, "Offline inspection must not call cache inventory");
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ system, passed: true, actions: calls.map(call => call.action) }));
   } finally { await browser.close(); }

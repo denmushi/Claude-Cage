@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 func aboutClient(t *testing.T, handle func(*http.Request) (int, any)) *http.Client {

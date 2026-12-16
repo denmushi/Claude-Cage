@@ -12,9 +12,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cliconversation"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/cliconversation"
-	"github.com/sylvinus/agent-vm/internal/host"
 )
 
 const (
@@ -24,11 +24,14 @@ const (
 )
 
 type mobileSummary struct {
-	AccountID     string    `json:"account_id,omitempty"`
-	AccountLabel  string    `json:"account_label,omitempty"`
-	Generation    string    `json:"generation"`
-	ID            string    `json:"id"`
-	Workspace     string    `json:"workspace"`
+	AccountID    string `json:"account_id,omitempty"`
+	AccountLabel string `json:"account_label,omitempty"`
+	Generation   string `json:"generation"`
+	ID           string `json:"id"`
+	Workspace    string `json:"workspace"`
+	// Worktree is the Claude Code worktree name this session was started in.
+	// Its files stay in the project's .claude/worktrees/<name> directory.
+	Worktree      string    `json:"worktree,omitempty"`
 	Title         string    `json:"title"`
 	CustomTitle   string    `json:"custom_title,omitempty"`
 	Pinned        bool      `json:"pinned"`

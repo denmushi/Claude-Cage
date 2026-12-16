@@ -31,7 +31,7 @@ class ChannelTests(unittest.TestCase):
         environment = patch.dict(os.environ, self.env)
         environment.start()
         self.addCleanup(environment.stop)
-        self.root = self.home / ".local/share/cage/cli-channels"
+        self.root = self.home / ".local/share/workbench/cli-channels"
         root_patch = patch.object(channel, "ROOT", self.root)
         root_patch.start()
         self.addCleanup(root_patch.stop)
@@ -176,6 +176,72 @@ class ChannelTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertFalse((self.root.parent/"cli-account-switches"/switch_id/"history.jsonl").exists())
 
+    def test_account_switch_ignores_api_request_blob_snapshots(self):
+        tool_id = "toolu_01done"
+        tool = {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": "already completed"}}
+        blob_only = {"type": "tool_use", "id": "toolu_blob_only", "name": "Bash", "input": {"command": "blob-command-secret"}}
+        path = self.home / ".claude/projects/project" / (self.session + ".jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {"type": "api-request-blob", "hash": "user-first", "sessionId": self.session,
+             "message": {"role": "user", "content": "blob-user-secret"}},
+            {"type": "user", "cwd": self.project, "uuid": str(uuid.uuid4()),
+             "message": {"role": "user", "content": "perform task"}},
+            {"type": "assistant", "cwd": self.project, "uuid": str(uuid.uuid4()),
+             "message": {"role": "assistant", "content": [tool]}},
+            {"type": "api-request-blob", "hash": "before-result", "sessionId": self.session,
+             "message": {"role": "assistant", "content": [tool, {"type": "text", "text": "blob-before-secret"}]}},
+            {"type": "user", "cwd": self.project, "uuid": str(uuid.uuid4()),
+             "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": "done"}]}},
+            {"type": "api-request-blob", "hash": "after-result", "sessionId": self.session, "uuid": str(uuid.uuid4()),
+             "message": {"role": "assistant", "content": [tool, blob_only, {"type": "text", "text": "blob-after-secret"}]}},
+            {"type": "api-request-blob", "hash": "system", "sessionId": self.session,
+             "message": {"role": "system", "content": "blob-system-secret"}},
+            {"type": "assistant", "isSidechain": True, "cwd": self.project, "uuid": str(uuid.uuid4()),
+             "message": {"content": [{"type": "tool_use", "id": "side-tool", "name": "Bash", "input": {}}]}},
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        connection, switch_id, target = [str(uuid.uuid4()) for _ in range(3)]
+        request = {"cli_id": self.session, "config": str(self.home / ".claude"), "connection": connection,
+                   "workspace": self.project, "target_cli_id": target, "switch_id": switch_id}
+        channel.save(self.root / connection / "state.json",
+                     {"cli_id": self.session, "config": request["config"], "workspace": self.project, "busy": False})
+        completed = type("Result", (), {"returncode": 0, "stdout": "[]"})()
+        original = path.read_bytes()
+        with patch.object(channel, "active_sessions", return_value=[]), patch.object(channel.subprocess, "run", return_value=completed):
+            result = channel.prepare_account_switch(request)
+        self.assertEqual(Path(result["transcript"]).read_bytes(), original)
+        view = channel.view(self.home / ".claude", self.session)
+        self.assertEqual([turn["prompt"] for turn in view["turns"]], ["perform task"])
+        self.assertEqual(view["turns"][0]["text"], "")
+        self.assertEqual([(item["id"], item["status"]) for item in view["turns"][0]["tools"]], [(tool_id, "completed")])
+        self.assertEqual(view["title"], "perform task")
+        rendered = json.dumps(view)
+        for secret in ("blob-user-secret", "blob-before-secret", "blob-after-secret", "blob-system-secret", "blob-command-secret", "toolu_blob_only", "side-tool"):
+            self.assertNotIn(secret, rendered)
+        workspace, title = channel.history_summary(path)
+        self.assertEqual((workspace, title), (self.project, "perform task"))
+
+        # A tool_result that exists only inside a snapshot does not complete the tool.
+        open_session = str(uuid.uuid4())
+        open_path = self.home / ".claude/projects/project" / (open_session + ".jsonl")
+        open_rows = [
+            {"type": "assistant", "cwd": self.project, "uuid": str(uuid.uuid4()),
+             "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_open", "name": "Bash", "input": {}}]}},
+            {"type": "api-request-blob", "hash": "result-only", "sessionId": open_session,
+             "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_open", "content": "not a turn"}]}},
+        ]
+        open_path.write_text("".join(json.dumps(row) + "\n" for row in open_rows))
+        open_connection, open_switch, open_target = [str(uuid.uuid4()) for _ in range(3)]
+        open_request = {"cli_id": open_session, "config": request["config"], "connection": open_connection,
+                        "workspace": self.project, "target_cli_id": open_target, "switch_id": open_switch}
+        channel.save(self.root / open_connection / "state.json",
+                     {"cli_id": open_session, "config": request["config"], "workspace": self.project, "busy": False})
+        with patch.object(channel, "active_sessions", return_value=[]), patch.object(channel.subprocess, "run", return_value=completed):
+            with self.assertRaisesRegex(ValueError, "历史仍有结果未确认的工具，不能自动接续"):
+                channel.prepare_account_switch(open_request)
+        self.assertFalse((self.root.parent / "cli-account-switches" / open_switch / "history.jsonl").exists())
+
     def test_failure_hook_reports_kind_and_new_turn_clears_it(self):
         payload={"hook_event_name":"StopFailure","session_id":self.session,"error":"rate_limit","error_details":"private upstream diagnostic"}
         with patch.object(channel.sys,"stdin",io.StringIO(json.dumps(payload))):channel.hook(self.session)
@@ -223,6 +289,59 @@ class ChannelTests(unittest.TestCase):
         self.assertNotIn("cage", json.dumps(settings).lower())
         self.assertFalse(any(key.upper().startswith("CAGE_") for key in execute.call_args.args[2]))
 
+    def test_truncated_guest_cli_explains_reinstall_and_keeps_history(self):
+        tool = self.home / "claude"
+        tool.write_text('#!/bin/sh\necho "error: claude is truncated. Part of its embedded program is missing." >&2\nexit 1\n')
+        tool.chmod(0o700)
+        self.history(self.session, self.project, [{"type": "user", "message": {"content": "still readable"}}])
+        (self.home / ".claude/sessions").mkdir(parents=True)
+        with patch.dict(os.environ, {"PATH": str(self.home)}), patch.object(sys, "platform", "linux"):
+            with self.assertRaises(channel.ClaudeMissing):
+                channel.discover({"accounts": ["default"], "workspaces": [self.project]})
+            item = channel.view(self.home / ".claude", self.session)
+            self.assertEqual([turn["prompt"] for turn in item["turns"]], ["still readable"])
+            tool.write_text("#!/bin/sh\necho 'other CLI error' >&2\nexit 1\n")
+            with self.assertRaisesRegex(ValueError, "无法检查原会话"):
+                channel.running_sessions()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "missing CLI diagnostics are specific to the Linux guest")
+    def test_missing_cli_is_explained_and_saved_history_stays_readable(self):
+        empty = self.home / "no-tools"
+        empty.mkdir()
+        self.history(self.session, self.project, [{"type": "user", "message": {"content": "kept across the update"}}])
+        (self.home / ".claude/sessions").mkdir(parents=True)
+        with patch.dict(os.environ, {"PATH": str(empty)}), patch.dict(channel.client_runtime(), {"claude_installing": lambda: False}):
+            with self.assertRaises(channel.ClaudeMissing) as raised:
+                channel.running_sessions(str(self.home / ".claude"))
+            self.assertEqual(str(raised.exception), channel.CLAUDE_MISSING_MESSAGE)
+            # Discovery and opening surface it; the controller maps the exit.
+            with self.assertRaises(channel.ClaudeMissing):
+                channel.discover({"accounts": ["default"], "workspaces": [self.project]})
+            # A new terminal says the same instead of a bare "No such file".
+            with patch.object(channel, "migrate_cage_policy"), self.assertRaises(channel.ClaudeMissing):
+                channel.launch({"id": str(uuid.uuid4()), "prefix": ["claude"]})
+            # The saved transcript stays readable without the CLI.
+            item = channel.view(self.home / ".claude", self.session)
+            self.assertEqual([turn["prompt"] for turn in item["turns"]], ["kept across the update"])
+            self.assertFalse(item["running"])
+        # While the installer holds its lock the existing notice still applies.
+        with patch.dict(os.environ, {"PATH": str(empty)}), patch.dict(channel.client_runtime(), {"claude_installing": lambda: True}):
+            with self.assertRaises(SystemExit) as installing:
+                channel.running_sessions(str(self.home / ".claude"))
+            self.assertEqual(installing.exception.code, 76)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "missing CLI diagnostics are specific to the Linux guest")
+    def test_missing_cli_exit_status_reaches_the_controller(self):
+        empty = self.home / "no-tools"
+        empty.mkdir()
+        request = {"accounts": ["default"], "workspaces": [self.project]}
+        self.history(self.session, self.project, [{"type": "user", "message": {"content": "kept"}}])
+        result = subprocess.run([sys.executable, "-I", str(source), "discover", json.dumps(request)],
+                                env={**self.env, "PATH": str(empty)}, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, channel.CLAUDE_MISSING_EXIT, result.stderr)
+        self.assertIn(channel.CLAUDE_MISSING_MESSAGE, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_launch_adds_bound_directories_as_literal_arguments(self):
         directory = self.home / "backend ' $literal"
         directory.mkdir()
@@ -236,6 +355,207 @@ class ChannelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "项目文件夹未连接"):
                 channel.launch({"id": str(uuid.uuid4()), "prefix": ["claude"], "additional_directories": [str(directory / "missing")]})
             execute.assert_not_called()
+
+    def enter_repository(self, git=True):
+        repository = Path(self.project)
+        repository.mkdir(exist_ok=True)
+        if git:
+            subprocess.run(["git", "init", "--quiet", str(repository)], check=True)
+        previous = os.getcwd()
+        os.chdir(repository)
+        self.addCleanup(os.chdir, previous)
+        return repository
+
+    def test_launch_adds_worktree_pair_only_for_a_fresh_git_root_launch(self):
+        repository = self.enter_repository()
+        connection = str(uuid.uuid4())
+        with patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute:
+            channel.launch({"id": connection, "session_id": self.session, "prefix": ["claude"], "worktree": "feature-a"})
+        args = execute.call_args.args[1]
+        self.assertEqual(args.count("--worktree"), 1)
+        self.assertEqual(args[args.index("--worktree") + 1], "feature-a")
+        self.assertEqual(args[args.index("--session-id") + 1], self.session)
+        self.assertNotIn("--resume", args)
+        # The CLI starts from the base tree; its SessionStart hook moves the record.
+        self.assertEqual(channel.read_json(self.root / connection / "state.json")["workspace"], str(repository))
+        # Ordinary and resumed launches are unchanged.
+        with patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute:
+            channel.launch({"id": str(uuid.uuid4()), "prefix": ["claude"]})
+        self.assertNotIn("--worktree", execute.call_args.args[1])
+        with patch.object(channel, "migrate_cage_policy"), patch.object(channel, "active_session", return_value=False), \
+                patch.object(channel.os, "execvpe") as execute:
+            channel.launch({"id": str(uuid.uuid4()), "resume": self.session, "prefix": ["claude"]})
+        self.assertNotIn("--worktree", execute.call_args.args[1])
+        self.assertEqual(execute.call_args.args[1][execute.call_args.args[1].index("--resume") + 1], self.session)
+
+    def test_launch_refuses_unsafe_worktree_requests_without_starting(self):
+        repository = self.enter_repository()
+        (repository / ".claude/worktrees/taken").mkdir(parents=True)
+        requests = [{"worktree": name} for name in (
+            "", "-x", "--help", "#12", "12", "https://github.com/o/r/pull/1", "a/b", "../x", "..", "a.b",
+            "a b", "a;b", "$(id)", "`id`", "x" * 65, 7, ["feature"])]
+        requests += [
+            {"worktree": "feature-a", "resume": self.session},
+            {"worktree": "feature-a", "resume_transcript": "/tmp/history.jsonl", "switch_id": str(uuid.uuid4())},
+            {"worktree": "feature-a", "prefix": ["ccs", "work"]},
+            {"worktree": "taken"},
+        ]
+        for extra in requests:
+            connection = str(uuid.uuid4())
+            request = {"id": connection, "prefix": ["claude"], **extra}
+            with self.subTest(extra=extra), patch.object(channel, "migrate_cage_policy"), \
+                    patch.object(channel, "active_session", return_value=False), patch.object(channel.os, "execvpe") as execute:
+                with self.assertRaises(ValueError):
+                    channel.launch(request)
+                execute.assert_not_called()
+                self.assertFalse((self.root / connection).exists())
+
+    def test_launch_refuses_worktree_outside_a_main_git_root(self):
+        repository = self.enter_repository(git=False)
+        for marker in (None, "file"):
+            if marker == "file":
+                (repository / ".git").write_text("gitdir: /elsewhere\n")
+            with patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute:
+                with self.assertRaisesRegex(ValueError, "Git 仓库根目录"):
+                    channel.launch({"id": str(uuid.uuid4()), "prefix": ["claude"], "worktree": "feature-a"})
+                execute.assert_not_called()
+
+    def test_worktree_preserves_branch_when_previous_directory_is_gone(self):
+        repository = self.enter_repository()
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--quiet", "--allow-empty", "-m", "Original work"], cwd=repository, check=True)
+        subprocess.run(["git", "branch", "worktree-archived"], cwd=repository, check=True)
+        with self.assertRaisesRegex(ValueError, "同名独立工作树分支已存在"):
+            channel.worktree_arguments({"prefix": ["claude"], "worktree": "archived"})
+        self.assertEqual(channel.worktree_arguments({"prefix": ["claude"], "worktree": "fresh"}), ["--worktree", "fresh"])
+
+    @unittest.skipIf(os.name == "nt", "fixture uses POSIX symbolic links")
+    def test_worktree_requires_parent_inside_the_project_without_redirect(self):
+        repository = self.enter_repository()
+        elsewhere = self.home / "different"
+        elsewhere.mkdir()
+        (repository / ".claude").symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "通过链接指向其他位置"):
+            channel.worktree_arguments({"prefix": ["claude"], "worktree": "feature-a"})
+
+    def enter_linked_worktree(self):
+        repository = self.enter_repository()
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--quiet", "--allow-empty", "-m", "Original work"], check=True)
+        tree = repository / ".claude/worktrees/cage-0123abcd"
+        subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(tree)], check=True)
+        (tree / "src").mkdir()
+        return repository, tree
+
+    @unittest.skipIf(os.name == "nt", "the managed terminal runs in the POSIX guest")
+    def test_real_worktree_resume_and_switch_reject_replacements_before_launch(self):
+        repository, tree = self.enter_linked_worktree()
+        sibling = tree.with_name("other")
+        subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(sibling)], check=True)
+        binary = self.home / "bin/claude"
+        binary.parent.mkdir()
+        binary.write_text("#!/bin/sh\nif [ \"$1\" = agents ]; then echo '[]'; exit; fi\npwd -P > cli-started\n")
+        binary.chmod(0o700)
+        env = {**self.env, "PATH": str(binary.parent) + os.pathsep + os.environ["PATH"]}
+        switch_id = str(uuid.uuid4())
+        history = self.root.parent / "cli-account-switches" / switch_id / "history.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text("{}\n")
+        for mode in ("resume", "switch"):
+            def launch(directory, allowed):
+                request = {"id": str(uuid.uuid4()), "prefix": ["claude"], "worktree_root": str(tree)}
+                if mode == "resume":
+                    request["resume"] = self.session
+                else:
+                    request.update(resume_transcript=str(history), switch_id=switch_id)
+                result = subprocess.run([sys.executable, "-I", str(source), "launch", json.dumps(request)],
+                                        cwd=directory, env=env, capture_output=True, text=True, timeout=10)
+                marker = directory / "cli-started"
+                if allowed:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(marker.read_text().strip(), str(directory))
+                    marker.unlink()
+                else:
+                    self.assertFalse(marker.exists(), f"{mode} started in {directory.resolve()}")
+                    self.assertIn("工作树", result.stderr)
+                    self.assertFalse((self.root / request["id"] / "state.json").exists())
+            with self.subTest(mode=mode):
+                launch(tree / "src", True)
+                marker = tree / ".git"
+                saved = marker.read_bytes()
+                marker.write_bytes((sibling / ".git").read_bytes())
+                try:
+                    launch(tree, False)
+                finally:
+                    marker.write_bytes(saved)
+                original = tree.with_name("parked")
+                tree.rename(original)
+                tree.symlink_to(repository, target_is_directory=True)
+                try:
+                    launch(tree, False)
+                finally:
+                    tree.unlink()
+                    original.rename(tree)
+                self.assertFalse((repository / "cli-started").exists())
+                # A new repository at the recorded path is not this project's linked worktree.
+                tree.rename(original)
+                subprocess.run(["git", "init", "--quiet", str(tree)], check=True)
+                try:
+                    launch(tree, False)
+                finally:
+                    tree.rename(tree.with_name("unrelated-" + mode))
+                    original.rename(tree)
+                self.assertEqual(history.read_text(), "{}\n")
+
+    def test_switch_from_worktree_subdirectory_keeps_history_in_the_same_tree(self):
+        _, tree = self.enter_linked_worktree()
+        state = {"cli_id": self.session, "config": str(self.home / ".claude"), "workspace": str(tree / "src")}
+        connection = str(uuid.uuid4())
+        request = {**state, "worktree_root": str(tree), "connection": connection,
+                   "target_cli_id": str(uuid.uuid4())}
+        live = [{"pid": 4242, "sessionId": self.session, "cwd": str(tree), "status": "idle", "kind": "interactive"}]
+        for cwd in (str(tree), str(tree / ".." / "other")):
+            path = self.history(self.session, cwd, [{"type": "user", "message": {"content": "start"}},
+                                {"type": "assistant", "cwd": str(tree / "src"), "message": {"content": "done"}}])
+            request["switch_id"] = str(uuid.uuid4())
+            channel.save(self.root / connection / "state.json", state)
+            with self.subTest(cwd=cwd), patch.object(channel, "running_sessions", return_value=live if cwd == str(tree) else []), \
+                    patch.object(channel, "terminate_cli") as terminate:
+                if cwd == str(tree):
+                    result = channel.prepare_account_switch(request)
+                    terminate.assert_called_once_with(4242)
+                    self.assertEqual(Path(result["transcript"]).read_bytes(), path.read_bytes())
+                else:
+                    with self.assertRaisesRegex(ValueError, "历史项目"):
+                        channel.prepare_account_switch(request)
+
+    def test_handoff_refuses_unregistered_worktree_before_stopping_source(self):
+        repository = self.enter_repository()
+        tree = repository / ".claude/worktrees/feature"
+        tree.mkdir(parents=True)
+        config = str(self.home / ".claude")
+        connection = str(uuid.uuid4())
+        state = {"cli_id": self.session, "config": config, "workspace": str(tree)}
+        channel.save(self.root / connection / "state.json", state)
+        request = {**state, "worktree_root": str(tree), "connection": connection,
+                   "target_cli_id": str(uuid.uuid4()), "switch_id": str(uuid.uuid4())}
+        live = [{"pid": 4242, "sessionId": self.session, "cwd": str(tree), "status": "idle", "kind": "interactive"}]
+        with patch.object(channel, "running_sessions", return_value=live), patch.object(channel, "live", return_value=False), \
+                patch.object(channel, "terminate_cli") as terminate:
+            for action in (channel.handoff_session, channel.prepare_account_switch):
+                with self.subTest(action=action.__name__), self.assertRaisesRegex(ValueError, "工作树"):
+                    action(request)
+            terminate.assert_not_called()
+        self.assertEqual(channel.read_json(self.root / connection / "state.json"), state)
+
+    def test_session_start_records_the_worktree_directory(self):
+        connection = str(uuid.uuid4())
+        tree = self.project + "/.claude/worktrees/feature-a"
+        channel.save(self.root / connection / "state.json", {"cli_id": self.session, "workspace": self.project})
+        payload = {"hook_event_name": "SessionStart", "session_id": self.session, "cwd": tree}
+        with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(payload))):
+            channel.hook(connection)
+        self.assertEqual(channel.read_json(self.root / connection / "state.json")["workspace"], tree)
 
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
     def test_bound_directory_reaches_isolated_child_and_host_write(self):
@@ -432,6 +752,20 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(calls.call_count, 3)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX job control")
+    def test_a_process_check_that_times_out_does_not_end_the_session(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        slow = subprocess.TimeoutExpired(["ps"], 2)
+        with patch.object(channel.sys, "platform", "darwin"), patch.object(channel.os, "name", "posix"), \
+                patch.object(channel.subprocess, "check_output", side_effect=slow):
+            self.assertEqual(channel.process_status(child.pid), "running")
+            self.assertTrue(channel.live(child.pid))
+        gone = subprocess.CalledProcessError(1, ["ps"])
+        with patch.object(channel.sys, "platform", "darwin"), patch.object(channel.os, "name", "posix"), \
+                patch.object(channel.subprocess, "check_output", side_effect=gone):
+            self.assertEqual(channel.process_status(child.pid), "exited")
+
     def test_paused_terminal_owns_session_without_channel_input_or_handoff(self):
         config = self.home / ".claude"
         self.history(self.session, self.project, [{"type": "user", "message": {"content": "retain history"}}])
@@ -494,9 +828,11 @@ class ChannelTests(unittest.TestCase):
         channel.save(path, {"cli_id": self.session, "config": str(config), "workspace": self.project,
                             "pid": child.pid, "pid_birth": channel.process_birth(child.pid),
                             "sent": [{"id": row_id, "text": "delivered"}]})
+        # A view that waited for the held lock would never return; the limit
+        # only has to outlast a slow interpreter start on a loaded runner.
         read = subprocess.run([sys.executable, "-I", str(source), "view", "-"],
                               input=json.dumps({"cli_id": self.session, "connection": connection, "config": str(config)}),
-                              text=True, env=self.env, capture_output=True, check=True, timeout=3)
+                              text=True, env=self.env, capture_output=True, check=True, timeout=15)
         view = json.loads(read.stdout)
         self.assertTrue(view["paused"])
         self.assertEqual([turn["prompt"] for turn in view["turns"]], ["delivered"])
@@ -528,8 +864,17 @@ class ChannelTests(unittest.TestCase):
             self.assertTrue(registry.called)
         channel.save(path, state)
         with patch.object(channel, "running_sessions", return_value=[{"sessionId": self.session, "pid": child.pid}]):
-            self.assertTrue(channel.view(config, self.session)["paused"])
-            self.assertTrue(channel.active_session_state(self.session, str(config))["paused"])
+            # waitpid has already reported the stop. On a busy macOS runner,
+            # ps can still answer late or time out once and look like "running".
+            deadline = time.monotonic() + 6
+            observed = None
+            while True:
+                observed = channel.process_status(child.pid)
+                paused = channel.view(config, self.session)["paused"] and channel.active_session_state(self.session, str(config))["paused"]
+                if paused or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+            self.assertTrue(paused, f"stopped pid {child.pid} last process status {observed}")
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX job control")
     def test_paused_manually_reopened_session_blocks_handoff_and_switch(self):
@@ -633,6 +978,56 @@ class ChannelTests(unittest.TestCase):
         changed("another connection for the session")
         path.unlink()
         changed("a removed transcript")
+
+    def test_discovery_while_last_character_is_being_written(self):
+        path = self.history(self.session, self.project, [{"type": "system"}])
+        other = str(uuid.uuid4())
+        self.history(other, self.project, [{"type": "user", "message": {"content": "second"}}])
+        last = ('{"type":"user","uuid":"' + str(uuid.uuid4()) + '","message":{"content":"更新"}}\n').encode()
+        split = last.index("新".encode()) + 1
+        with path.open("ab") as stream:
+            stream.write(last[:split])
+        before = path.read_bytes()
+        request = {"accounts": ["default"], "workspaces": {self.project: self.project}}
+        with patch.object(channel, "running_sessions", return_value=[]):
+            rows = {r["cli_id"]: r["title"] for r in channel.discover(request)}
+            self.assertEqual(rows, {self.session: "Claude Code", other: "second"})
+            self.assertEqual(channel.view(self.home / ".claude", self.session)["turns"], [])
+            # A best-effort display read must not relax deletion checks.
+            with self.assertRaises(channel.PurgeNotStarted):
+                channel.purge_session({"cli_id": self.session, "account": "default", "workspace": self.project})
+            self.assertEqual(path.read_bytes(), before)
+            with path.open("ab") as stream:
+                stream.write(last[split:])
+            rows = {r["cli_id"]: r["title"] for r in channel.discover({**request, "fresh": True})}
+            self.assertEqual(rows[self.session], "更新")
+            self.assertEqual(channel.view(self.home / ".claude", self.session)["turns"][0]["prompt"], "更新")
+
+    def test_invalid_utf8_between_turns_cannot_move_a_reply_to_an_earlier_turn(self):
+        path = self.history(self.session, self.project, [
+            {"type": "user", "message": {"content": "first"}},
+            {"type": "assistant", "message": {"content": "reply one"}},
+            {"type": "user", "message": {"content": "second"}},
+            {"type": "assistant", "message": {"content": "reply two"}},
+        ])
+        path.write_bytes(path.read_bytes().replace(b"second", b"\xe6"))
+        with self.assertRaises(UnicodeDecodeError):
+            channel.view(self.home / ".claude", self.session)
+
+    def test_purge_checks_an_incomplete_tail_even_after_finding_the_title(self):
+        path = self.history(self.session, self.project, [{"type": "user", "message": {"content": "first"}}])
+        with path.open("ab") as stream:
+            stream.write(('{"type":"system","data":"' + "中" * 25000 + '"}\n').encode())
+            stream.write(b'{"cwd":"/other","type":"user","message":{"content":"\xe6')
+        before = path.read_bytes()
+        request = {"cli_id": self.session, "account": "default", "workspace": self.project}
+        with patch.object(channel, "active_session", return_value=False):
+            with self.assertRaises(channel.PurgeNotStarted):
+                channel.purge_session(request)
+            self.assertEqual(path.read_bytes(), before)
+            # The 64 KiB sample itself can begin in the middle of a valid character.
+            path.write_bytes(before[:before.rindex(b"\n")+1])
+            self.assertTrue(channel.purge_session(request)["ok"])
 
     def test_discovery_summary_cache_follows_transcript_changes(self):
         path = self.history(self.session, self.project, [{"type":"user", "message":{"content":"first title"}}])
@@ -747,6 +1142,24 @@ class ChannelTests(unittest.TestCase):
         self.assertTrue(other.exists())
         self.assertEqual(project_file.read_text(), "project content")
 
+    def test_purge_finishes_terminal_session_that_never_wrote_history(self):
+        # Claude Code writes <id>.jsonl only after the first turn. A terminal
+        # opened and closed without a conversation leaves only its channel.
+        config = channel.config_directory("default").resolve()
+        (config / "projects").mkdir(parents=True)
+        state = self.root / str(uuid.uuid4()) / "state.json"
+        channel.save(state, {"cli_id": self.session, "config": str(config), "workspace": self.project, "closed": True})
+        request = {"cli_id": self.session, "account": "default", "workspace": self.project, "expect_history": True}
+        other = self.home / "other-config"
+        (other / "projects").mkdir(parents=True)
+        with patch.object(channel, "active_session", return_value=False):
+            # The channel proves only its own config; another one still fails.
+            with self.assertRaisesRegex(ValueError, "未找到原始会话"):
+                channel.purge_session({**request, "config": str(other)})
+            self.assertEqual(channel.purge_session(request), {"ok": True})
+            self.assertEqual(channel.purge_session(request), {"ok": True})
+        self.assertFalse(state.parent.exists())
+
     def test_only_cage_default_policy_is_migrated(self):
         policy = self.home / "managed-settings.json"
         original = {"permissions": {"defaultMode": "bypassPermissions"}, "tui": "fullscreen"}
@@ -759,7 +1172,7 @@ class ChannelTests(unittest.TestCase):
         with patch.object(channel, "Path", path), patch.object(channel.sys, "platform", "linux"), patch.object(channel.subprocess, "run", side_effect=migrate) as run:
             self.assertTrue(channel.migrate_cage_policy())
             self.assertTrue(json.loads(policy.read_text())["channelsEnabled"])
-            backup = policy.with_name("managed-settings.json.cage-before-channels")
+            backup = policy.with_name("managed-settings.json.before-channels")
             self.assertEqual(json.loads(backup.read_text()), original)
             blocked = {**original, "channelsEnabled": False}
             policy.write_text(json.dumps(blocked))
@@ -789,6 +1202,109 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(view["turns"][1]["prompt"], "phone question")
         self.assertEqual(view["turns"][1]["text"], "phone answer")
         self.assertNotIn("private tool output", json.dumps(view))
+
+    @unittest.skipUnless(os.name == "posix", "guest relocation runs on POSIX")
+    def test_discover_keeps_active_account_terminal_after_relocation(self):
+        account = "a" * 24
+        former = self.home / ".local/share/cage"
+        config = former / "claude-accounts" / account / "config"
+        history = config / "projects/project" / (self.session + ".jsonl")
+        history.parent.mkdir(parents=True)
+        history.write_text(json.dumps({"cwd": self.project, "uuid": self.session, "type": "user",
+                                       "message": {"content": "existing history"}}) + "\n")
+        connection = str(uuid.uuid4())
+        state = former / "cli-channels" / connection / "state.json"
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps({"cli_id": self.session, "workspace": self.project, "config": str(config),
+                                     "pid": os.getpid(), "pid_birth": channel.process_birth(os.getpid())}))
+        relocation = source.parents[1] / "cage/data-relocate.py"
+        subprocess.run([sys.executable, "-I", str(relocation), str(self.home), "test"],
+                       check=True, capture_output=True, env=self.env)
+
+        with patch.object(channel, "running_sessions", return_value=[{"sessionId": self.session, "pid": os.getpid()}]):
+            rows = channel.discover({"accounts": [account], "workspaces": [self.project], "fresh": True})
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["cli_id"], self.session)
+            self.assertEqual(rows[0]["connection"], connection)
+            self.assertTrue(rows[0]["running"])
+            self.assertFalse(rows[0]["external_running"])
+            view = channel.view(channel.config_directory(account), self.session)
+            self.assertEqual(view["connection"], connection)
+            self.assertEqual([turn["prompt"] for turn in view["turns"]], ["existing history"])
+
+    @unittest.skipUnless(os.name == "posix", "guest relocation runs on POSIX")
+    def test_recovered_history_reads_appends_through_both_paths(self):
+        account = "a" * 24
+        share = self.home / ".local/share"
+        share.mkdir(parents=True)
+        moved = self.home / "other-volume"
+        moved.mkdir()
+        current = share / "workbench"
+        current.symlink_to(moved)
+        former = share / "cage"
+        former.symlink_to("workbench")
+        relative = Path("claude-accounts", account, "config")
+        name = Path("projects/project", self.session + ".jsonl")
+        recovery = share / "workbench.recovered-fixture"
+        recovery.mkdir(mode=0o700)
+        backing = recovery / "cage" / relative / name
+        backing.parent.mkdir(parents=True)
+        normal = current / relative / name
+        normal.parent.mkdir(parents=True)
+        normal.symlink_to(backing)
+        unrelated = str(uuid.uuid4())
+        (normal.parent / (unrelated + ".jsonl")).symlink_to(backing)
+
+        def append(writer, content):
+            row = {"cwd": self.project, "uuid": str(uuid.uuid4()), "type": "user", "message": {"content": content}}
+            writer.write(json.dumps(row) + "\n")
+            writer.flush()
+
+        with backing.open("a", encoding="utf-8") as writer, patch.object(channel, "running_sessions", return_value=[]):
+            append(writer, "first prompt")
+            config = current / relative
+            request = {"accounts": [account], "workspaces": [self.project]}
+            first = channel.discover(request)
+            self.assertEqual([row["cli_id"] for row in first], [self.session])
+            token = channel.view_token(config, self.session)
+
+            append(writer, "old terminal appended this")
+            self.assertNotEqual(channel.view_token(config, self.session), token)
+            self.assertEqual([row["cli_id"] for row in channel.discover(request)], [self.session])
+            self.assertEqual(channel.view(config, unrelated)["turns"], [])
+            for root in (former, current, moved):
+                self.assertEqual([row["prompt"] for row in channel.view(root / relative, self.session)["turns"]],
+                                 ["first prompt", "old terminal appended this"])
+
+        subpath = name.parent / self.session / "subagents"
+        children = config / subpath
+        children.mkdir(parents=True)
+        stored = recovery / "cage" / relative / subpath
+        stored.mkdir(parents=True)
+        for filename in ("agent-linked.jsonl", "agent-hardlinked.jsonl", "agent-conflict.jsonl"):
+            (stored / filename).write_text(filename)
+        (children / "agent-linked.jsonl").symlink_to(stored / "agent-linked.jsonl")
+        os.link(stored / "agent-hardlinked.jsonl", children / "agent-hardlinked.jsonl")
+        (children / "agent-conflict.jsonl").write_text("different current data")
+        (children / "agent-foreign.jsonl").symlink_to(stored / "agent-conflict.jsonl")
+
+        purge = {"cli_id": self.session, "config": str(config), "workspace": self.project, "expect_history": True}
+        unlink = Path.unlink
+        def interrupted(path, *args, **kwargs):
+            if path == normal.parent.resolve() / normal.name:
+                raise OSError("interrupted before removing alias")
+            return unlink(path, *args, **kwargs)
+        with patch.object(channel, "active_session", return_value=False):
+            with patch.object(Path, "unlink", interrupted), self.assertRaisesRegex(OSError, "interrupted"):
+                channel.purge_session(purge)
+            self.assertFalse(backing.exists())
+            self.assertTrue(normal.is_symlink())
+            self.assertEqual(channel.purge_session(purge), {"ok": True})
+            self.assertEqual(channel.purge_session(purge), {"ok": True})
+        self.assertFalse(os.path.lexists(normal))
+        self.assertFalse((stored / "agent-linked.jsonl").exists())
+        self.assertFalse((stored / "agent-hardlinked.jsonl").exists())
+        self.assertEqual((stored / "agent-conflict.jsonl").read_text(), "agent-conflict.jsonl")
 
     def test_history_pairs_tool_only_rows_and_keeps_task_notice(self):
         self.history(self.session, self.project, [
@@ -870,7 +1386,7 @@ class ChannelTests(unittest.TestCase):
         utf8_path = self.root / "utf8.json"
         channel.save(utf8_path, {"title": "中文会话🚀"})
         self.assertEqual(channel.read_json(utf8_path)["title"], "中文会话🚀")
-        fake_account = self.home / "cage-claude-account"
+        fake_account = self.home / "claude-account"
         fake_account.write_text(
             "def profile(name): return name\n"
             "def has_status_line(base): return False\n"
@@ -882,10 +1398,48 @@ class ChannelTests(unittest.TestCase):
         with patch.object(channel, "migrate_cage_policy"), patch.object(channel, "active_session", return_value=False), \
                 patch.object(channel.os, "execvpe") as execute:
             channel.launch({"id": connection, "session_id": self.session,
-                            "prefix": ["env", "CAGE_CLAUDE_SUBJECT=" + "a" * 64, str(fake_account), "run", account_id]})
+                            "prefix": ["env", "ACCOUNT_SUBJECT=" + "a" * 64, str(fake_account), "run", account_id]})
         self.assertTrue(execute.called)
         settings = channel.read_json(self.root / connection / "settings.json")
         self.assertEqual(settings["statusLine"]["padding"], 2)
+
+    def test_clear_reuses_terminal_without_resuming_previous_account_history(self):
+        connection, fresh = str(uuid.uuid4()), str(uuid.uuid4())
+        config = self.home / ".claude"
+        old = self.history(self.session, self.project, [{"type": "user", "message": {"content": "original task"}}])
+        original = old.read_bytes()
+        frozen = self.root.parent / "cli-account-switches" / connection / "history.jsonl"
+        frozen.parent.mkdir(parents=True)
+        frozen.write_bytes(original)
+        with channel.state_file(connection) as state:
+            state.update(cli_id=self.session, config=str(config), workspace=self.project,
+                         channel_pid=os.getpid(), pid=os.getpid(), account_resume=True,
+                         resume_task=True, resume_transcript=str(frozen))
+        def fire(event, session_id, **extra):
+            payload = {"hook_event_name": event, "session_id": session_id, "cwd": self.project, **extra}
+            with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(payload))):
+                channel.hook(connection)
+        fire("SessionStart", self.session, source="compact")
+        prior = channel.view(config, self.session)
+        self.assertTrue(prior["resume_pending"])
+        self.assertEqual(prior["turns"][0]["prompt"], "original task")
+        fire("StopFailure", self.session, error="rate_limit")
+        fire("SessionEnd", self.session, reason="clear")
+        fire("SessionStart", fresh, source="clear")
+        view = channel.view(config, fresh)
+        self.assertEqual(view["connection"], connection)
+        self.assertTrue(view["running"])
+        self.assertEqual(view["turns"], [])
+        self.assertEqual(view["account_failure"], "")
+        self.assertFalse(view["resume_pending"])
+        self.assertTrue(view["can_send"])
+        self.assertEqual(frozen.read_bytes(), original)
+        self.assertEqual(old.read_bytes(), original)
+        self.assertEqual(channel.view(config, self.session)["turns"][0]["prompt"], "original task")
+        # A delayed end notification for the old session cannot take the PTY back.
+        fire("UserPromptSubmit", fresh)
+        fire("SessionEnd", self.session, reason="clear")
+        self.assertTrue(channel.view(config, fresh)["active"])
 
     def test_turn_completion_state_deduplicates_and_suppresses_failures(self):
         connection = str(uuid.uuid4())
@@ -998,7 +1552,8 @@ class ChannelTests(unittest.TestCase):
                 channel.save(self.root / old / "state.json", {"cli_id": self.session, "turn_done": 4, "updated_at": now - 600,
                                                              "approvals": [{"id": "a-old"}]})
                 watcher = self.watcher({"connections": [active, old, late], "heartbeat": 30, "inotify": inotify})
-                first = self.read_event(watcher)
+                # The first event also waits for the guest Python interpreter to start.
+                first = self.read_event(watcher, timeout=15)
                 self.assertEqual(first["id"], f"{active}:turn:1")
                 self.assertEqual(first["event"], "turn_completed")
                 channel.save(self.root / active / "state.json", {"cli_id": self.session, "turn_done": 2, "updated_at": time.time()})

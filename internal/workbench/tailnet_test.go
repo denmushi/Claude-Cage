@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
 )
 
 func TestTailnetAuthorizationURL(t *testing.T) {
@@ -57,6 +57,8 @@ func TestTailnetActionsGoToThePlugin(t *testing.T) {
 			return nil, &hostbridge.RefusedError{Reason: errors.New("no")}
 		case "disconnect":
 			result.Content = []mcp.Content{&mcp.TextContent{Text: `{"installed":true,"backend":"NeedsLogin","auth_url":"https://evil.test/a/x"}`}}
+		case "acknowledge_rename":
+			result.Content = []mcp.Content{&mcp.TextContent{Text: `{"installed":true,"backend":"Stopped"}`}}
 		default:
 			result.Content = []mcp.Content{&mcp.TextContent{Text: `{"installed":true,"backend":"NeedsLogin","auth_url":"https://login.tailscale.com/a/test"}`}}
 		}
@@ -77,7 +79,10 @@ func TestTailnetActionsGoToThePlugin(t *testing.T) {
 	if w := request(s, "POST", "/api/tailscale/disconnect", s.origin, "{}", true); w.Code != 502 {
 		t.Fatalf("a sign-in address from elsewhere was passed on: %d %s", w.Code, w.Body.String())
 	}
-	want := []string{`connect {"control_url":""}`, `add_key {"key":"invalid"}`, `open_service {"host":"100.88.2.4","port":8080}`, `logout {}`, `disconnect {}`}
+	if w := request(s, "POST", "/api/tailscale/acknowledge-rename", s.origin, "{}", true); w.Code != 200 || strings.Contains(w.Body.String(), "renamed_from") {
+		t.Fatalf("acknowledge rename: %d %s", w.Code, w.Body.String())
+	}
+	want := []string{`connect {"control_url":""}`, `add_key {"key":"invalid"}`, `open_service {"host":"100.88.2.4","port":8080}`, `logout {}`, `disconnect {}`, `acknowledge_rename {}`}
 	if strings.Join(called, "|") != strings.Join(want, "|") {
 		t.Fatalf("called %v", called)
 	}

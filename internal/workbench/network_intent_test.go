@@ -1,7 +1,7 @@
 package workbench
 
 import (
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func reloadedIntentServer(t *testing.T, previous *Server) *Server {
@@ -22,6 +22,7 @@ func TestReloadedManualPauseSurvivesAutomaticSubscriptionRefresh(t *testing.T) {
 	for _, record := range []string{"saved", "corrupt", "missing"} {
 		t.Run(record, func(t *testing.T) {
 			original, gate, started, finish := pendingProxyApply(t)
+			serveSubscriptionCore(t, original)
 			pauseProxyNetwork(t, original)
 			intentPath := filepath.Join(original.profile, "network-intent.json")
 			if record == "corrupt" {

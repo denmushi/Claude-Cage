@@ -13,13 +13,14 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestMaintenanceRequiresAuthenticationAndSoftwareSource(t *testing.T) {
@@ -70,7 +71,7 @@ func TestMaintenanceRequiresAuthenticationAndSoftwareSource(t *testing.T) {
 	} {
 		proxyURL, _ := url.Parse(server.URL)
 		if test.auth {
-			proxyURL.User = url.UserPassword("cage-install", "fixture-only")
+			proxyURL.User = url.UserPassword("install", "fixture-only")
 		}
 		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
 		client := &http.Client{Transport: transport, Timeout: time.Second}
@@ -114,7 +115,7 @@ func TestMaintenanceClosesTLSConnectionsAndRefusesBusinessHosts(t *testing.T) {
 	}
 	defer connection.Close()
 	_ = connection.SetDeadline(time.Now().Add(3 * time.Second))
-	auth := base64.StdEncoding.EncodeToString([]byte("cage-install:fixture"))
+	auth := base64.StdEncoding.EncodeToString([]byte("install:fixture"))
 	_, _ = fmt.Fprintf(connection, "CONNECT deb.debian.org:443 HTTP/1.1\r\nHost: deb.debian.org:443\r\nProxy-Authorization: Basic %s\r\n\r\n", auth)
 	reader := bufio.NewReader(connection)
 	response, err := http.ReadResponse(reader, nil)
@@ -188,6 +189,51 @@ func TestContainerMaintenanceKeepsAPTArchivesOutsideDefaultCleanup(t *testing.T)
 	}
 }
 
+func TestComponentRecoveryIgnoresUnrelatedRepositories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the maintenance script runs in Debian")
+	}
+	dir := t.TempDir()
+	for name, entry := range map[string]string{
+		"debian.sources":      "Types: deb\nURIs: https://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main\n",
+		"unrelated.sources":   "Types: deb\nURIs: https://blocked.example/repo\nSuites: stable\nComponents: main\n",
+		"nodesource.list":     "deb https://deb.nodesource.com/node_24.x nodistro main\n",
+		"claude-desktop.list": "deb https://downloads.claude.ai/claude-desktop/apt/stable stable main\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(entry), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := fmt.Sprintf(`cage_apt_sources_dir=%q
+cage_refresh_apt_sources
+parts=$(sed -n 's/^Dir::Etc::sourceparts "\(.*\)";$/\1/p' "$CAGE_APT_CONFIG")
+ls -1 "${parts:-$cage_apt_sources_dir}"
+`, dir)
+	cmd := exec.Command("bash", "-se")
+	cmd.Stdin = strings.NewReader(maintenanceScript(script, "fixture", false))
+	if out, err := cmd.CombinedOutput(); err != nil || string(out) != "debian.sources\n" {
+		t.Fatalf("component refresh would contact unrelated sources: %v\n%s", err, out)
+	}
+	if _, err := exec.LookPath("apt-get"); err == nil {
+		// Exercise APT's own parser without fetching anything or touching
+		// the machine's index cache.
+		cmd = exec.Command("bash", "-se")
+		cmd.Stdin = strings.NewReader(maintenanceScript(script+`
+mkdir -p "$cage_maintenance_dir/lists/partial"
+APT_CONFIG="$CAGE_APT_CONFIG" apt-get --print-uris -o Dir::State::lists="$cage_maintenance_dir/lists" update
+`, "fixture", false))
+		out, err := cmd.CombinedOutput()
+		uris := string(out)
+		if err != nil || !strings.Contains(uris, "deb.debian.org/debian/dists/trixie/InRelease") ||
+			strings.Contains(uris, "blocked.example") || strings.Contains(uris, "deb.nodesource.com") || strings.Contains(uris, "downloads.claude.ai") {
+			t.Fatalf("unexpected APT index targets: %v\n%s", err, uris)
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 4 {
+		t.Fatalf("maintenance changed installed repositories: %v %v", entries, err)
+	}
+}
+
 func TestMaintenanceScriptScopesThirdPartyDesktopAppAPTSources(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the installer Bash script runs in the Linux guest, not the Windows host")
@@ -208,9 +254,9 @@ func TestMaintenanceScriptScopesThirdPartyDesktopAppAPTSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, body := range map[string]string{
-		"debian.sources":               "Types: deb\n",
+		"debian.sources":                   "Types: deb\n",
 		"desktop-app-" + codexID + ".list": "deb https://persistent.oaistatic.com/codex-app-prod/linux/deb stable main\n",
-		"openai-vendor.list":           "deb https://persistent.oaistatic.com/codex-app-prod/linux/deb stable main\n",
+		"openai-vendor.list":               "deb https://persistent.oaistatic.com/codex-app-prod/linux/deb stable main\n",
 		"desktop-app-" + otherID + ".list": "deb https://other.example.test/deb stable main\n",
 	} {
 		if err := os.WriteFile(sourcesDir+"/"+name, []byte(body), 0o644); err != nil {
@@ -231,7 +277,7 @@ dir=$(sed -n 's/^Dir::Etc::sourceparts "\(.*\)";$/\1/p' "$CAGE_APT_CONFIG")
 ls -1 "$dir" | sort | tr '\n' ','
 printf '\n'
 printf 'deb https://downloads.claude.ai/claude-desktop/apt/stable stable main\n' > "$cage_apt_sources_dir/claude-desktop.list"
-cage_refresh_apt_sources
+cage_refresh_apt_sources claude-desktop.list
 ls -1 "$dir" | sort | tr '\n' ','
 printf '\n'
 `, sourcesDir, appsDir)
@@ -263,5 +309,62 @@ ls -1 "$dir" | sort | tr '\n' ','
 	want := "claude-desktop.list,debian.sources,desktop-app-" + codexID + ".list,openai-vendor.list,"
 	if got := strings.TrimSpace(string(out)); got != want {
 		t.Fatalf("codex filtered sources = %q, want %q", got, want)
+	}
+}
+
+func TestGuestDisplayScale(t *testing.T) {
+	for _, tc := range []struct {
+		name, saved, want string
+	}{
+		{"fresh profile defaults to sharp", "", "2"},
+		{"legacy missing field stays sharp", `{"keyboard":"native"}`, "2"},
+		{"explicit sharp", `{"balanced_display":false}`, "2"},
+		{"explicit balanced", `{"balanced_display":true}`, "1.5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.saved != "" {
+				if err := os.WriteFile(filepath.Join(dir, "workbench.json"), []byte(tc.saved), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := guestDisplayScale(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("guestDisplayScale = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Installers started by maintenance, the official ones among them, inherit
+// only the standard proxy variables, and those carry no product name.
+func TestMaintenanceInstallersInheritNoProductIdentity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the installer Bash script runs in the Linux guest, not the Windows host")
+	}
+	shell, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	home := t.TempDir()
+	command := exec.Command(shell, "-se")
+	command.Dir = home
+	command.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home}
+	// Only the variables the script itself adds; the machine running the
+	// test may have the product name in its own paths.
+	command.Stdin = strings.NewReader(maintenanceScript("CAGE_DISPLAY_SCALE=2\nGUEST_THEME=dark\nenv | grep -v '^PATH='\n", "fixture-token", false))
+	output, err := command.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited := strings.ReplaceAll(string(output), home, "")
+	if strings.Contains(strings.ToLower(inherited), "cage") {
+		t.Fatalf("an installer would see the product name:\n%s", inherited)
+	}
+	if !strings.Contains(inherited, "\nhttp_proxy=http://install:fixture-token@127.0.0.1:") {
+		t.Fatalf("installers lost the proxy:\n%s", inherited)
 	}
 }

@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 )
 
 const (

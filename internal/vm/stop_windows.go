@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/lima-vm/lima/v2/pkg/limatype"
 	"github.com/lima-vm/lima/v2/pkg/store"
-	"github.com/sylvinus/agent-vm/internal/host"
 	"golang.org/x/sys/windows"
 )
 
@@ -76,7 +76,7 @@ func stopOrphanedInstance(ctx context.Context, inst *limatype.Instance) error {
 	if err := windows.QueryFullProcessImageName(handle, 0, &image[0], &size); err != nil {
 		return err
 	}
-	if !strings.EqualFold(filepath.Base(windows.UTF16ToString(image[:size])), "qemu-system-x86_64.exe") || !isQEMU(inst.DriverPID, inst.Dir, inst.Name) {
+	if !strings.EqualFold(filepath.Base(windows.UTF16ToString(image[:size])), host.WindowsQEMUExecutable()) || !isQEMU(inst.DriverPID, inst.Dir, inst.Name) {
 		return fmt.Errorf("orphaned VM process identity changed; no process was stopped")
 	}
 	waitExit := func(d time.Duration) (bool, error) {

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, GripHorizontal, PanelLeft, X } from "lucide-react";
+import { rememberDragRelease, reorderedTap } from "./reordered-tap.mjs";
 import { api, writeClipboard } from "./api";
 import { clientStorageKey } from "./client-context.mjs";
 import { createPluginViewHost, ProtocolError, ERRORS } from "./plugin-view-host.mjs";
@@ -186,7 +187,7 @@ export function FloatingPluginView({ page, stackIndex = 0, zIndex = 18, onFocus,
   }, [shownWidth, shownHeight]);
 
   const startDrag = event => {
-    if (event.button !== 0 || !event.isPrimary) return;
+    if (event.button !== 0 || !event.isPrimary || reorderedTap(event)) return;
     if (event.target.closest("button")) return;
     onFocus?.();
     event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -277,6 +278,7 @@ export function FloatingPluginView({ page, stackIndex = 0, zIndex = 18, onFocus,
         tabIndex={0}
         title={tr("拖动以移动位置，双击复位")}
         onPointerDown={startDrag}
+        onPointerUpCapture={rememberDragRelease}
         onPointerMove={moveDrag}
         onPointerUp={finishDrag}
         onPointerCancel={finishDrag}

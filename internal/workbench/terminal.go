@@ -53,6 +53,44 @@ func (s *Server) closeTerminal(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, map[string]bool{"ok": true})
 }
 
+type terminalBulkRequest struct {
+	Terminals []terminalTarget `json:"terminals"`
+}
+
+func readTerminalTargets(w http.ResponseWriter, r *http.Request) ([]terminalTarget, bool) {
+	var input terminalBulkRequest
+	if !readJSON(w, r, &input) {
+		return nil, false
+	}
+	if len(input.Terminals) > terminalBulkLimit {
+		http.Error(w, "终端数量过多", http.StatusBadRequest)
+		return nil, false
+	}
+	return input.Terminals, true
+}
+
+// dismissEndedTerminals closes only the named tabs whose process has ended.
+// It never stops a process, archives a conversation or touches the environment.
+func (s *Server) dismissEndedTerminals(w http.ResponseWriter, r *http.Request) {
+	targets, ok := readTerminalTargets(w, r)
+	if !ok {
+		return
+	}
+	dismissed, kept := s.terminals.dismissEnded(targets)
+	jsonReply(w, map[string]any{"dismissed": nonNil(dismissed), "kept": nonNil(kept)})
+}
+
+// stopRunningTerminals ends the named running terminals the user confirmed.
+// Their tabs, output, conversations and archives remain.
+func (s *Server) stopRunningTerminals(w http.ResponseWriter, r *http.Request) {
+	targets, ok := readTerminalTargets(w, r)
+	if !ok {
+		return
+	}
+	stopped, skipped, failed := s.terminals.stopRunning(targets, 10*time.Second)
+	jsonReply(w, map[string]any{"stopped": nonNil(stopped), "skipped": nonNil(skipped), "failed": nonNil(failed)})
+}
+
 func (s *Server) terminalStream(w http.ResponseWriter, r *http.Request) {
 	session := s.terminals.get(r.PathValue("id"))
 	if session == nil {

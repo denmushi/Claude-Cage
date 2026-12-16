@@ -57,6 +57,11 @@ type audioCompressionStream struct {
 
 func newAudioCompressionStream(t *testing.T, compression bool) *audioCompressionStream {
 	t.Helper()
+	return openAudioStream(t, compression, "/api/audio")
+}
+
+func openAudioStream(t *testing.T, compression bool, endpoint string) *audioCompressionStream {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	reader, writer := io.Pipe()
 	source := &audioClosingReader{PipeReader: reader, closed: make(chan struct{})}
@@ -94,7 +99,7 @@ func newAudioCompressionStream(t *testing.T, compression bool) *audioCompression
 			return &audioCountingConn{Conn: conn, readBytes: &stream.readBytes}, nil
 		},
 	}
-	ws, response, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/api/audio", http.Header{"Origin": {server.URL}})
+	ws, response, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+endpoint, http.Header{"Origin": {server.URL}})
 	if err != nil {
 		t.Fatal("dial audio stream:", err)
 	}
@@ -442,5 +447,54 @@ func TestWebSocketUpgradeDoesNotNegotiateAudioCompression(t *testing.T) {
 	_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
 	if kind, data, err := ws.ReadMessage(); err != nil || kind != websocket.BinaryMessage || !bytes.Equal(data, payload) {
 		t.Fatalf("non-audio payload changed: kind=%d bytes=%d err=%v", kind, len(data), err)
+	}
+}
+
+// The workbench can sleep through long digital silence. A notification after
+// it still needs its first sample and the original gaps between short sounds.
+func TestAudioCompactSilencePreservesNotifications(t *testing.T) {
+	for _, compression := range []bool{true, false} {
+		t.Run(fmt.Sprint(compression), func(t *testing.T) {
+			stream := openAudioStream(t, compression, "/api/audio?silence=compact&connection=local")
+			zero := make([]byte, audioTestPacketBytes)
+			quiet := make([]byte, audioTestPacketBytes)
+			quiet[0] = 1
+			go func() {
+				defer stream.writer.Close()
+				for i := 0; i < 500; i++ {
+					if _, err := stream.writer.Write(zero); err != nil {
+						return
+					}
+				}
+				for _, p := range [][]byte{quiet, zero, zero, quiet} {
+					if _, err := stream.writer.Write(p); err != nil {
+						return
+					}
+				}
+			}()
+			var silent int
+			for {
+				_ = stream.ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+				kind, p, err := stream.ws.ReadMessage()
+				if err != nil || kind != websocket.BinaryMessage {
+					t.Fatalf("notification missing: %v", err)
+				}
+				if bytes.Equal(p, quiet) {
+					break
+				}
+				if !bytes.Equal(p, zero) {
+					t.Fatal("corrupt PCM during silence")
+				}
+				silent++
+			}
+			t.Logf("10s silence packets=%d before first nonzero sample", silent)
+			if silent < 50 || silent > 60 {
+				t.Errorf("received %d silent packets, want initial second and at most one per second thereafter", silent)
+			}
+			stream.readPCM(t, zero)
+			stream.readPCM(t, zero)
+			stream.readPCM(t, quiet)
+			stream.expectClosed(t)
+		})
 	}
 }

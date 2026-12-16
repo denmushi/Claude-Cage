@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
 
 var (
@@ -102,6 +104,13 @@ func (s *Server) browserClient() *browserClient {
 		}
 	}
 	return s.browserControl
+}
+
+func (s *Server) closeIdleBrowserConnections() {
+	s.mu.Lock()
+	client := s.browserControl
+	s.mu.Unlock()
+	client.closeIdle()
 }
 
 func (s *Server) guestAPI(ctx context.Context, token, method, path string, body []byte) ([]byte, error) {
@@ -209,7 +218,21 @@ func (s *Server) browserAction(ctx context.Context, action string, input *browse
 		}
 		body, _ = json.Marshal(input)
 	}
+	releaseTabOpen := func() {}
+	if opensBrowserTab(action) {
+		releaseTabOpen = s.beginBrowserTabOpen()
+	}
+	defer releaseTabOpen()
 	data, err := s.guestAPI(ctx, token, method, "/"+action, body)
+	if err != nil && opensBrowserTab(action) && retryableTabOpenFailure(err) {
+		timer := time.NewTimer(400 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+			data, err = s.guestAPI(ctx, token, method, "/"+action, body)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +243,74 @@ func (s *Server) browserAction(ctx context.Context, action string, input *browse
 		return nil, errors.New("浏览器响应超出大小限制")
 	}
 	return data, err
+}
+
+// A tab open holds Chromium's target calls. The safety monitor uses this window
+// so a control timeout during the open is not treated as a failed timezone check.
+const (
+	browserTabOpenGrace = 15 * time.Second
+	browserTabOpenMax   = 30 * time.Second
+)
+
+func opensBrowserTab(action string) bool {
+	switch action {
+	case "new", "settings", "internal-page", "editor", "editor-restart":
+		return true
+	default:
+		return false
+	}
+}
+
+// Retry only when the controller never accepted the command. A timeout can
+// mean the tab was created and the reply was lost; retrying would open another.
+func retryableTabOpenFailure(err error) bool {
+	switch usererror.Code(err) {
+	case "browser.ssh.forward", "browser.ssh.refused", "browser.control.starting":
+		return true
+	default:
+		return false
+	}
+}
+
+func browserControlUnavailable(err error) bool {
+	switch usererror.Code(err) {
+	case "browser.control.timeout", "browser.control.busy", "browser.control.starting",
+		"browser.control.unavailable", "browser.control.gateway_timeout":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) beginBrowserTabOpen() func() {
+	s.mu.Lock()
+	if s.browserTabOpens == 0 {
+		s.browserTabOpenSince = time.Now()
+	}
+	s.browserTabOpens++
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if s.browserTabOpens > 0 {
+				s.browserTabOpens--
+			}
+			if s.browserTabOpens == 0 {
+				s.browserTabOpenUntil = time.Now().Add(browserTabOpenGrace)
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *Server) browserTabOpenActive(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.browserTabOpens > 0 && now.Sub(s.browserTabOpenSince) < browserTabOpenMax {
+		return true
+	}
+	return now.Before(s.browserTabOpenUntil)
 }
 
 func validCookieKey(key string) bool {

@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/guestos"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestos"
 )
 
 func (s *Server) writeInitialization(r *http.Request, record initializationRecord) error {
@@ -62,9 +62,13 @@ func (s *Server) claimDesktopOnboarding() {
 // quitting the window, which would also lock the account.
 func (s *Server) releaseDesktopOnboarding() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.releaseDesktopOnboardingLocked()
+}
+
+func (s *Server) releaseDesktopOnboardingLocked() {
 	s.desktopOnboardingReleased = true
 	s.desktopOnboardingUntil = time.Time{}
-	s.mu.Unlock()
 }
 
 func (s *Server) clearDesktopOnboarding() {
@@ -117,7 +121,10 @@ func (s *Server) initializationState() (initializationView, error) {
 			return initializationView{}, err
 		}
 		required := !record.Completed
-		return initializationView{Required: required, Started: record.Started, Tracked: true, Prepared: s.environmentPrepared(), DesktopActive: required && s.desktopOnboardingLeaseActive()}, nil
+		prepared := s.environmentPrepared()
+		job := s.jobs.snapshot()
+		started := record.Started || (required && installJobRunning(job) && (!prepared || job.SetupProgress != nil))
+		return initializationView{Required: required, Started: started, Tracked: true, Prepared: prepared, DesktopActive: required && s.desktopOnboardingLeaseActive()}, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return initializationView{}, err
@@ -129,8 +136,20 @@ func (s *Server) initializationState() (initializationView, error) {
 		return initializationView{}, err
 	}
 	prepared := s.environmentPrepared()
-	required := pending != nil || !prepared
-	return initializationView{Required: required, Started: pending != nil, Prepared: prepared, DesktopActive: required && s.desktopOnboardingLeaseActive()}, nil
+	job := s.jobs.snapshot()
+	running := installJobRunning(job)
+	// The disk and base marker can be ready while the same first install is
+	// still booting services. Its worker retains setup progress until it ends.
+	required := pending != nil || !prepared || (running && job.SetupProgress != nil)
+	started := pending != nil || (required && running)
+	return initializationView{Required: required, Started: started, Prepared: prepared, DesktopActive: required && s.desktopOnboardingLeaseActive()}, nil
+}
+
+// installJobRunning reports a running job that installs or resumes the local
+// environment. Callers decide from initialization state whether one is a
+// first installation rather than a start of an existing environment.
+func installJobRunning(job Job) bool {
+	return job.Running && (job.Kind == "start" || job.Kind == "guest-install")
 }
 
 func (s *Server) finishInitialization(r *http.Request) error {
@@ -151,6 +170,28 @@ func (s *Server) finishInitialization(r *http.Request) error {
 		return errors.New("环境网络检查尚未通过，请在初始化界面重新检查")
 	}
 	return s.writeInitialization(r, initializationRecord{Version: 1, Completed: true})
+}
+
+// observeRunningInstall covers the window's status read racing an install
+// admitted elsewhere: the read saw no job, so the window sends "begin", which
+// then finds the operation taken. Only the desktop setup window is answered,
+// read-only: nothing is written, no desktop lease is claimed and the job, its
+// ID and initiator are untouched. Agent or other mutating requests, other
+// jobs, and a start while setup is required but not started (a prepared
+// environment awaiting its network check) keep the conflict. If the VM became
+// prepared meanwhile, begin's existing no-op "completed" reply applies; it
+// marks nothing as installed, and readiness and network checks still gate
+// completion.
+func (s *Server) observeRunningInstall(w http.ResponseWriter, r *http.Request, action string) bool {
+	if action != "begin" || requestInitiator(r) != jobInitiatorSetup || !installJobRunning(s.jobs.snapshot()) {
+		return false
+	}
+	state, err := s.initializationState()
+	if err != nil || (state.Required && !state.Started) {
+		return false
+	}
+	jsonReply(w, map[string]bool{"completed": !state.Required})
+	return true
 }
 
 func (s *Server) initialization(w http.ResponseWriter, r *http.Request) {
@@ -182,6 +223,9 @@ func (s *Server) initialization(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if !s.op.TryLock() {
+		if s.observeRunningInstall(w, r, input.Action) {
+			return
+		}
 		http.Error(w, errJobBusy.Error(), http.StatusConflict)
 		return
 	}
@@ -201,6 +245,10 @@ func (s *Server) initialization(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.busy() {
+		// An admitted job whose worker has not taken s.op yet.
+		if s.observeRunningInstall(w, r, input.Action) {
+			return
+		}
 		http.Error(w, "环境操作仍在进行，请等待完成后继续", http.StatusConflict)
 		return
 	}

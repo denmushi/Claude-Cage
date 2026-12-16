@@ -62,6 +62,67 @@ export function togglePinnedProject(pinnedProjects = [], path) {
     : [...current, path];
 }
 
+// Sidebar-only project markers. Stored values are matched against these fixed
+// ids and never used as CSS, HTML or paths; anything else means "default".
+export const PROJECT_COLORS = ["blue", "green", "yellow", "red", "purple"];
+export const PROJECT_ICONS = ["code", "star", "book", "spark"];
+
+export function projectAppearance(saved, path) {
+  const entry = saved && typeof saved === "object" && Object.hasOwn(saved, path) ? saved[path] : null;
+  return {
+    color: PROJECT_COLORS.includes(entry?.color) ? entry.color : "",
+    icon: PROJECT_ICONS.includes(entry?.icon) ? entry.icon : "",
+  };
+}
+
+export function setProjectAppearance(saved, path, { color = "", icon = "" } = {}) {
+  const next = saved && typeof saved === "object" && !Array.isArray(saved) ? { ...saved } : {};
+  if (typeof path !== "string" || !path || path === "__proto__") return next;
+  const value = projectAppearance({ [path]: { color, icon } }, path);
+  if (!value.color && !value.icon) delete next[path];
+  else next[path] = Object.fromEntries(Object.entries(value).filter(([, item]) => item));
+  return next;
+}
+
+function appearanceJSON(raw) {
+  try { return JSON.parse(raw); }
+  catch { return null; }
+}
+
+export function readProjectAppearances(key, storage = globalThis.localStorage) {
+  const legacy = appearanceJSON(storage.getItem(key));
+  const result = legacy && typeof legacy === "object" && !Array.isArray(legacy) ? legacy : {};
+  const prefix = key + "/";
+  for (let i = 0; i < storage.length; i++) {
+    const entryKey = storage.key(i);
+    if (!entryKey?.startsWith(prefix)) continue;
+    const pair = appearanceJSON(entryKey.slice(prefix.length));
+    if (!Array.isArray(pair) || pair.length !== 2) continue;
+    const [scope, path] = pair;
+    if (typeof scope !== "string" || scope === "__proto__" || typeof path !== "string") continue;
+    const value = appearanceJSON(storage.getItem(entryKey));
+    result[scope] = setProjectAppearance(result[scope], path, value || {});
+  }
+  return result;
+}
+
+// Separate storage entries let independent windows save different projects
+// without replacing each other's edits. The old scope map stays readable.
+export function persistProjectAppearance(key, scope, path, value, storage = globalThis.localStorage) {
+  if (typeof scope !== "string" || !scope || scope === "__proto__" ||
+      typeof path !== "string" || !path || path === "__proto__") return;
+  const entryKey = key + "/" + JSON.stringify([scope, path]);
+  const entry = setProjectAppearance({}, path, value)[path];
+  if (entry) {
+    storage.setItem(entryKey, JSON.stringify(entry));
+  } else {
+    const legacy = appearanceJSON(storage.getItem(key));
+    // A reset must also override any color or icon saved in the old map.
+    if (Object.hasOwn(legacy?.[scope] || {}, path)) storage.setItem(entryKey, "null");
+    else storage.removeItem(entryKey);
+  }
+}
+
 // /projects/save already connects every folder; opening after a sidebar edit
 // would only switch the active project away from the user's current work.
 export function projectSaveOpens(mode, editing) {
@@ -89,9 +150,11 @@ export function projectName(path, groups = [], fallback = "新项目") {
 }
 
 export function tabName(tab, saved, project, localize = value => value) {
+  const title = tab.terminalKind === "claude-login" && tab.title === "Claude 账号登录"
+    ? localize("Claude 账号登录") : tab.title;
   const name = saved[tab.id]?.title || (tab.kind === "editor"
     ? `${localize("文件")} · ${tab.workspace ? localize(projectName(tab.workspace)) : project}`
-    : tab.title) || localize("新标签页");
+    : title) || localize("新标签页");
   return tab.incognito ? `${localize("无痕")} · ${name}` : name;
 }
 
@@ -157,6 +220,14 @@ export function mergeTabs(previous, incoming) {
     }
   }
   return changed ? next : previous;
+}
+
+// Older controllers can finish activating a download popup after closing
+// it. Keep the live page and accept the download update without stealing focus.
+export function liveBrowserSnapshot(snapshot, previousActive) {
+  if (!snapshot.active || snapshot.tabs.some(tab => tab.id === snapshot.active)) return snapshot;
+  const previous = snapshot.tabs.find(tab => tab.id === previousActive);
+  return { ...snapshot, active: previous?.id || snapshot.tabs[0]?.id || "", focus: false };
 }
 
 export function mergeBrowserTabs(previous, browserTabs) {

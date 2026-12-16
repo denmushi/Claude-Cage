@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 // The lock contains no credentials. Old Windows versions created it with the
@@ -66,17 +66,28 @@ func acquireControllerLaunch(ctx context.Context, profile string) (*os.File, err
 	return nil, ctx.Err()
 }
 
-// A status probe can briefly own the lock while it checks or repairs its ACL.
-// Let that probe finish before deciding that another controller owns the profile.
-func lockControllerForStart(f *os.File) error {
+// A launcher can briefly hold the lock while checking its ACL, or still
+// have the old record open when the new controller acquires the lock.
+func waitForControllerProbe(try func() error, busy func(error) bool) error {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		err := lockController(f)
-		if err == nil || !controllerLockContended(err) || !time.Now().Before(deadline) {
+		err := try()
+		if err == nil || !busy(err) || !time.Now().Before(deadline) {
 			return err
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// Called only while holding control.lock and before listening. Never publish
+// the new endpoint while a stale token could still be read from this path.
+func removeStaleControlRecord(profile string) error {
+	path := filepath.Join(profile, "control.json")
+	err := waitForControllerProbe(func() error { return os.Remove(path) }, controlRecordShared)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
 
 func controllerLockStatus(profile string) (free bool, err error) {

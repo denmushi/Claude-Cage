@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { clientStorageKey, isRemoteClient } from "./client-context.mjs";
 import { InlineSelect } from "./inline-select";
 import { SafetyMessage } from "./safety-message";
 import { activeInterfaceLanguage, translate, useTranslation } from "./interface-language.mjs";
+import { useMaintenanceJob } from "./use-maintenance-job";
 import "./environment-device-reset.css";
 
 const customTextFields = [
@@ -28,6 +30,8 @@ function formatBytes(bytes) {
 
 export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
   const tr = useTranslation();
+  const [hostnameDraft, setHostnameDraft] = useState(null);
+  const [hostnameJobId, setHostnameJobId] = useState(null);
   const [info, setInfo] = useState(null);
   const [loading, setLoading] = useState(false);
   const [working, setWorking] = useState(false);
@@ -40,12 +44,18 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
   const [irreversible, setIrreversible] = useState(false);
   const [customProfile, setCustomProfile] = useState({});
   const wasJobRunning = useRef(false);
+  const pendingLoad = useRef(null);
+  useEffect(() => () => pendingLoad.current?.abort(), []);
 
   const load = useCallback(async () => {
+    pendingLoad.current?.abort();
+    const controller = new AbortController();
+    pendingLoad.current = controller;
     setLoading(true);
     setError("");
     try {
-      const next = await api("/environment/device-reset");
+      const next = await api("/environment/device-reset", undefined, "GET", {}, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       setInfo(next);
       setItemsInitialized((initialized) => {
         if (!initialized && Array.isArray(next.targets)) {
@@ -55,22 +65,39 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
         return initialized;
       });
     } catch (failure) {
-      setError(failure.message);
+      if (!controller.signal.aborted) setError(failure.message);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }, []);
 
+  const currentMaintenance = ["device-reset", "device-reset-restore"].includes(status.job?.kind) ? status.job : null;
+  const maintenance = useMaintenanceJob(clientStorageKey("cage-maintenance-job"), currentMaintenance);
+  const finishedID = maintenance.job && !maintenance.job.running ? maintenance.job.id : "";
+  useEffect(() => {
+    if (finishedID) void load();
+  }, [finishedID, load]);
+
+  const hostnameJob = status.job?.kind === "guest-hostname" ? status.job : null;
   useEffect(() => {
     const running = Boolean(status.job?.running);
-    if (wasJobRunning.current && !running) {
-      load();
+    const hostnameFinished = hostnameJobId && hostnameJob?.id === hostnameJobId && !running;
+    if (hostnameFinished) {
+      setHostnameJobId(null);
+      if (!hostnameJob.error && !hostnameJob.canceled) setHostnameDraft(null);
     }
+    if (hostnameFinished || (wasJobRunning.current && !running)) load();
     wasJobRunning.current = running;
-  }, [status.job?.running, load]);
+  }, [status.job?.running, hostnameJob, hostnameJobId, load]);
 
+  const quickRetention = tr("快速模式会先保留所选资料。只有环境验证成功且勾选了彻底清理，才会删除恢复批次。");
   const storageRecovery = Boolean(status.storage_recovery?.required);
-  const busy = loading || working || generating || Boolean(status.job?.running);
+  const busy = loading || working || generating || Boolean(status.job?.running) || Boolean(hostnameJobId) || Boolean(maintenance.job?.running);
+  const canRenameHostname = info?.can_rename_hostname && status.ready && !isRemoteClient();
+  const hostnameRecovery = info?.hostname_recovery_required && !isRemoteClient();
+  const currentHostname = info?.current?.hostname || "";
+  const validHostname = /^[A-Za-z](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$/.test(hostnameDraft ?? "");
+  const sameHostname = hostnameDraft?.toLowerCase() === currentHostname.toLowerCase();
   const quickDisabled = busy || storageRecovery || !info?.ready;
   const targets = info?.targets || [];
   const uncheckedIdentity = mode === "quick" && targets.some((t) => t.affects_identity && !selectedItems.includes(t.id));
@@ -84,6 +111,22 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
   useEffect(() => {
     load();
   }, [storageRecovery, load]);
+
+  async function saveHostname(recover = false) {
+    setWorking(true);
+    setError("");
+    setNotice("");
+    try {
+      const job = await api("/environment/device-reset/hostname", recover
+        ? { recover: true }
+        : { hostname: hostnameDraft, expected_hostname: currentHostname });
+      setHostnameJobId(job.id);
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setWorking(false);
+    }
+  }
 
   function updateCustomField(key, next) {
     setCustomProfile((prev) => {
@@ -138,9 +181,10 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
     lines.push(translate("宿主机项目文件夹、代理订阅、节点配置与密码保险箱不会受到影响。"));
     if (irreversible) {
       lines.push(translate("你已勾选「彻底清理旧数据（不可恢复）」：新环境验证就绪后将立即永久删除旧数据以释放磁盘空间，无法回滚。"));
-    } else {
+    } else if (isRebuild) {
       lines.push(translate("旧环境或已清理资料会移入受控归档，确认新环境正常前可随时回滚。"));
     }
+    if (!isRebuild) lines.push(quickRetention);
     const confirmed = await onConfirm({
       title,
       body: lines.join("\n"),
@@ -166,10 +210,7 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
         payload.custom_profile = customProfile;
       }
       const result = await api("/environment/device-reset/execute", payload);
-      if (result && !result.running) {
-        await load();
-      }
-      setNotice(tr("换机任务已提交，请在下方查看实时进度。"));
+      maintenance.accept(result);
     } catch (failure) {
       setError(failure.message);
     } finally {
@@ -192,10 +233,7 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
     try {
       const res = await api("/environment/device-reset/restore", { kind, id });
       if (kind === "archive") {
-        setNotice(tr("旧环境回滚任务已启动。"));
-        if (res && !res.running) {
-          await load();
-        }
+        maintenance.accept(res);
       } else {
         setNotice(res?.status === "partial" ? tr("部分资料已恢复，原位置已有新数据的项目已保留。") : tr("已恢复这批重置前的数据。"));
         await load();
@@ -250,7 +288,17 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
       {info?.supported && (
         <>
           <div className="device-reset-current" aria-label={tr("当前客机身份摘要")}>
-            <div><span>{tr("主机名")}</span><strong>{info.current?.hostname || "—"}</strong></div>
+            <div>
+              <span>{tr("主机名")}</span>
+              <div className="device-reset-hostname-value">
+                <strong>{currentHostname || "—"}</strong>
+                {canRenameHostname && hostnameDraft === null && (
+                  <button type="button" disabled={busy} onClick={() => setHostnameDraft(currentHostname)}>
+                    {tr("修改主机名")}
+                  </button>
+                )}
+              </div>
+            </div>
             <div><span>{tr("网卡 MAC")}</span><strong>{info.current?.mac_suffix || "—"}</strong></div>
             <div><span>{tr("机器 UUID")}</span><strong>{info.current?.uuid_prefix ? `${info.current.uuid_prefix}…` : "—"}</strong></div>
             <div><span>{tr("系统 machine-id")}</span><strong>{info.current?.machine_id_prefix ? `${info.current.machine_id_prefix}…` : "—"}</strong></div>
@@ -258,6 +306,46 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
             <div><span>{tr("音频与显示")}</span><strong>{[info.current?.audio_description, info.current?.display_size].filter(Boolean).join(" · ") || "—"}</strong></div>
           </div>
           {runtimeLabel && <p className="field-help">{runtimeLabel}</p>}
+          {canRenameHostname && hostnameDraft !== null && (
+            <section className="device-reset-hostname" aria-label={tr("修改主机名")}>
+              <label>
+                {tr("主机名")}
+                <input
+                  value={hostnameDraft}
+                  disabled={busy}
+                  onChange={(event) => setHostnameDraft(event.target.value)}
+                  aria-invalid={!validHostname || sameHostname}
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+              </label>
+              {!validHostname && (
+                <p className="device-reset-warning" role="status">
+                  {tr("请输入 1–15 个字符，以字母开头，可包含字母、数字和连字符，末尾须为字母或数字。")}
+                </p>
+              )}
+              <p>{tr("保存会重启 Cage 环境并中断运行中的终端和任务。项目文件和浏览器资料会保留。")}</p>
+              <div className="device-reset-archive-actions">
+                <button type="button" disabled={busy} onClick={() => setHostnameDraft(null)}>{tr("取消")}</button>
+                <button type="button" className="primary" disabled={busy || !validHostname || sameHostname} onClick={() => saveHostname()}>
+                  {tr("保存并重启")}
+                </button>
+              </div>
+            </section>
+          )}
+          {hostnameRecovery && (
+            <button type="button" disabled={busy} onClick={() => saveHostname(true)}>
+              {tr("恢复上次主机名修改")}
+            </button>
+          )}
+          {hostnameJob?.running && <p role="status">{tr(hostnameJob.message)}</p>}
+          {hostnameJob?.error && (
+            <p className="device-reset-warning" role="alert"><SafetyMessage message={hostnameJob.error} /></p>
+          )}
+          {hostnameJob && !hostnameJob.running && !hostnameJob.error && !hostnameJob.canceled && !busy && !hostnameRecovery && (
+            <p role="status">{tr("当前主机名为 {0}。", currentHostname)}</p>
+          )}
 
           <div className="device-reset-modes" role="radiogroup" aria-label={tr("选择换机方式")}>
             <label className={`device-reset-mode${mode === "quick" ? " selected" : ""}`}>
@@ -462,7 +550,7 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
             <span>
               <strong>{tr("彻底清理旧数据（不可恢复）")}</strong>
               <small>
-                {tr("默认保留旧环境归档或恢复批次以便随时回滚；勾选后仅在新环境验证就绪后立即删除旧数据释放空间，失败会自动回滚。")}
+                {mode === "quick" ? quickRetention : tr("默认保留旧环境归档或恢复批次以便随时回滚；勾选后仅在新环境验证就绪后立即删除旧数据释放空间，失败会自动回滚。")}
               </small>
             </span>
           </label>
@@ -484,15 +572,12 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
             </button>
           </div>
 
-          {error && (
-            <p role="alert" className="error-message">
-              <SafetyMessage message={tr(error)} />
-            </p>
-          )}
-          {status.job?.running && (status.job.kind === "device-reset" || status.job.kind === "device-reset-restore") && (
-            <p role="status" className="field-help">
-              {status.job.message}
-            </p>
+          {maintenance.job && (
+            <div className="cache-result" role={maintenance.job.error ? "alert" : "status"}>
+              {maintenance.job.running && <progress aria-label={tr("正在处理…")} />}
+              <strong><SafetyMessage message={maintenance.job.message || (maintenance.job.running ? "正在处理…" : maintenance.job.canceled ? "操作已取消" : "已完成")} /></strong>
+              {maintenance.job.error && <p><SafetyMessage message={maintenance.job.error} /></p>}
+            </div>
           )}
           {notice && (
             <p role="status" className="field-help">
@@ -500,7 +585,14 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
             </p>
           )}
 
-          {info.last_result && (
+          {info.last_result?.batch_state === "retained" && (
+            <p role="status">{tr("旧资料已保留在恢复批次 {0} 中。", info.last_result.batch_id)}</p>
+          )}
+          {info.last_result?.batch_state === "cleanup_unconfirmed" && (
+            <p role="alert">{tr("删除未完成")} · {info.last_result.batch_id}</p>
+          )}
+          {info.last_result?.batch_state === "deleted" && <p role="status">{tr("已删除恢复批次。")}</p>}
+          {Boolean(info.last_result?.completed_at) && !maintenance.job?.running && !maintenance.job?.error && !(info.last_result.irreversible && info.last_result.archive_id) && (
             <div role="status" className="cache-result" aria-label={tr("最近一次换机摘要")}>
               <strong>
                 {info.last_result.mode === "rebuild"
@@ -549,11 +641,11 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
                 <div className="setting-summary-row" key={archive.id}>
                   <span>
                     {new Date(archive.created_at * 1000).toLocaleString(activeInterfaceLanguage())} · {archive.previous_hostname || archive.id} ·{" "}
-                    {formatBytes(archive.bytes)}
+                    {archive.state === "deleting" ? tr("删除未完成") : formatBytes(archive.bytes)}
                   </span>
                   <span className="device-reset-archive-actions">
                     <button
-                      disabled={busy || storageRecovery}
+                      disabled={busy || storageRecovery || archive.state === "deleting"}
                       onClick={() => restoreRecord("archive", archive.id, archive.previous_hostname || archive.id)}
                     >
                       {tr("回滚到此旧机")}
@@ -587,6 +679,12 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
           )}
         </>
       )}
+      {!info?.supported && maintenance.job && (
+        <p role={maintenance.job.error ? "alert" : "status"}>
+          <SafetyMessage message={maintenance.job.error || maintenance.job.message || "正在处理…"} />
+        </p>
+      )}
+      {(error || maintenance.readError) && <p role="alert" className="error-message"><SafetyMessage message={error || maintenance.readError} /></p>}
     </section>
   );
 }

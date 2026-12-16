@@ -10,7 +10,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const audioCaptureCommand = "exec /usr/bin/parec --server=unix:/run/cage-audio/native --record --raw --format=s16le --rate=48000 --channels=2 --device=cage_output.monitor --latency-msec=20"
+const audioCaptureCommand = "exec /usr/bin/parec --server=unix:/run/audio-output/native --record --raw --format=s16le --rate=48000 --channels=2 --device=null.monitor --latency-msec=20"
 
 var audioFormat = struct {
 	Format     string `json:"format"`
@@ -84,7 +84,7 @@ func (s *Server) streamAudio(w http.ResponseWriter, r *http.Request, source io.R
 	go func() {
 		defer close(done)
 		defer ws.Close()
-		_ = sendAudioPCM(ws, source)
+		_ = sendAudioPCM(ws, source, r.URL.Query().Get("silence") == "compact")
 	}()
 	defer func() { _ = source.Close(); _ = ws.Close(); <-done }()
 	// The stream is output-only. Do not read/decompress incoming data: a wire
@@ -92,17 +92,27 @@ func (s *Server) streamAudio(w http.ResponseWriter, r *http.Request, source io.R
 	_, _, _ = ws.NextReader()
 }
 
-func sendAudioPCM(ws *websocket.Conn, source io.Reader) error {
-	packet := make([]byte, 48000*2*2/50) // 20 ms, complete stereo frames.
+func sendAudioPCM(ws *websocket.Conn, source io.Reader, compact bool) error {
+	const packetsPerSecond = 50
+	silentPackets := 0
+	packet := make([]byte, 48000*2*2/packetsPerSecond) // 20 ms, complete stereo frames.
 	for {
 		n, err := io.ReadFull(source, packet)
 		n -= n % 4
 		if n > 0 {
-			// Preserve every 20 ms packet, including quiet gaps and very soft
-			// sounds. Dropping silent packets changes the old player's timeline.
-			// Only exact zeroes are compressed, avoiding codec cost for music or
-			// noise; clients without the extension still receive identical PCM.
-			ws.EnableWriteCompression(audioPCMSilent(packet[:n]))
+			// Only an idle-aware player opts in. Keep the first second of
+			// exact silence in full, then one packet per second for delayed
+			// players. Never delay the first sound or shorten a brief pause.
+			silent := audioPCMSilent(packet[:n])
+			if compact && silent && err == nil {
+				silentPackets++
+				if silentPackets > packetsPerSecond && (silentPackets-1)%packetsPerSecond != 0 {
+					continue
+				}
+			} else {
+				silentPackets = 0
+			}
+			ws.EnableWriteCompression(silent)
 			_ = ws.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			if writeErr := ws.WriteMessage(websocket.BinaryMessage, packet[:n]); writeErr != nil {
 				return writeErr

@@ -161,3 +161,23 @@ test("CAGE_GITHUB_MIRROR prefixes only GitHub HTTPS URLs and keeps checksum veri
   assert.equal(requested, "https://mirror.example.com/" + ghURL);
   assert.deepEqual(await readFile(destination), content);
 });
+
+test("Schannel credential failure yields immediately to the Windows fallback, transient TLS failures retry", async t => {
+  const { root, destination } = await fixture(t);
+  let attempts = 0;
+  await assert.rejects(fetchBuildArtifact(url, checksum, destination, async () => {
+    attempts++;
+    return { code: 35, http: "000", stderr: "schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030E)" };
+  }), /curl exit 35/);
+  assert.deepEqual(await readdir(root), []);
+  assert.equal(attempts, 1);
+
+  attempts = 0;
+  await fetchBuildArtifact(url, checksum, destination, async (_url, part) => {
+    if (++attempts === 1) return { code: 35, http: "000", stderr: "TLS handshake was interrupted" };
+    await writeFile(part, content);
+    return { code: 0, http: "200" };
+  });
+  assert.equal(attempts, 2);
+  assert.deepEqual(await readFile(destination), content);
+});

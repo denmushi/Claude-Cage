@@ -1,6 +1,6 @@
 # Linux 安装、使用与验收
 
-Cage 的 Linux 桌面版面向 Debian 12、Ubuntu 22.04/24.04 的 x86_64 电脑，使用 GTK 3 与 WebKitGTK 显示工作台。项目、终端、浏览器、编辑器和内置代理沿用其他平台的操作方式。选择本机时，Cage 创建一台持久的 Debian 13 虚拟机，所有本机项目共用这个环境与其中的 Linux 工具链；主机发行版不需要与它相同。见[Debian 环境](guide/guest-systems.md)。
+Cage 的 Linux 桌面版面向 Debian 12、Ubuntu 22.04/24.04 的 x86_64 电脑，也支持在 Ubuntu 24.04 ARM64 上从源码构建，使用 GTK 3 与 WebKitGTK 显示工作台。项目、终端、浏览器、编辑器和内置代理沿用其他平台的操作方式。选择本机时，Cage 创建一台持久的 Debian 13 虚拟机，所有本机项目共用这个环境与其中的 Linux 工具链；主机发行版不需要与它相同。见[Debian 环境](guide/guest-systems.md)。
 
 同一个桌面应用也可以从侧栏 SSH 连接已部署 Cage 的服务器。使用远程工作台只需本机图形依赖，本机模式另需 KVM 和虚拟机工具。云服务器的无 KVM 容器部署见[云端使用指南](guide/cloud.md)和[部署说明](../deploy/cloud/README.md)。
 
@@ -8,11 +8,11 @@ Ubuntu 22.04 的桌面包采用兼容该系统的构建基线，已在隔离容�
 
 ## 支持范围
 
-官方发布的 Linux 桌面包只有 x86_64 的 `.deb`，面向 Debian 12、Ubuntu 22.04 和 Ubuntu 24.04；升级与卸载由 `apt`/`dpkg` 管理。Arch、Fedora 等非 Debian 发行版和 Linux ARM64 桌面目前没有官方安装包，也未经项目验证。社区维护的转换包（例如 AUR 中由 `.deb` 解包的包）不由本项目发布，依赖、升级与卸载以其维护者说明为准。
+官方发布的 Linux 桌面包只有 x86_64 的 `.deb`，面向 Debian 12、Ubuntu 22.04 和 Ubuntu 24.04；升级与卸载由 `apt`/`dpkg` 管理。Ubuntu 24.04 ARM64 用户可以在本机生成桌面包。Arch、Fedora 等非 Debian 发行版目前没有官方安装包。社区维护的转换包（例如 AUR 中由 `.deb` 解包的包）不由本项目发布，依赖、升级与卸载以其维护者说明为准。
 
-在其他 x86_64 发行版上从源码构建时，`scripts/build-linux.sh` 需要 GTK 3、json-glib、WebKitGTK 4.1（2.40 或更新）的开发文件以及 Go、Node.js、uv，产物位于 `_output/linux-amd64/app`；`scripts/package-linux.sh` 只生成 `.deb`。运行本机环境还需要 QEMU（`qemu-system-x86_64`、`qemu-img`）、OVMF 固件、OpenSSH 客户端、iproute2、systemd 用户会话与 D-Bus 用户会话，包名按发行版自行对应。
+源码构建需要 GTK 3、json-glib、WebKitGTK 4.1（2.40 或更新）的开发文件，以及 Go、Node.js 和 uv。运行 `bash scripts/package-linux.sh` 会编译本机架构的桌面程序和后端，打包相同架构的 Mihomo，并生成 `_output/releases/<版本>/linux/Cage-<版本>-linux-<架构>.deb`。其中架构为 `amd64` 或 `arm64`。安装自行构建的包时，把下方安装命令中的文件名换为实际路径。
 
-Linux ARM64 服务器可以按[部署说明](../deploy/cloud/README.md)用 `deploy/cloud/build-guest.sh` 在本机原生构建云端工作镜像；桌面端的一键部署仍只面向 x86_64 服务器。
+Linux ARM64 服务器可以按[部署说明](../deploy/cloud/README.md)原生构建云端工作镜像，也可以用随附 ARM64 部署包的桌面客户端进行首次部署。默认桌面构建随附的云端部署包仍为 amd64。
 
 ## 安装前准备
 
@@ -32,6 +32,15 @@ test -r /dev/kvm && test -w /dev/kvm
 sudo usermod -aG kvm "$USER"
 ```
 
+本机 Debian 13 环境以 UEFI 启动。按主机架构选择 QEMU 和固件包：
+
+| 主机 | Debian / Ubuntu 依赖 | UEFI 固件目录 |
+| --- | --- | --- |
+| x86_64 | `qemu-system-x86 qemu-utils ovmf` | `/usr/share/OVMF/` |
+| ARM64 | `qemu-system-arm qemu-utils qemu-efi-aarch64 ipxe-qemu` | `/usr/share/AAVMF/` |
+
+`cage agent host.inspect` 与启动时随附的 Lima 按同一顺序查找固件。使用自定义 QEMU 时，设置 `QEMU_SYSTEM_X86_64` 或 `QEMU_SYSTEM_AARCH64`。Cage 也会在该程序的安装前缀下查找对应的固件。固件缺失或不可读时，`hostCheckPassed` 为 `false`，`detail` 给出安装方法。
+
 Cage 日常以普通用户运行。不要用 `sudo cage-desktop` 启动工作台。
 
 ## 安装并开始工作
@@ -42,7 +51,7 @@ Cage 日常以普通用户运行。不要用 `sudo cage-desktop` 启动工作台
 sudo apt install ./Cage-<版本>-linux-amd64.deb
 ```
 
-安装器随附 Cage 后台、工作台和 Mihomo 代理核心。APT 安装 WebKitGTK 等图形依赖。只连接 SSH 主机时可直接打开应用。要使用本机环境，请再运行 `sudo apt install qemu-system-x86 qemu-utils ovmf openssh-client iproute2 git` 并确认 KVM 可用。首次启动本机环境时会下载 Debian 镜像与环境工具。
+安装器随附 Cage 后台、工作台和 Mihomo 代理核心。APT 安装 WebKitGTK 等图形依赖。只连接 SSH 主机时可直接打开应用。要使用本机环境，请用 APT 安装上表中对应架构的虚拟机依赖及 `openssh-client iproute2 git`，并确认 KVM 可用。首次启动本机环境时会下载 Debian 镜像与环境工具。
 
 安装和启动 Cage 不要求启用主机 Git 裸仓库保护，也不因这项设置要求升级 Git。Cage 不修改主机的全局 Git 配置。
 
@@ -60,7 +69,7 @@ Linux 使用 Ctrl 快捷键：`Ctrl+O` 打开项目，`Ctrl+T` 新建网页，`C
 
 ## 更新与卸载
 
-v0.2.2 的完整版支持在终端运行 `claude-cage update --check` 检查版本，或用 `claude-cage update` 下载并校验官方 `.deb`。确认后由 APT 安装，使用普通账号时按系统提示授权。若安装器提示 Cage 仍在运行，请先保存工作，用 `claude-cage stop` 停止环境，退出工作台，再重试。也可手动安装新版 `.deb`。
+ARM64 自建包通过重新构建并用 APT 安装来升级。官方 x86_64 桌面包从 v0.2.2 起支持在终端运行 `claude-cage update --check` 检查版本，或用 `claude-cage update` 下载并校验官方 `.deb`。确认后由 APT 安装，使用普通账号时按系统提示授权。若安装器提示 Cage 仍在运行，请先保存工作，用 `claude-cage stop` 停止环境，退出工作台，再重试。也可手动安装新版 `.deb`。
 
 更新和卸载保留 `~/.claude-cage` 中的配置、代理与虚拟磁盘，下载暂存、原 `~/.claude-cage-workspace` 及自行打开的项目目录也保留。卸载命令为：
 
@@ -84,9 +93,12 @@ sudo apt remove claude-cage
   }
   ```
 
-  然后运行 `sudo apparmor_parser -r /etc/apparmor.d/claude-cage` 并重新打开 Cage。不建议用 `kernel.apparmor_restrict_unprivileged_userns=0` 放开整台机器的限制。背景见 [Ubuntu 24.04 发行说明](https://documentation.ubuntu.com/release-notes/24.04/)。
+  然后运行 `sudo apparmor_parser -r /etc/apparmor.d/claude-cage`，再从应用菜单打开 Cage。如果此前从终端启动成功、从菜单却闪退，请以菜单启动结果复测：不同启动入口可能继承不同的 AppArmor 配置。可用 `journalctl --user -b` 查看上述报错。不建议用 `kernel.apparmor_restrict_unprivileged_userns=0` 放开整台机器的限制。背景见 [Ubuntu 24.04 发行说明](https://documentation.ubuntu.com/release-notes/24.04/)。
 - 提示 KVM 不可用：按安装前准备检查设备和权限。普通阿里云实例未必提供嵌套虚拟化。
+- 提示 `could not find readable firmware`：按上表安装本机架构对应的 UEFI 固件，并确认固件文件非空且当前用户可读。
+- ARM64 虚拟机启动时报 `failed to find romfile "efi-virtio.rom"`：用 `sudo apt install ipxe-qemu` 补齐虚拟网卡启动 ROM，再启动原环境。
 - 提示找不到物理网卡：内置代理需要可识别的主机网络接口。Docker 容器的 veth、VPN 隧道和桥接接口不作为物理出口；桌面主机与容器测试的网络条件不同。
 - 能打开工作台但无法联网：在 Cage 内确认已选择代理节点并查看网络检查。主机浏览器能联网不能证明 Cage 代理已可用。
+- Claude Desktop 画面或字体发糊：先在“设置 → 通用”确认已关闭“优先流畅”，并确认环境工具已更新（需包含 `xsettingsd`）。在 X11 下通过 `Xft.dpi` 调整的 125% / 150% 缩放会自动同步到客机并保持 1:1 像素渲染；若使用 **Wayland 分数缩放（125% / 150% / 175%）**，由于当前 Linux 客户端基于 GTK 3 与 WebKit2GTK 4.1，不支持 `wp_fractional_scale_v1`，窗口会经合成器二次缩放而整体偏软——可暂时改用整数缩放（100% / 200%）或通过支持 Wayland 分数缩放的本机浏览器访问工作台。
 
 反馈时提供发行版、CPU 架构、Cage 版本、桌面环境以及失败步骤和错误原文。避免附带代理密码、订阅链接、账户文件和带会话信息的地址。

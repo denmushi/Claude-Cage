@@ -223,9 +223,14 @@ func TestSubscriptionNodeDNSValidatesUntrustedEndpoints(t *testing.T) {
 	for _, host := range []string{"+.example.test", "*.example.test", "geosite:cn", "example.test,other.test"} {
 		t.Run(host, func(t *testing.T) {
 			s, _ := Load(t.TempDir())
-			if err := s.Import("source", "", []byte(sourceDNSInput(host, "https://resolver.example/dns-query")), "source", 0, ""); err != nil {
+			if err := s.Import("source", "", []byte(sourceDNSInput(host, "https://resolver.example/dns-query")), "source", 0, ""); err == nil {
+				t.Fatal("import accepted a DNS policy as a node server")
+			}
+			// Previously saved sources still reach Runtime without a new import.
+			if err := s.Import("source", "", []byte(sourceDNSInput("node.example.test", "https://resolver.example/dns-query")), "source", 0, ""); err != nil {
 				t.Fatal(err)
 			}
+			s.Sources[0].Nodes[0].Config["server"] = host
 			s.Selected = s.Sources[0].Nodes[0].ID
 			if _, err := s.Runtime(t.TempDir()); err == nil {
 				t.Fatal("node server became a wildcard DNS policy")

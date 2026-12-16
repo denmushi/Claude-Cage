@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"al.essio.dev/pkg/shellescape"
 )
 
 type lockedBuffer struct {
@@ -65,6 +67,44 @@ func TestAccountDesktopScriptsParse(t *testing.T) {
 				t.Fatalf("%v: %s", err, out)
 			}
 		})
+	}
+}
+
+func TestAccountBrowserReadinessBelongsToSession(t *testing.T) {
+	dir := t.TempDir()
+	// A real session bus can notify systemd as soon as D-Bus starts.
+	bus := filepath.Join(dir, "bus")
+	if err := os.WriteFile(bus, []byte(`#!/bin/bash
+if [[ -n $NOTIFY_SOCKET ]]; then echo "bus announced ready before browser"; exit 1; fi
+shift
+exec "$@"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const busPath = "/usr/bin/dbus-run-session"
+	launcher := strings.ReplaceAll(linuxAccountDesktop, busPath, "./bus")
+	program, _, ok := strings.Cut(extractAccountDesktopSession(t), "if [[ $code == default ]]")
+	program = strings.ReplaceAll(program, busPath, "./bus")
+	if !ok {
+		t.Fatal("missing session program")
+	}
+	program += `[[ $notify == /notify && -z ${NOTIFY_SOCKET-} && $base == data && $code == profile && $profile == persistent && $action == browser ]]`
+	if err := os.WriteFile(filepath.Join(dir, "session"), []byte(program), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const prelude = ". /usr/local/lib/desktop-start.sh"
+	script := `set -e
+action=browser base=data code=profile profile=persistent program=./session
+desktop_start() {
+  while [[ $# -gt 0 && "$1" != ./bus && "$1" != /bin/bash ]]; do shift; done
+  [[ $# -gt 0 ]]
+  NOTIFY_SOCKET=/notify "$@"
+}
+` + launcher[strings.LastIndex(launcher, prelude)+len(prelude):]
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("browser readiness: %s (%v)", out, err)
 	}
 }
 
@@ -138,7 +178,16 @@ systemd-notify() { touch "$TEST_READY"; }
 claude-desktop() { ` + appBody + `; }
 `
 			script := strings.ReplaceAll(sessionScript, "/usr/bin/python3", "python3")
-			script = strings.ReplaceAll(script, "/usr/local/bin/cage-display-governor", filepath.Join(dir, "missing-governor"))
+			// Never launch installed helpers in a Debian environment. In particular,
+			// client_runtime.py would replace the stubbed claude-desktop function.
+			script = strings.ReplaceAll(script, "/usr/local/libexec/", filepath.Join(dir, "libexec")+"/")
+			script = strings.ReplaceAll(script, "/usr/local/bin/client_runtime.py", filepath.Join(dir, "client_runtime.py"))
+			// The shared start helper the guest installs next to the session.
+			helper, err := filepath.Abs(filepath.Join("..", "cage", "desktop-start.sh"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			script = strings.ReplaceAll(script, "/usr/local/lib/desktop-start.sh", shellescape.Quote(helper))
 
 			stopUnlocker := make(chan struct{})
 			go func() {
@@ -162,12 +211,12 @@ claude-desktop() { ` + appBody + `; }
 			}()
 			defer close(stopUnlocker)
 
-			cmd := exec.Command(bash, "-s", "--", base, "default")
+			// Run the inner D-Bus session with its private readiness argument.
+			cmd := exec.Command(bash, "-s", "--", "--session", filepath.Join(runtimeDir, "notify"), base, "default")
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			cmd.Stdin = strings.NewReader(prelude + script)
 			cmd.Env = append(os.Environ(),
 				"RUNTIME_DIRECTORY="+runtimeDir,
-				"NOTIFY_SOCKET="+filepath.Join(runtimeDir, "notify"),
 				"TEST_READY="+readyFile,
 			)
 			var out lockedBuffer
@@ -243,5 +292,85 @@ claude-desktop() { ` + appBody + `; }
 				t.Fatalf("stopping marker exists=%t, want %t", markerErr == nil, tc.wantStopMarker)
 			}
 		})
+	}
+}
+
+// Fake systemctl: stopping a unit that systemd has not loaded exits 5, as
+// systemd does. "missing" has no unit file; "unloaded" has one on disk that
+// systemd never loaded (older environment images, #1577).
+func runStopDefaultDesktop(t *testing.T, state string) error {
+	t.Helper()
+	bin := t.TempDir()
+	for name, body := range map[string]string{
+		"sudo": "#!/bin/sh\nexec \"$@\"\n",
+		"systemctl": "#!/bin/sh\ncase \"$1:$SERVICE_STATE\" in\n" +
+			"stop:missing|stop:unloaded) echo 'Unit desktop-session.service not loaded.' >&2; exit 5 ;;\n" +
+			"show:missing|show:unloaded) echo not-found ;;\nshow:*) echo loaded ;;\n" +
+			"stop:stuck) exit 1 ;;\nstop:*) exit 0 ;;\n" +
+			"cat:missing) exit 1 ;;\ncat:*) exit 0 ;;\nesac\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("sh", "-c", "set -e\n"+stopDefaultDesktop+"\necho continued")
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "SERVICE_STATE="+state)
+	output, err := cmd.Output()
+	if err == nil && strings.TrimSpace(string(output)) != "continued" {
+		t.Fatalf("state %s: output %q", state, output)
+	}
+	return err
+}
+
+func TestDesktopUpdateContinuesWhenDesktopWasNeverOpened(t *testing.T) {
+	for _, state := range []string{"missing", "unloaded", "running"} {
+		if err := runStopDefaultDesktop(t, state); err != nil {
+			t.Fatalf("state %s stopped the update: %v", state, err)
+		}
+	}
+	if err := runStopDefaultDesktop(t, "stuck"); err == nil {
+		t.Fatal("a Desktop that keeps running must still stop the update")
+	}
+}
+
+// #1480: exit 5 alone does not prove the service is absent. Never start
+// installing or move the user's profile after a failed query or stop.
+func TestDefaultDesktopStopFailureBlocksUpdateAndRestore(t *testing.T) {
+	for _, code := range []int{5, 23, 42} {
+		for _, action := range []string{"update", "restore"} {
+			t.Run(action+strconv.Itoa(code), func(t *testing.T) {
+				home, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				profile := filepath.Join(home, ".config/Claude")
+				if err := os.MkdirAll(profile, 0700); err != nil {
+					t.Fatal(err)
+				}
+				const service = `sudo() { "$@"; }
+systemctl() {
+  case "$1" in
+    show|cat) if [ "$STATUS" = 42 ]; then return 42; fi; echo loaded ;;
+    stop) return "$STATUS" ;;
+  esac
+}
+`
+				cmd := exec.Command("sh", "-c", service+"set -e\n"+stopDefaultDesktop+"\ntouch \"$HOME/install\"")
+				if action == "restore" {
+					cmd = exec.Command("bash", "-c", service+linuxAccountDesktop, "--", "default", "default", "stop", "legacy", "restore-default")
+				}
+				cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "STATUS=" + strconv.Itoa(code)}
+				out, err := cmd.CombinedOutput()
+				if err == nil || cmd.ProcessState.ExitCode() != code {
+					t.Fatalf("want exit %d, got %v %s", code, err, out)
+				}
+				if _, err := os.Stat(profile); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(filepath.Join(home, "install")); !os.IsNotExist(err) {
+					t.Fatal("started installing")
+				}
+			})
+		}
 	}
 }

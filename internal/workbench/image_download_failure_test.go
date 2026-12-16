@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 )
 
 // #629: every Debian image location failed; the message names each mirror,

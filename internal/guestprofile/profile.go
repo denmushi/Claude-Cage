@@ -13,8 +13,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
-	"github.com/sylvinus/agent-vm/internal/host"
 )
 
 const Filename = "guest-profile.json"

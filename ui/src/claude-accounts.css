@@ -69,11 +69,13 @@
   gap: 8px;
   min-width: 0;
 }
+/* One row: the status text next to the title comes and goes while usage is
+   queried. Wrapping would move the actions down and back each time, so the
+   status text shrinks with an ellipsis instead. */
 .claude-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
   gap: 10px 16px;
   margin-bottom: 14px;
 }
@@ -82,6 +84,20 @@
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+.claude-toolbar-title h4 {
+  flex: none;
+}
+.claude-toolbar-title .claude-toolbar-status {
+  display: block; /* text-overflow does not apply to a flex container */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.claude-toolbar-title .claude-toolbar-status svg {
+  vertical-align: -2px;
+  margin-inline-end: 5px;
 }
 .claude-toolbar-title h4 {
   display: inline-flex;
@@ -114,6 +130,17 @@
   gap: 8px;
   flex: none;
 }
+/* On narrow panels long translations need two stable rows. Status changes
+   then affect neither the actions' position nor the list below them. */
+@container (max-width: 600px) {
+  .claude-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .claude-toolbar-actions {
+    flex-wrap: wrap;
+  }
+}
 .claude-toolbar-actions button {
   min-height: 34px;
   padding: 6px 12px;
@@ -137,6 +164,9 @@
   border-radius: 12px;
   background: var(--chrome);
   animation: popover-in 140ms var(--ease-out);
+}
+.claude-scheduling-card > .check-line {
+  margin: 0;
 }
 .claude-scheduling-grid {
   display: grid;
@@ -226,6 +256,7 @@
   color: var(--strong);
 }
 .claude-profile-rename input { min-width: 0; flex: 1; height: 34px !important; }
+.claude-login-terminal { position: relative; height: min(48vh, 360px); }
 .claude-add-profile button { min-height: 34px; flex: none; }
 .claude-profiles .account-error, .claude-profile-note { margin: 0 0 10px; font-size: 0.85rem; }
 .claude-profile-note { color: var(--muted); }
@@ -557,6 +588,7 @@
 .claude-profile-empty p { margin: 6px 0; font-weight: 550; }
 .claude-profile-empty small { color: var(--muted); }
 .claude-tab-profile { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 48%; color: var(--muted); font-size: 0.78rem; }
+.session-worktree-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 36%; color: var(--muted); font-size: 0.78rem; }
 @container (max-width: 460px) {
   .claude-quota-grid,
   .claude-quota-grid:has(.claude-quota-stale) {
@@ -606,3 +638,5 @@
 .claude-add-form {display:grid;gap:12px;margin-top:10px;padding:12px;border:1px solid var(--line);border-radius:6px;}
 .claude-add-form label {display:grid;gap:5px;}
 .claude-add-form > div {display:flex;gap:8px;}
+
+.claude-add-form > div {flex-wrap:wrap;}

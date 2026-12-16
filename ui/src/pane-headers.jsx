@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Archive, ArrowLeft, ArrowRight, ChevronRight, FolderOpen,
+import { Columns2, Rows2, Archive, ArrowLeft, ArrowRight, ChevronRight, FolderOpen,
   Globe2, Cookie, Settings, Puzzle, ScanEye, Maximize2, MoreHorizontal, PanelLeftOpen, Plus, RefreshCw, X } from "lucide-react";
 import { BrowserVaultBar } from "./password-vault";
 import { WorkspaceTabs } from "./workspace-tabs";
@@ -9,7 +9,7 @@ import { BrowserCookies } from "./browser-cookies";
 import { BrowserHistory } from "./browser-history";
 import { BrowserAddressBar } from "./browser-address-bar";
 import { tabName } from "./workspace-state.mjs";
-import { shortcut } from "./platform.mjs";
+import { isMac, shortcut } from "./platform.mjs";
 import logo from "./logo.png";
 import { useTranslation } from "./interface-language.mjs";
 
@@ -23,7 +23,7 @@ export const ExpandPane = ({ onClick }) => { const tr = useTranslation(); return
   aria-label={tr("退出分屏")} title={tr("在整个工作区显示此页")} onClick={onClick}><Maximize2 size={14} /></button>; };
 
 export function TerminalHeader({ tab, contentWorkspace, project, metadata, terminalDetail, terminalDetailHint,
-  accountControl, onHome, busy, onClose, sidebarButton, exitButton, location, triggerRef, menu }) {
+  accountControl, onHome, canSplit, onSplit, busy, onClose, sidebarButton, exitButton, location, triggerRef, menu }) {
   const tr = useTranslation();
   // Matches closeTab: only a running conversation terminal is archived; an ended one is just closed.
   const archives = tab?.cli_session_id && !tab.closed;
@@ -52,11 +52,19 @@ export function TerminalHeader({ tab, contentWorkspace, project, metadata, termi
       </div>
       <div className="heading-actions">
         {accountControl}
+        {canSplit && <>
+          <button type="button" className="icon-button" title={tr("向右拆分")} aria-label={tr("向右拆分")}
+            aria-haspopup="menu" data-terminal-location={location + "-right"} disabled={busy}
+            onClick={event => onSplit("right", event.currentTarget)}><Columns2 size={15} /></button>
+          <button type="button" className="icon-button" title={tr("向下拆分")} aria-label={tr("向下拆分")}
+            aria-haspopup="menu" data-terminal-location={location + "-bottom"} disabled={busy}
+            onClick={event => onSplit("bottom", event.currentTarget)}><Rows2 size={15} /></button>
+        </>}
         {tab && (
           <button
             className="icon-button"
             aria-label={archives ? tr("归档当前会话") : tr("关闭当前标签")}
-            title={shortcut(archives ? "归档当前会话 ⌘W" : "关闭当前标签 ⌘W")}
+            title={`${tr(archives ? "归档当前会话" : "关闭当前标签")} ${shortcut(isMac ? "⌘W" : "⌘⇧W")}`}
             onClick={onClose}
             disabled={busy}
           >
@@ -79,7 +87,7 @@ export function BrowserTabRail({ tabs, metadata, active, ready, busy, splitDrag,
   return <aside className="chrome browser-tab-rail" aria-label={tr("竖排标签栏")}>
     <div className="browser-tab-rail-heading">
       {sidebarButton}<strong>{tr("标签页")}</strong>
-      <button className="icon-button browser-new-tab" aria-label={tr("新建网页")} title={shortcut("新建网页 ⌘T")}
+      <button className="icon-button browser-new-tab" aria-label={tr("新建网页")} title={`${tr("新建网页")} ${shortcut("⌘T")}`}
         disabled={!ready || busy} onClick={onNew}><Plus size={17} /></button>
     </div>
     <WorkspaceTabs tabs={tabs} saved={metadata} active={active} label={tr("浏览器标签页")} vertical
@@ -88,7 +96,7 @@ export function BrowserTabRail({ tabs, metadata, active, ready, busy, splitDrag,
   </aside>;
 }
 
-export function BrowserHeader({ vault, onManageVault, tab, tabs, metadata, ready, busy, focused, compact, triggerRef, vertical,
+export function BrowserHeader({ loginReturn, vault, onManageVault, tab, tabs, metadata, ready, busy, focused, compact, triggerRef, vertical,
   sidebarButton, exitButton, splitDrag, onSelect, onClose, onRename, onPin, onReorder, onNew,
   location, menu, back, forward, action, onNavigate, onOpen, onNewPrivate, onNewRegular, onCloseBrowser, onSettings, onReload, downloads, onStatus, onEditor, onRecover, recoveringEditor }) {
   const tr = useTranslation();
@@ -149,7 +157,7 @@ export function BrowserHeader({ vault, onManageVault, tab, tabs, metadata, ready
         ref={triggerRef}
         data-terminal-location={location}
         aria-label={tr("新建网页")}
-        title={shortcut("新建网页 ⌘T")}
+        title={`${tr("新建网页")} ${shortcut("⌘T")}`}
         disabled={!ready || busy}
         onClick={onNew}
       >
@@ -188,6 +196,9 @@ export function BrowserHeader({ vault, onManageVault, tab, tabs, metadata, ready
           <RefreshCw size={15} />
         </button>
       </div>
+      {loginReturn}
+      {tab.resumeAuthorization && <button type="button" disabled={!ready || busy}
+        onClick={() => action("/browser/resume-authorization", { id: tab.id })}>{tr("返回 Code 授权页")}</button>}
       <BrowserAddressBar tab={tab} tabs={tabs} ready={ready} onNavigate={onNavigate} onSelect={onSelect} />
       <BrowserFavorites current={tab} shortcuts={focused} ready={ready && !busy} onOpen={onOpen} />
       <BrowserDownloads downloads={downloads} ready={ready && !busy} onStatus={onStatus} />

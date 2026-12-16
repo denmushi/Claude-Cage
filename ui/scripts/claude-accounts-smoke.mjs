@@ -11,6 +11,9 @@ let failRefresh = false;
 let revokeAtAutoLaunch = false;
 let accountRequests = 0;
 const usageRequests = [];
+const scheduling = { mode: "balanced", switch_policy: "ask" };
+const initialAccounts = Promise.withResolvers();
+let savingUsage;
 let heldRefresh = null;
 let offlineUsage = false;
 let panelWorker = false;
@@ -137,6 +140,44 @@ async function checkLocalCountdown() {
   await row.getByText("5 分钟前", { exact: true }).waitFor();
 }
 
+async function checkManualUsage() {
+  const settings = page.getByRole("button", { name: "均衡分配", exact: true });
+  const toggle = page.getByRole("checkbox", { name: "仅手动查询额度" });
+  await settings.click();
+  assert.equal(await toggle.isChecked(), false);
+  // Another window changed handoff consent since this panel was loaded.
+  scheduling.switch_policy = "wait";
+  savingUsage = Promise.withResolvers();
+  const save = page.waitForRequest(r => r.url().endsWith("/api/claude-accounts") && r.postDataJSON()?.action === "scheduling");
+  await toggle.press("Space");
+  await save;
+  assert.ok(await toggle.evaluate(node => node === document.activeElement), "saving the manual preference lost focus");
+  await page.keyboard.press("Space");
+  savingUsage.resolve();
+  await page.getByText("点击“检查状态”更新额度。没有有效读数时，自动接续会等待。").waitFor();
+  assert.ok(await toggle.evaluate(node => node === document.activeElement));
+  assert.equal(usageRequests.filter(r => r.action === "scheduling").length, 1);
+  assert.deepEqual(scheduling, { mode: "balanced", switch_policy: "wait", manual_usage_only: true });
+  await page.getByRole("button", { name: "工作台", exact: true }).click();
+  const before = usageRequests.length;
+  await openAccounts();
+  await settings.click();
+  assert.equal(await toggle.isChecked(), true);
+  await page.clock.runFor(25_000);
+  assert.ok(!usageRequests.slice(before).some(r => r.action === "usage_panel" || r.visible),
+    "manual mode must neither start a batch nor poll the idle panel");
+  const row = profileCard("工作");
+  await row.getByText("64%", { exact: true }).waitFor();
+  const refreshed = page.waitForResponse(r => r.url().endsWith("/api/claude-accounts") && r.request().postDataJSON()?.action === "refresh");
+  await row.getByRole("button", { name: "检查状态" }).click();
+  await refreshed;
+  assert.deepEqual(usageRequests.slice(before).filter(r => r.action === "refresh").map(r => r.id), [profiles[0].id]);
+  const resumed = page.waitForResponse(r => r.url().endsWith("/api/claude-accounts") && r.request().postDataJSON()?.action === "usage_panel");
+  await toggle.click();
+  await resumed;
+  assert.equal(scheduling.manual_usage_only, false);
+}
+
 async function checkUsagePanel() {
   const profile = profiles[0];
   const waves = () => usageRequests.filter((r) => r.action === "usage_panel").length;
@@ -197,7 +238,12 @@ try {
     accountRequests++;
     const body = route.request().postDataJSON();
     usageRequests.push({ ...body, visible: new URL(route.request().url()).searchParams.get("panel") === "visible" });
-    if (body) assert.ok(["update", "refresh", "cancel", "usage_panel"].includes(body.action));
+    if (body) assert.ok(["update", "refresh", "cancel", "usage_panel", "scheduling"].includes(body.action));
+    await initialAccounts.promise;
+    if (body?.action === "scheduling") {
+      await savingUsage?.promise;
+      Object.assign(scheduling, body.scheduling);
+    }
     if (defaultLogin && !detectionError && !offlineUsage && !profiles.some(a => a.identity === defaultLogin.identity)) {
       profiles.push({ ...defaultLogin, number: profiles.length + 1, id: "default-" + defaultLogin.identity,
         source: "default", label: defaultLogin.email, enabled: false, status: "ready" });
@@ -214,7 +260,7 @@ try {
     if (body?.action === "refresh" && heldRefresh) await heldRefresh.promise;
     const refreshed = body?.action === "refresh" && profiles.find(a => a.id === body.id);
     if (refreshed?.source === "default") Object.assign(refreshed, { usage_status: "unavailable", usage_checked_at: now });
-    return route.fulfill({ json: { accounts: profiles, detection_status: offlineUsage ? "offline" : detectionError ? "unavailable" : defaultLogin ? "ready" : "signed_out",
+    return route.fulfill({ json: { accounts: profiles, scheduling, detection_status: offlineUsage ? "offline" : detectionError ? "unavailable" : defaultLogin ? "ready" : "signed_out",
       detection_error: detectionError, login_notice: lastLoginNotice, usage_panel_running: panelWorker,
       usage_unavailable_reason: usageUnavailable } });
   });
@@ -228,7 +274,7 @@ try {
     if (automatic && revokeAtAutoLaunch) { selected.enabled = false; revokeAtAutoLaunch = false; }
     if (body.kind === "claude" && automatic && profiles.length && !selected?.enabled)
       return route.fulfill({ status: 409, contentType: "text/plain; charset=utf-8", body: "没有可用 Claude 账号" });
-    const terminal = { id: String(starts.length), title: "终端 " + starts.length, kind: body.kind,
+    const terminal = { id: String(starts.length), title: "终端 " + starts.length, kind: body.kind, worktree: body.worktree,
       workspace: body.workspace || state.settings.workspace, background_login: body.background_login,
       claude_account_id: selected?.id, claude_account_source: selected?.source };
     state.terminals.push(terminal);
@@ -239,15 +285,20 @@ try {
   await page.getByRole("button", { name: /^在 .* 新建终端$/ }).waitFor();
   assert.equal(usageRequests.filter((r) => r.action === "usage_panel").length, 0, "launching the workbench must not query subscription usage");
   const plus = page.getByRole("button", { name: /^在 .* 新建终端$/ });
-  const launchClaude = async (account, handoff = false, expectedDefault) => {
+  const launchClaude = async (account, handoff = false, expectedDefault, worktreeName) => {
     await plus.click();
     await page.getByRole("menuitem", { name: /Claude 终端$/ }).press("Enter");
     const picker = page.getByRole("combobox", {name:"启动账号"});
+    const worktree = page.getByRole("checkbox", {name:"在独立 Git 工作树中启动"});
     if (expectedDefault) {
-      await picker.click();
+      const before = await worktree.boundingBox();
+      await picker.press("ArrowDown");
       await page.getByRole("option", { selected: true }).and(page.locator(`[data-value="${expectedDefault}"]`)).waitFor();
+      assert.deepEqual(await worktree.boundingBox(), before);
       assert.equal(await page.getByRole("option", { name: "自动选择账号" }).getAttribute("aria-disabled"), String(expectedDefault !== "auto"));
       await picker.press("Escape");
+      assert.equal(await picker.evaluate(node => node === document.activeElement), true);
+      assert.deepEqual(await worktree.boundingBox(), before);
     }
     if (account) await chooseInline(picker, account);
     const checkbox = page.getByRole("checkbox", {name:"额度用尽后自动接续"});
@@ -256,7 +307,16 @@ try {
       await checkbox.check();
       await page.getByText(/目前没有同组备用账号/).waitFor();
     }
-    await page.getByRole("button", {name:"创建 Claude Code 终端"}).click();
+    const create = page.getByRole("button", {name:"创建 Claude Code 终端"});
+    assert.equal(await worktree.isChecked(), false);
+    if (worktreeName !== undefined) {
+      await worktree.check();
+      const name = page.getByRole("textbox", {name:"工作树名称"});
+      await name.fill("../outside");
+      assert.ok(await create.isDisabled());
+      await name.fill(worktreeName);
+    }
+    await create.click();
   };
   const back = () => page.getByRole("button", { name: "工作台", exact: true }).click();
   const rename = async (before, label) => {
@@ -269,8 +329,12 @@ try {
   profiles.push({ id: "desktop-only", source: "managed", email: "desktop@example.test",
     label: "Desktop 账号", status: "signed_out", code_unlinked: true, desktop_status: "ready" });
   await openAccounts();
+  const allocation = page.getByRole("button", { name: "均衡分配", exact: true });
+  assert.ok(await allocation.isDisabled(), "a slow first read exposed placeholder settings for editing");
+  initialAccounts.resolve();
   const desktopOnly = profileCard("Desktop 账号");
   await desktopOnly.getByText("Code 待授权", { exact: true }).waitFor();
+  assert.ok(await allocation.isEnabled());
   assert.ok(await desktopOnly.getByRole("button", { name: "检查状态" }).isDisabled());
   assert.ok(await desktopOnly.getByRole("button", { name: "授权 Code", exact: true }).isEnabled());
   assert.equal(await desktopOnly.getByText("请用原账号重新登录。").count(), 0);
@@ -355,10 +419,10 @@ try {
   await launchClaude(undefined, false, "auto");
   await page.getByText("没有可用 Claude 账号", { exact: true }).waitFor();
   assert.equal(await page.getByRole("tab", { name: /^终端 / }).count(), 1);
-  await launchClaude("one", true, "one");
+  await launchClaude("one", true, "one", "topic-a");
   await page.getByRole("tab", { name: "终端 4 · 工作", exact: true }).waitFor();
-  await page.getByText("Claude · 工作", { exact: true }).waitFor();
-  assert.deepEqual(starts.at(-1), { workspace: state.settings.workspace, kind: "claude", claude_account_id:"one", auto_handoff:true });
+  await page.getByText("Claude · 工作 · 工作树 topic-a", { exact: true }).waitFor();
+  assert.deepEqual(starts.at(-1), { workspace: state.settings.workspace, kind: "claude", claude_account_id:"one", auto_handoff:true, worktree:"topic-a" });
 
   const identityA = { identity: "a-in-org", email: "a@example.test", organization: "Org", plan: "Pro" };
   defaultLogin = identityA;
@@ -430,7 +494,7 @@ try {
   await page.getByRole("tab", { name: "终端 5 · 个人", exact: true }).click();
   await page.getByText("Claude · 个人（启动时账号）", { exact: true }).waitFor();
   await page.getByRole("tab", { name: "终端 4 · 工作", exact: true }).click();
-  await page.getByText("Claude · 工作", { exact: true }).waitFor();
+  await page.getByText("Claude · 工作 · 工作树 topic-a", { exact: true }).waitFor();
   assert.equal(starts.length, 5, "changing the environment identity must never replay a session");
   detectionError = "无法读取普通终端状态";
   await openAccounts();
@@ -446,17 +510,45 @@ try {
   await openAccounts();
   await card.getByRole("checkbox", { name: "参与自动分配" }).click();
   await card.getByRole("checkbox", { checked: false }).waitFor();
+  const input = Promise.withResolvers();
+  let received = "";
+  await page.routeWebSocket("**/api/terminals/6/stream?**", socket => {
+    socket.onMessage(raw => {
+      const message = JSON.parse(String(raw));
+      if (message.type === "input") {
+        received += message.data;
+        if (received.endsWith("\r")) input.resolve(received);
+      }
+    });
+    socket.send(Buffer.from("Paste code here if prompted > "));
+  });
   await card.getByRole("button", { name: "重新授权 Code" }).click();
   await page.getByText("正在等待 Claude 授权…").waitFor();
   assert.equal(await page.getByRole("tab", { name: /终端 6/ }).count(), 0);
   assert.deepEqual(starts.at(-1), { kind: "claude-login", claude_account_id: "one", background_login:true });
+  assert.equal(await page.getByText(lastLoginNotice, {exact:true}).count(), 0);
+  // Another window already has a login for a different account. The next
+  // catalog poll must leave this window attached to its own terminal.
+  state.terminals.unshift({ id: "other-login", kind: "claude-login", background_login: true, claude_account_id: "two" });
+  await page.waitForResponse(response => response.url().endsWith("/api/terminals") && response.request().method() === "GET");
+  await page.getByRole("button", {name:"打开授权终端"}).click();
+  const loginTerminal = page.getByRole("dialog", {name:"Claude 账号登录"});
+  await loginTerminal.getByText("Paste code here if prompted >", {exact: true}).waitFor();
+  await loginTerminal.locator(".xterm-helper-textarea").pressSequentially("fixture-code");
+  await loginTerminal.locator(".xterm-helper-textarea").press("Enter");
+  assert.equal(await Promise.race([input.promise, page.waitForTimeout(3000)]), "fixture-code\r");
+  state.terminals.shift();
+  lastLoginNotice = "本次登录未完成。";
   state.terminals.at(-1).closed = true;
+  await loginTerminal.waitFor({state:"hidden"});
+  await page.getByText(lastLoginNotice, {exact:true}).waitFor();
   await page.getByText("正在等待 Claude 授权…").waitFor({state:"hidden"});
   await back();
   assert.ok(!state.requests.some((r) => r.path.startsWith("/claude-desktop") && r.method === "POST"));
   await checkUsagePanel();
   await checkLongAccountList();
   await checkLocalCountdown();
+  await checkManualUsage();
   assert.deepEqual(errors, []);
   console.log("Claude account UI: background authorization, automatic account recognition, manual selection and quota handoff, identity change, quota, terminal affinity, accessible scrolling and countdown passed.");
 } finally {

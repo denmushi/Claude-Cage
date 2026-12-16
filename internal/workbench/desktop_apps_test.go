@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 )
 
 func TestDesktopAppInstanceIsNeutralAndStable(t *testing.T) {
@@ -212,8 +212,8 @@ func TestDesktopAppSessionUsesHiDPIAndDynamicScaling(t *testing.T) {
 		`printf '%s\n' "$display_scale" > "$XDG_RUNTIME_DIR/base-display-scale"`,
 		`geometry=$(awk -v scale="$display_scale" 'BEGIN {printf "%dx%d", 1280 * scale, 800 * scale}')`,
 		`-geometry "$geometry"`,
-		`/usr/local/bin/cage-display-governor`,
-		`Xft/DPI %s\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI %s\n`,
+		`/usr/local/libexec/display-governor`,
+		`Xft/DPI %s\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI %s\nXft/Antialias 1\nXft/Hinting 1\nXft/HintStyle "hintslight"\nXft/RGBA "none"\n`,
 		`printf '%s\n' "$!" > "$XDG_RUNTIME_DIR/xsettings.pid"`,
 		`theme-variant`,
 		`_NET_WM_STATE_MAXIMIZED_HORZ`,

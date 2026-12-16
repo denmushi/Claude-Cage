@@ -42,3 +42,9 @@ func TestHiddenCommandChild(t *testing.T) {
 	fmt.Printf("console=%d\n", window)
 	fmt.Fprintln(os.Stderr, "stderr-captured")
 }
+
+func TestCurrentBootOptionsReadableWithoutElevation(t *testing.T) {
+	if _, err := currentBootOptions(); err != nil {
+		t.Fatalf("SystemStartOptions: %v", err)
+	}
+}

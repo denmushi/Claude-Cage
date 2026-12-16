@@ -51,7 +51,8 @@ jobs:
           node scripts/check-repository-files.mjs
           node scripts/check-script-syntax.mjs
           node scripts/check-version.mjs
-          node --test scripts/check-script-syntax.test.mjs scripts/release-version.test.mjs scripts/release-control.test.mjs scripts/prepare-release-assets.test.mjs scripts/esigner.test.mjs scripts/contribution-invite.test.mjs scripts/issue-system-labels.test.mjs scripts/fetch-build-artifact.test.mjs scripts/is-main-module.test.mjs scripts/bundle-qemu-sources.test.mjs scripts/agent-bootstrap.test.mjs scripts/npm-launcher.test.mjs scripts/macos-build-env.test.mjs
+          node scripts/check-native-actions.mjs
+          node --test scripts/check-script-syntax.test.mjs scripts/release-version.test.mjs scripts/release-control.test.mjs scripts/prepare-release-assets.test.mjs scripts/esigner.test.mjs scripts/contribution-invite.test.mjs scripts/issue-system-labels.test.mjs scripts/fetch-build-artifact.test.mjs scripts/is-main-module.test.mjs scripts/bundle-qemu-sources.test.mjs scripts/agent-bootstrap.test.mjs scripts/npm-launcher.test.mjs scripts/macos-build-env.test.mjs scripts/ui-install.test.mjs scripts/proxy-core.test.mjs scripts/test-proxy-core.test.mjs scripts/package-size-report.test.mjs scripts/mobile-build.test.mjs mobile/android/request-codes.test.mjs deploy/cloud/identity-cleanup.test.mjs
           pwsh -NoProfile -File scripts/test-windows-signing.ps1
       - name: Validate workflow syntax
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.11 -color
@@ -59,7 +60,7 @@ jobs:
         run: |
           node internal/cage/device-observation.test.mjs
           node internal/cage/browser-audit.test.mjs
-          node --test internal/cage/browser-cookies.test.mjs internal/cage/tailnet-client.test.mjs ui/scripts/cursor-fallback.test.mjs
+          node --test internal/cage/browser-cookies.test.mjs ui/scripts/cursor-fallback.test.mjs
   browser-popups:
     needs: workflow-checks
     # The Debian guest controller is Linux-only; hosts never run it directly.
@@ -73,7 +74,19 @@ jobs:
         with:
           node-version: 24
       - name: Install isolation and display tools
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap xvfb
+        run: |
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::ForceIPv4 "true";\n' | sudo tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            existing=$(cat /etc/apt/apt-mirrors.txt)
+            {
+              printf '%s\n' \
+                http://mirrors.edge.kernel.org/ubuntu/ \
+                http://mirrors.mit.edu/ubuntu/ \
+                http://mirror.math.princeton.edu/pub/ubuntu/
+              printf '%s\n' "$existing"
+            } | awk 'NF && !seen[$0]++' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          sudo apt-get update && sudo apt-get install -y bubblewrap xvfb
       - name: Test real Chromium popups through the guest browser controller
         run: |
           prefix="$RUNNER_TEMP/popup-playwright"
@@ -83,6 +96,52 @@ jobs:
           test -x "$CAGE_BROWSER_TEST_CHROMIUM" || { echo 'Chromium is required; popup tests must not skip.' >&2; exit 1; }
           export CAGE_BROWSER_TEST_CHROMIUM
           xvfb-run -a node --test internal/cage/browser-popup.integration.mjs
+  linux-integration:
+    needs: workflow-checks
+    # A hosted VM, not a container: the proxy lifecycle binds a physical
+    # network interface and the VM boot needs /dev/kvm.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start, route through and stop the bundled proxy core
+        run: |
+          bash scripts/fetch-linux-proxy-core.sh
+          node scripts/test-proxy-core.mjs _output/linux-deps/mihomo --lifecycle
+      - name: Install QEMU and open KVM to this user
+        run: |
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::ForceIPv4 "true";\n' | sudo tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            existing=$(cat /etc/apt/apt-mirrors.txt)
+            {
+              printf '%s\n' \
+                http://mirrors.edge.kernel.org/ubuntu/ \
+                http://mirrors.mit.edu/ubuntu/ \
+                http://mirror.math.princeton.edu/pub/ubuntu/
+              printf '%s\n' "$existing"
+            } | awk 'NF && !seen[$0]++' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules > /dev/null
+          sudo udevadm control --reload-rules
+          # Wait for the rule to be applied before checking it.
+          sudo udevadm trigger --name-match=kvm --settle
+          ls -l /dev/kvm
+          test -w /dev/kvm
+      - name: Boot a Debian VM and check its shares and network policy
+        # First run on a hosted runner: reported, not yet required. Remove
+        # continue-on-error once it has passed on main.
+        continue-on-error: true
+        run: make test-vm
   macos:
     needs: workflow-checks
     uses: ./.github/workflows/macos-build.yml

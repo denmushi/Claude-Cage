@@ -37,6 +37,12 @@ try {
   await page.route("**/api/desktop-instances**", async (route) => {
     const req = route.request();
     const path = new URL(req.url()).pathname.replace("/api", "");
+    if (path === "/desktop-instances/restore-default" && req.method() === "POST") {
+      assert.deepEqual(req.postDataJSON(), {confirm:true});
+      defaultRemoved = false;
+      instances.push({id:"default", number:0, label:"默认 Desktop", running:false});
+      return route.fulfill({json:instances.at(-1)});
+    }
     if (path === "/desktop-instances" && req.method() === "GET") {
       return route.fulfill({ json: { supported: true, accounts, instances, redirects: {}, default_removed: defaultRemoved } });
     }
@@ -195,6 +201,16 @@ try {
   await page.getByRole("button", { name: "#01 工作账号 · 运行中", exact: true }).waitFor();
   await page.getByRole("button", { name: "待登录 Desktop · 运行中", exact: true }).waitFor();
 
+  await page.getByRole("button",{name:"新建 Desktop",exact:true}).click();
+  await page.getByRole("button",{name:"恢复默认 Desktop",exact:true}).click();
+  const restore = page.getByRole("dialog",{name:"恢复默认 Desktop",exact:true});
+  await restore.getByRole("button",{name:"取消",exact:true}).click();
+  assert.equal(defaultRemoved, true);
+  await page.getByRole("button",{name:"恢复默认 Desktop",exact:true}).click();
+  await restore.getByRole("button",{name:"恢复默认 Desktop",exact:true}).click();
+  await restore.waitFor({state:"hidden"});
+  assert.equal(defaultRemoved, false);
+  assert.equal(instances.filter(d=>d.id==="default").length, 1);
   assert.deepEqual(errors, []);
   console.log("PASS: desktop instance rename, default delete, flat single-instance mode, create-to-tree transition, and account preservation");
 } finally {

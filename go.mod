@@ -1,4 +1,4 @@
-module github.com/sylvinus/agent-vm
+module github.com/Lee-xeo/Claude-Cage
 
 go 1.26.10
 
@@ -24,6 +24,7 @@ require (
 	github.com/coreos/go-semver v0.3.1
 	github.com/docker/go-units v0.5.0
 	github.com/google/uuid v1.6.0
+	github.com/ip2location/ip2proxy-go/v4 v4.2.0
 	github.com/klauspost/compress v1.18.5
 	github.com/lima-vm/lima/v2 v2.0.0
 	github.com/lima-vm/sshocker v0.3.11
@@ -140,6 +141,7 @@ require (
 	gopkg.in/op/go-logging.v1 v1.0.0-20160211212156-b2cb9fa56473 // indirect
 	gopkg.in/tomb.v1 v1.0.0-20141024135613-dd632973f1e7 // indirect
 	gvisor.dev/gvisor v0.0.0-20240916094835-a174eb65023f // indirect
+	lukechampine.com/uint128 v1.2.0 // indirect
 )
 
 require (

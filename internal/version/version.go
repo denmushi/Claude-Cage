@@ -2,7 +2,7 @@
 package version
 
 import (
-	agentvm "github.com/sylvinus/agent-vm"
+	agentvm "github.com/Lee-xeo/Claude-Cage"
 	"strings"
 )
 

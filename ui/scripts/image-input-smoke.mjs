@@ -28,7 +28,7 @@ await page.route("**/api/input/image", async (route) => {
       ? { status: 502, contentType: "text/plain; charset=utf-8", body: "测试：图片传递失败" }
       : {
           json: {
-            path: "/home/cage/.local/share/cage/attachments/image-test.png",
+            path: "/home/cage/.local/share/workbench/attachments/image-test.png",
             ok: true,
           },
         },
@@ -205,16 +205,14 @@ try {
   await imageEvent(".xterm-helper-textarea", "paste");
   await poll(() => received.length === 3);
   await page.keyboard.press("Enter");
-  assert.equal(messages.filter((m) => m.type === "input").length, 0);
+  // xterm may batch the path and Enter in the same WebSocket message.
+  // The PTY must receive these bytes in order, regardless of framing.
+  const input = () => messages.filter(m => m.type === "input").map(m => m.data).join("");
+  assert.equal(input(), "");
   release();
-  await poll(() => messages.filter((m) => m.type === "input").length === 2);
-  assert.deepEqual(
-    messages.filter((m) => m.type === "input").map((m) => m.data),
-    [
-      "\x1b[200~'/home/cage/.local/share/cage/attachments/image-test.png' \x1b[201~",
-      "\r",
-    ],
-  );
+  const expected = "\x1b[200~'/home/cage/.local/share/workbench/attachments/image-test.png' \x1b[201~\r";
+  await poll(() => input().length >= expected.length);
+  assert.equal(input(), expected);
   assert.equal(received[2].target, "terminal");
   fail = true;
   await imageEvent(".xterm-helper-textarea", "paste");
@@ -222,11 +220,9 @@ try {
   await page.keyboard.press("Enter");
   release();
   await page.getByRole("status").filter({ hasText: "图片传递失败" }).waitFor();
-  assert.equal(
-    messages.filter((m) => m.type === "input").length,
-    2,
-    "failed image cancels queued submit",
-  );
+  await page.keyboard.press("x");
+  await poll(() => input().endsWith("x"));
+  assert.equal(input(), expected + "x", "failed image cancels queued submit but accepts new input");
   assert.deepEqual(errors, []);
   console.log(
     "PASS: remote paste/drop PNG, image-before-Enter, unsupported files, local fields, real xterm bracketed path paste and failed-submit cancellation",

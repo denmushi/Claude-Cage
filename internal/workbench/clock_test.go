@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestClockPreferencePersistsWithoutChangingRuntime(t *testing.T) {

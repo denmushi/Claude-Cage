@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { api, native, nativeAvailable } from "./api";
 import { useTranslation } from "./interface-language.mjs";
+import { initializationDirectoryLocked } from "./storage-controls.mjs";
 
 export function InitializationStorage({ value, onChange, disabled }) {
   const tr = useTranslation();
@@ -11,11 +12,11 @@ export function InitializationStorage({ value, onChange, disabled }) {
     if (value) return;
     let live = true;
     api("/environment/storage").then(location => {
-      if (live) onChange({ location, directory: location.suggested_directory || location.directory });
+      if (live) onChange({ location, directory: location.missing ? "" : location.suggested_directory || location.directory });
     }).catch(error => { if (live) setError(error.message); });
     return () => { live = false; };
   }, [Boolean(value), onChange, attempt]);
-  const locked = disabled || !value || value.location.has_environment;
+  const locked = initializationDirectoryLocked({ disabled, value });
   async function choose() {
     try {
       const directory = await native("chooseFolder", { purpose: "environmentStorage" });
@@ -30,7 +31,8 @@ export function InitializationStorage({ value, onChange, disabled }) {
       <input id="initialization-directory" value={value?.directory || ""} disabled={locked} spellCheck={false} placeholder={value ? tr("请输入存储目录的完整路径") : tr("正在读取默认目录…")} onChange={event => onChange({ ...value, directory: event.target.value })} />
       {nativeAvailable() && <button type="button" disabled={locked} onClick={choose}><FolderOpen size={16} />{tr("选择文件夹")}</button>}
     </div>
-    {value?.location.has_environment && <p>{tr("已有虚拟磁盘，继续使用原存储目录。完成初始化后可在设置中迁移。")}</p>}
+    {value?.location.missing && <p role="alert">{tr("环境存储目录已不存在，请选择一个还在的本地文件夹后再启动")}</p>}
+    {value?.location.has_environment && !value.location.missing && <p>{tr("已有虚拟磁盘，继续使用原存储目录。完成初始化后可在设置中迁移。")}</p>}
     {error && <p role="alert">{tr(error)}<button onClick={() => { setError(""); retry(value => value + 1); }}>{tr("重新读取")}</button></p>}
   </section>;
 }

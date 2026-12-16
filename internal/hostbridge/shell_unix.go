@@ -65,6 +65,12 @@ func shellCommand(command, shell string) (*exec.Cmd, error) {
 // hideWindow does nothing here: programs open no window of their own.
 func hideWindow(*exec.Cmd) {}
 
+// Setpgid gives the shell its own group. Signal zero tests membership
+// without delivering a signal. Processes that leave the group are not counted.
+func observeCommandGroup(shell *os.Process) func() bool {
+	return func() bool { return syscall.Kill(-shell.Pid, 0) == nil }
+}
+
 func killTree(cmd *exec.Cmd) {
 	if cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)

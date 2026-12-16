@@ -131,7 +131,7 @@ func (j *Jobs) Close() {
 	}
 }
 
-func (j *Jobs) start(command, shell, dir string, timeout time.Duration) (commandOutput, error) {
+func (j *Jobs) start(command, shell, dir, stdin string, extraEnv map[string]string, timeout time.Duration) (commandOutput, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.ctx.Err() != nil {
@@ -175,7 +175,7 @@ func (j *Jobs) start(command, shell, dir string, timeout time.Duration) (command
 	go func() {
 		defer close(started.done)
 		defer cancel()
-		started.result, started.err = execute(ctx, command, shell, dir, timeout, started.output)
+		started.result, started.err = execute(ctx, command, shell, dir, stdin, extraEnv, timeout, started.output)
 	}()
 	return commandOutput{Job: id, Running: true}, nil
 }

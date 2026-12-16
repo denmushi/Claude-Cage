@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 )
 
 // The entry and the local workload must never share a controller lock,
@@ -70,7 +70,7 @@ func DesktopEntry(fullConfig string, opts DesktopOptions) (DesktopResult, error)
 		if err := host.EnsurePrivateDir(profile); err != nil {
 			return err
 		}
-		exe, err := os.Executable()
+		exe, err := host.Executable()
 		if err != nil {
 			return err
 		}

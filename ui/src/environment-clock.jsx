@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { useTranslation } from "./interface-language.mjs";
+import { activeInterfaceLanguage, useTranslation } from "./interface-language.mjs";
 
 export function EnvironmentClock({ timezone, clock12Hour = false }) {
   const tr = useTranslation();
+  const locale = activeInterfaceLanguage();
   const [now, setNow] = useState(Date.now);
   const formatter = useMemo(() => {
     if (!timezone) return null;
     try {
-      return new Intl.DateTimeFormat("en-GB", {
+      return new Intl.DateTimeFormat(locale, {
         timeZone: timezone,
         weekday: "short",
         hour: "2-digit",
@@ -15,7 +16,7 @@ export function EnvironmentClock({ timezone, clock12Hour = false }) {
         hourCycle: clock12Hour ? "h12" : "h23",
       });
     } catch { return null; }
-  }, [timezone, clock12Hour]);
+  }, [locale, timezone, clock12Hour]);
 
   useEffect(() => {
     let timer;

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 )
 
 type Favorite struct {
@@ -26,9 +27,25 @@ type Favorites struct {
 	Folders []FavoriteFolder `json:"folders"`
 }
 
-func (s *Server) readFavorites() (Favorites, error) {
+// favoriteStore is the profile's bookmarks: one file, read and changed under
+// one lock by the desktop and by a paired phone alike. It needs nothing else
+// of the workbench.
+type favoriteStore struct {
+	once sync.Once
+	mu   sync.Mutex
+	file string
+}
+
+// favorites returns the Server's bookmarks. Servers are also made as plain
+// values, so the store is set up on first use.
+func (s *Server) favorites() *favoriteStore {
+	s.favoriteStore.once.Do(func() { s.favoriteStore.file = filepath.Join(s.profile, "favorites.json") })
+	return &s.favoriteStore
+}
+
+func (c *favoriteStore) read() (Favorites, error) {
 	f := Favorites{Items: []Favorite{}, Folders: []FavoriteFolder{}}
-	b, err := os.ReadFile(filepath.Join(s.profile, "favorites.json"))
+	b, err := os.ReadFile(c.file)
 	if os.IsNotExist(err) {
 		return f, nil
 	}
@@ -74,11 +91,11 @@ func (s *Server) serveFavorites(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "请用电脑的配对码或二维码连接后打开收藏夹。", http.StatusForbidden)
 			return
 		}
-		f, err = s.changeFavorites(change)
+		f, err = s.favorites().change(change)
 		s.phones.mu.Unlock()
 		s.account.mu.Unlock()
 	} else {
-		f, err = s.changeFavorites(change)
+		f, err = s.favorites().change(change)
 	}
 	if err != nil {
 		requestError(w, err)
@@ -87,11 +104,12 @@ func (s *Server) serveFavorites(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, f)
 }
 
-// Read and modify the latest host collection under the same lock on both clients.
-func (s *Server) changeFavorites(input *favoriteChange) (Favorites, error) {
-	s.favoritesMu.Lock()
-	defer s.favoritesMu.Unlock()
-	f, err := s.readFavorites()
+// change reads the latest collection and, given a change, applies and saves
+// it, all under the store's lock.
+func (c *favoriteStore) change(input *favoriteChange) (Favorites, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f, err := c.read()
 	if err != nil || input == nil {
 		return f, err
 	}
@@ -154,7 +172,7 @@ func (s *Server) changeFavorites(input *favoriteChange) (Favorites, error) {
 	default:
 		return f, errors.New("未知收藏操作")
 	}
-	if err := writePrivate(filepath.Join(s.profile, "favorites.json"), f); err != nil {
+	if err := writePrivate(c.file, f); err != nil {
 		return f, errors.New("收藏未能保存，请检查磁盘空间和权限后重试")
 	}
 	return f, nil

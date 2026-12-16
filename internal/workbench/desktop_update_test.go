@@ -128,9 +128,9 @@ func TestUpdaterTrustedStop(t *testing.T) {
 		}},
 		{name: "expired ticket", configure: func(c *controllerClient, s *Server) {
 			u, _ := url.Parse(c.launch.URL)
-			s.mu.Lock()
-			s.tickets[u.Fragment] = time.Now().Add(-time.Second)
-			s.mu.Unlock()
+			s.tickets.mu.Lock()
+			s.tickets.issued[u.Fragment] = sessionTicket{expires: time.Now().Add(-time.Second)}
+			s.tickets.mu.Unlock()
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

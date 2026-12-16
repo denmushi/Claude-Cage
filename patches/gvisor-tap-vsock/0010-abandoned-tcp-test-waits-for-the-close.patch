@@ -1,0 +1,20 @@
+diff -ruN a/pkg/services/forwarder/outbound_test.go b/pkg/services/forwarder/outbound_test.go
+--- a/pkg/services/forwarder/outbound_test.go	2026-11-29 14:19:57.443882357 -0500
++++ b/pkg/services/forwarder/outbound_test.go	2026-11-29 14:19:57.443882357 -0500
+@@ -7,7 +7,6 @@
+ 	"net"
+ 	"net/netip"
+ 	"testing"
+-	"time"
+ 
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ )
+@@ -41,7 +40,7 @@
+ 			if calls != 1 {
+ 				t.Fatalf("dial called %d times", calls)
+ 			}
+-			if err := client.SetDeadline(time.Time{}); !errors.Is(err, io.ErrClosedPipe) {
++			if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+ 				t.Fatalf("denied socket remained open: %v", err)
+ 			}
+ 		})

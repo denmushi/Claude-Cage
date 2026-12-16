@@ -13,13 +13,13 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
-	"github.com/sylvinus/agent-vm/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
 	"golang.org/x/net/http/httpguts"
 )
 
 // This namespace exists only in the Linux guest. Never resolve its paths on
 // the server host or persist them as grants across connections.
-const clientMountRoot = "/run/cage-client-projects"
+const clientMountRoot = "/run/client-projects"
 
 var clientMountID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 var errClientMountGone = errors.New("本机项目共享已断开，请在本机重新选择文件夹")

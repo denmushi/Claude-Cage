@@ -78,6 +78,10 @@ try {
   assert.equal(state.requests.some((item) => item.path === "/account/suspend"), false);
   assert.equal(state.requests.some((item) => item.path === "/stop"), false);
   const downloadID = "de30b5c6-5460-4ebe-bdc6-343cd850ce47";
+  const browserFile = { id: "32bddf3e-aa9e-46aa-94c3-2384b57cef42", state: "downloading", name: "download.csv" };
+  await page.route("**/api/browser/tabs", route => route.fulfill({ json: {
+    tabs: state.tabs, active: state.active, downloads: [browserFile],
+  } }));
   let saved = [];
   await page.route("**/api/input/files/desktop/requests", (route) => route.fulfill({ json: { uploads: [], downloads: [{ id: downloadID, name: "report.pdf", path: "/srv/cage/Downloads/report.pdf", state: "saved", target: "desktop" }] } }));
   await page.route("**/api/browser/files/saved", (route) => route.fulfill({ json: saved }));
@@ -86,6 +90,11 @@ try {
   await page.getByRole("button", { name: "浏览器下载", exact: true }).click();
   const downloads = page.getByRole("dialog", { name: "下载文件" });
   await downloads.getByText("已保存到云端", { exact: true }).waitFor();
+  await downloads.getByText(browserFile.name, { exact: true }).waitFor();
+  Object.assign(browserFile, { state: "saved", path: "/srv/cage/Downloads/download.csv" });
+  await downloads.getByText("云端：" + browserFile.path, { exact: true }).waitFor();
+  assert.ok(nativeCalls.some(item => item.action === "saveBrowserDownload" && item.id === browserFile.id &&
+    item.connection_id === connection), "a cloud download should still offer a local copy");
   assert.equal(await downloads.getByRole("button", { name: "打开文件", exact: true }).count(), 0, "cloud path must not offer a local open action");
   saved = [{ id: downloadID, name: "report.pdf", path: "/tmp/cage-ui/report.pdf", instance_id: instance }];
   await page.evaluate(() => window.dispatchEvent(new Event("cage-download-saved")));

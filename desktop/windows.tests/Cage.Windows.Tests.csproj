@@ -13,6 +13,7 @@
   <ItemGroup>
     <EmbeddedResource Include="../../packaging/windows/installation-files.ps1" LogicalName="Cage.InstallationFiles.ps1" />
     <EmbeddedResource Include="../../packaging/windows/verified-file-deletion.cs" LogicalName="Cage.VerifiedFileDeletion.cs" />
+    <EmbeddedResource Include="../../packaging/windows/installer-exit-codes.nsh" LogicalName="Cage.InstallerExitCodes.nsh" />
     <Compile Include="../windows/UpdatePolicy.cs" Link="UpdatePolicy.cs" />
     <Compile Include="../windows/Backend.cs" Link="Backend.cs" />
     <Compile Include="../windows/UpdateRecovery.cs" Link="UpdateRecovery.cs" />
@@ -20,6 +21,7 @@
     <Compile Include="../windows/CliUpdate.cs" Link="CliUpdate.cs" />
     <Compile Include="../windows/AppUpdater.cs" Link="AppUpdater.cs" />
     <Compile Include="../windows/UpdateInstaller.cs" Link="UpdateInstaller.cs" />
+    <Compile Include="../windows/InstallerExit.cs" Link="InstallerExit.cs" />
     <Compile Include="../windows/Authenticode.cs" Link="Authenticode.cs" />
     <Compile Include="../windows/WindowLayout.cs" Link="WindowLayout.cs" />
   </ItemGroup>
@@ -28,9 +30,17 @@
     <Compile Include="../windows/SharedClipboard.cs" Link="SharedClipboard.cs" />
     <Compile Include="../windows/TrayMenu.cs" Link="TrayMenu.cs" />
     <Compile Include="../windows/WindowChrome.cs" Link="WindowChrome.cs" />
+    <Compile Include="../windows/SingleInstance.cs" Link="SingleInstance.cs" />
+    <Compile Include="../windows/WebMessageReply.cs" Link="WebMessageReply.cs" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" />
   </ItemGroup>
+  <Target Name="RemoveUnusedWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup><Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" /></ItemGroup>
+  </Target>
   <ItemGroup Condition="'$(WindowsNativeInputTests)' != 'true'">
     <Compile Remove="NativeInputTests.cs" />
     <Compile Remove="TrayMenuTests.cs" />
+    <Compile Remove="SingleInstanceTests.cs" />
+    <Compile Remove="WebMessageReplyTests.cs" />
   </ItemGroup>
 </Project>

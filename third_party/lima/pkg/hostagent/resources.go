@@ -56,7 +56,7 @@ func (a *HostAgent) resourceProbeCommand(ctx context.Context, script string) *ex
 		// The bundled Windows SSH client cannot run the probe over Lima's mux socket.
 		args = sshutil.DisableControlMasterOptsFromSSHArgs(args)
 	}
-	args = append(args, "-o", "ConnectTimeout=2", "-o", "ClearAllForwardings=yes", "-T", "-p", strconv.Itoa(a.sshLocalPort), a.instSSHAddress, "--", script)
+	args = append(args, "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes", "-T", "-p", strconv.Itoa(a.sshLocalPort), a.instSSHAddress, "--", script)
 	cmd := exec.CommandContext(ctx, a.sshConfig.Binary(), args...)
 	hideResourceProbe(cmd)
 	cmd.WaitDelay = time.Second

@@ -13,8 +13,9 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 	"github.com/lima-vm/lima/v2/pkg/limatype/filenames"
-	"github.com/sylvinus/agent-vm/internal/paths"
 	"golang.org/x/sys/windows"
 )
 
@@ -96,7 +97,7 @@ func windowsProcessCommandLineCIM(pid int) (string, bool) {
 
 func windowsQEMUCommandMatches(command, dir, name string) bool {
 	args, err := windows.DecomposeCommandLine(command)
-	if err != nil || len(args) == 0 || !strings.EqualFold(filepath.Base(args[0]), "qemu-system-x86_64.exe") {
+	if err != nil || len(args) == 0 || !strings.EqualFold(filepath.Base(args[0]), host.WindowsQEMUExecutable()) {
 		return false
 	}
 	gotName, gotPID := false, false

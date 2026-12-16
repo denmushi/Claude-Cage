@@ -118,10 +118,10 @@ try {
   await writeFile(join(directory, "agent.mjs"), source
     .replaceAll("/home/cage-browser", directory)
     .replaceAll("/usr/local/lib/cage-split", join(directory, "split-extension"))
-    .replace("/etc/claude-cage/browser-control.json", join(directory, "control.json"))
+    .replace("/etc/workbench/browser-control.json", join(directory, "control.json"))
     .replace('spawn(browserBinary, flags', 'spawn(browserBinary, [...flags, "--use-mock-keychain", "--password-store=basic"]')
     .replace(listen, 'server.listen(0, "127.0.0.1", () => console.log("CONTROL_PORT=" + server.address().port));'));
-  for (const name of ["browser-audit", "device-observation", "display-density", "tailnet-client", "browser-visibility", "browser-wheel", "browser-downloads", "browser-uploads", "browser-login", "browser-private", "browser-cookies", "browser-extensions", "browser-vault", "browser-clipboard", "native-input"])
+  for (const name of ["browser-launch", "browser-homepage", "browser-history", "browser-audit", "device-observation", "display-density", "browser-visibility", "browser-wheel", "browser-downloads", "browser-uploads", "browser-login", "browser-private", "browser-cookies", "browser-extensions", "browser-vault", "browser-clipboard", "native-input", "browser-phone", "browser-phone-network"])
     await copyFile(new URL(`../internal/cage/${name}.mjs`, import.meta.url), join(directory, `${name}.mjs`));
   await cp(new URL("../internal/cage/split-extension", import.meta.url), join(directory, "split-extension"), { recursive: true });
   await writeFile(join(directory, "control.json"), JSON.stringify({ token, workspace: directory }));
@@ -138,6 +138,8 @@ try {
   await waitFor(() => eventState?.active === original, "initial browser events");
   assert.equal(eventState.back, false);
   assert.equal(eventState.forward, false);
+  await api("/back", { id: original });
+  assert.equal((await api("/tabs")).tabs.find(t => t.id === original).url, origin + "/first");
   const second = await api("/new", { url: origin + "/second" });
   await waitFor(() => reports.get("/second"), "new tab");
   assert.equal(reports.get("/second").webdriver, false);
@@ -159,6 +161,7 @@ try {
   await waitFor(() => eventState?.active === spa.id && eventState.back === true && eventState.forward === false, "pushState history via events only");
   await api("/back", { id: spa.id });
   await waitFor(() => eventState?.active === spa.id && eventState.back === false && eventState.forward === true, "same-document back via events only");
+  assert.equal((await api("/tabs")).tabs.find(t => t.id === spa.id).url, origin + "/spa");
   await api("/activate", { id: second.id });
   await waitFor(() => eventState?.active === second.id && eventState.back === false && eventState.forward === false, "fresh tab history isolation");
   await api("/activate", { id: original });

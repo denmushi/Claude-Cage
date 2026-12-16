@@ -90,14 +90,15 @@ try {
   await page.getByRole("button", { name: "选择本机文件", exact: true }).click();
   await page.getByRole("dialog", { name: "上传本机文件" }).waitFor({ state: "hidden" });
   assert.ok(nativeCalls.some(call => call.action === "uploadHostFiles"));
-  await poll(() =>
-    nativeCalls.some((call) => call.action === "saveBrowserDownload"),
-  );
-  assert.equal(saved.length, 0, "cancel must not invent a save destination");
   await page.getByRole("button", { name: "浏览器下载", exact: true }).click();
   await page
     .getByText("/Users/test/Cage/Downloads/video.mp4", { exact: true })
     .waitFor();
+  const saves = () => nativeCalls.filter(call => call.action === "saveBrowserDownload");
+  assert.equal(saves().length, 0, "a local browser download in the shared folder should not prompt");
+  await page.getByRole("button", { name: "另存为…", exact: true }).click();
+  await poll(() => saves().length === 1);
+  assert.equal(saved.length, 0, "cancel must not invent a save destination");
   cancelSave = false;
   await page.getByRole("button", { name: "另存为…", exact: true }).click();
   await page
@@ -153,9 +154,16 @@ try {
       nativeCalls.filter((call) => call.action === "browserDownloadAction")
         .length === 3,
   );
+  // Saving to a failed share still offers the complete staged file.
+  const failed = "5e0a07f4-8228-4758-b029-08c06d6d7b09";
+  cancelSave = true;
+  Object.assign(download, { id: failed, name: "failed.txt", state: "downloading", path: "" });
+  await page.getByRole("dialog", { name: "下载文件" }).getByText("failed.txt", { exact: true }).waitFor();
+  Object.assign(download, { state: "failed", retryable: true });
+  await poll(() => saves().some(call => call.id === failed));
   assert.deepEqual(errors, []);
   console.log(
-    "PASS: workbench native picker with opaque selection handle, multiple files, cancel, deferred Save As, canceled Save As keeps fallback, saved path, Open/Reveal IDs",
+    "PASS: native upload picker, local download without a prompt, manual Save As, cancel retains file, saved path and Open/Reveal IDs",
   );
 } finally {
   await browser.close();

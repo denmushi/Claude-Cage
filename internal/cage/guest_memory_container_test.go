@@ -9,6 +9,7 @@ import (
 )
 
 func TestContainerMemorySetupNeverInvokesKernelOrSwapCommands(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash is unavailable")

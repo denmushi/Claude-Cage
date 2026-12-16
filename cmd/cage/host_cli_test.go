@@ -2,6 +2,7 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -28,5 +29,38 @@ func TestClaudeArgumentRouting(t *testing.T) {
 		if err != nil || named != tc.named || !slices.Equal(got, tc.args) {
 			t.Errorf("%q -> %q, named=%v err=%v", tc.args, got, named, err)
 		}
+	}
+}
+
+func TestClaudeCloseOnDisconnectOption(t *testing.T) {
+	for _, tc := range []struct {
+		args, claude []string
+		close        bool
+	}{
+		{nil, nil, false},
+		{[]string{"-c"}, []string{"-c"}, false},
+		{[]string{closeOnDisconnectFlag}, []string{}, true},
+		{[]string{closeOnDisconnectFlag, "-r", "id", "--model", "sonnet"}, []string{"-r", "id", "--model", "sonnet"}, true},
+		{[]string{closeOnDisconnectFlag, "--", "login", ""}, []string{"--", "login", ""}, true},
+		// Only the first word is Cage's. Later, and after "--", it is Claude's.
+		{[]string{"-c", closeOnDisconnectFlag}, []string{"-c", closeOnDisconnectFlag}, false},
+		{[]string{"--", closeOnDisconnectFlag}, []string{"--", closeOnDisconnectFlag}, false},
+		{[]string{closeOnDisconnectFlag, closeOnDisconnectFlag}, []string{closeOnDisconnectFlag}, true},
+		{[]string{closeOnDisconnectFlag + "=1"}, []string{closeOnDisconnectFlag + "=1"}, false},
+	} {
+		options, claude := claudeHostOptions(tc.args)
+		if options.CloseOnDisconnect != tc.close || !slices.Equal(claude, tc.claude) {
+			t.Errorf("%q -> %+v %q; want close=%v %q", tc.args, options, claude, tc.close, tc.claude)
+		}
+	}
+	// The option names the claude command, so routing keeps it with its args.
+	if got, named, err := cageArgs([]string{"claude", closeOnDisconnectFlag, "-c"}); err != nil || named || len(got) != 3 {
+		t.Fatalf("routing: %q %v %v", got, named, err)
+	}
+	if text, ok := subcommandHelp([]string{"claude", closeOnDisconnectFlag}); ok {
+		t.Fatalf("option was answered as help: %q", text)
+	}
+	if !strings.Contains(help, closeOnDisconnectFlag) {
+		t.Fatal("overview does not document the option")
 	}
 }

@@ -12,6 +12,7 @@ import {
   Computer,
   LoaderCircle,
   Plus,
+  RefreshCw,
   Server,
   ShieldCheck,
 } from "lucide-react";
@@ -25,6 +26,7 @@ import logo from "./logo.png";
 import "./remote-hosts.css";
 import { translate, useTranslation } from "./interface-language.mjs";
 import { LanguageSettings } from "./language-settings";
+import { createSessionBootstrapper } from "./workbench-dialog-state.mjs";
 
 const Navigation = createContext(null);
 export const useSSHNavigation = () => useContext(Navigation);
@@ -68,6 +70,7 @@ export function ClientRoot({ children }) {
   const currentText = useRef("");
   const mounted = useRef(false);
   const serial = useRef(0);
+  const retryRef = useRef(null);
   const refresh = useCallback(async () => {
     const query = ++serial.current;
     const value = await api("/client/context");
@@ -114,36 +117,56 @@ export function ClientRoot({ children }) {
     };
     document.addEventListener("visibilitychange", shown);
     window.addEventListener("cage-window-visibility", shown);
-    (async () => {
-      if (location.hash) {
-        await api("/session", { token: location.hash.slice(1) });
-        history.replaceState(null, "", location.pathname);
-      }
-      try {
-        await applyInterfaceLanguage(await api("/client/language"));
-      } catch {
-        // An older controller or an unavailable catalog uses the base UI.
-      }
-      if (!mounted.current) return;
-      setLanguageReady(true);
-      window.dispatchEvent(new Event("cage-session-ready"));
-      started = true;
-      await poll();
-    })().catch((e) => { setError(e.message); setLanguageReady(true); });
+    const bootstrap = createSessionBootstrapper({
+      initialToken: location.hash.slice(1),
+      postSession: (token) => api("/session", { token }),
+      clearHash: () => history.replaceState(null, "", location.pathname),
+      onReady: async () => {
+        try {
+          await applyInterfaceLanguage(await api("/client/language"));
+        } catch {
+          // An older controller or an unavailable catalog uses the base UI.
+        }
+        if (!mounted.current) return;
+        setLanguageReady(true);
+        window.dispatchEvent(new Event("cage-session-ready"));
+      },
+      startPolling: async () => {
+        if (!mounted.current) return;
+        started = true;
+        await poll();
+      },
+      refresh: poll,
+      onError: (message) => {
+        setError(message);
+        setLanguageReady(true);
+      },
+    });
+    retryRef.current = () => bootstrap().catch(() => {});
+    void bootstrap().catch(() => {});
     return () => {
       mounted.current = false;
       clearTimeout(timer);
+      retryRef.current = null;
       document.removeEventListener("visibilitychange", shown);
       window.removeEventListener("cage-window-visibility", shown);
     };
   }, [refresh]);
   if (!languageReady) return null;
+  const reconnect = () => {
+    setError("");
+    if (nativeAvailable()) {
+      void native("reconnect").catch(() => retryRef.current?.());
+      return;
+    }
+    void retryRef.current?.();
+  };
   return (
     <div className="client-shell">
       {error && (
         <div className="client-error error-message" role="alert">
           {tr(error)}
-          <button onClick={() => location.reload()}>{tr("重新连接")}</button>
+          <button onClick={reconnect}>{tr("重新连接")}</button>
         </div>
       )}
       {context ? (
@@ -183,6 +206,7 @@ function Environment({ context, refresh, children }) {
   const [localStatus, setLocalStatus] = useState(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [obsoleteFailure, setObsoleteFailure] = useState("");
   const [password, setPassword] = useState("");
   const runningAction = useRef(false);
   const serial = useRef(0);
@@ -201,8 +225,9 @@ function Environment({ context, refresh, children }) {
   const showHosts = expanded || (!ready && !defaultLocal && !windowOnlyChooser);
   const candidate = gateway ? context.candidate : null;
   const verifying = candidate?.connection?.state === "connecting";
-  const connection =
-    candidate?.connection || (!gateway ? context.connection : null);
+  const attempt = candidate?.connection || (!gateway ? context.connection : null);
+  const connection = attempt?.state === "failed" && attempt.connection_id && attempt.connection_id === obsoleteFailure
+    ? null : attempt;
   const host = hosts.find((item) => item.id === selected);
   const hostConnected = Boolean(active && host?.id === context.host_id);
   const connectionHostID = connection?.host_id || candidate?.host_id;
@@ -221,12 +246,23 @@ function Environment({ context, refresh, children }) {
       ? "本机环境"
       : "选择工作环境";
   const route = () => ({ connection_id: context.connection_id || "" });
+  const hostRead = useRef(0);
   const load = useCallback(async () => {
-    const { hosts = [] } = await api("/client/hosts");
+    const read = ++hostRead.current;
+    let result;
+    try {
+      result = await api("/client/hosts");
+    } catch (e) {
+      if (read === hostRead.current) throw e;
+      return;
+    }
+    if (read !== hostRead.current) return;
+    const { hosts = [] } = result;
     setHosts(hosts);
     setSelected((id) =>
       hosts.some((item) => item.id === id) ? id : hosts[0]?.id || "",
     );
+    return hosts;
   }, []);
   const statusSerial = useRef(0);
   const readLocal = useCallback(async () => {
@@ -246,6 +282,7 @@ function Environment({ context, refresh, children }) {
     load().catch((e) => setError(e.message));
     return () => {
       shellPresent.current = false;
+      ++hostRead.current;
       ++serial.current;
     };
   }, [load]);
@@ -292,6 +329,18 @@ function Environment({ context, refresh, children }) {
       setBusy("");
     }
   };
+  async function refreshHosts() {
+    secretForTrust.current = null;
+    setPassword("");
+    const updated = await load();
+    if (!updated || connection?.state !== "failed" || !connection.connection_id) return;
+    // A fingerprint or deployment prompt applies only to the settings that produced it.
+    const settings = list => {
+      const item = list.find(host => host.id === connectionHostID);
+      return item && JSON.stringify({ ...item, name: undefined });
+    };
+    if (settings(hosts) !== settings(updated)) setObsoleteFailure(connection.connection_id);
+  }
   const closeSidebar = () => {
     secretForTrust.current = null;
     setExpanded(false);
@@ -606,6 +655,15 @@ function Environment({ context, refresh, children }) {
             <div className="ssh-sidebar-body">
               <div className="ssh-list-heading">
                 <span>{tr("已保存的主机")}</span>
+                <button
+                  className="icon-button"
+                  aria-label={tr("刷新")}
+                  title={tr("刷新")}
+                  disabled={Boolean(busy) || verifying}
+                  onClick={() => act("refresh-hosts", refreshHosts)}
+                >
+                  <RefreshCw size={16} className={busy === "refresh-hosts" ? "spin" : undefined} />
+                </button>
                 <button
                   className="icon-button"
                   aria-label={tr("添加远程主机")}

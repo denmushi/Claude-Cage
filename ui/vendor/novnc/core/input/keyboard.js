@@ -27,6 +27,9 @@ export default class Keyboard {
             'keyup': this._handleKeyUp.bind(this),
             'keydown': this._handleKeyDown.bind(this),
             'blur': this._allKeysUp.bind(this),
+            'visibilitychange': () => {
+                if (document.visibilityState === 'hidden') this._allKeysUp();
+            },
         };
 
         // ===== EVENT HANDLERS =====
@@ -273,8 +276,11 @@ export default class Keyboard {
         this._target.addEventListener('keydown', this._eventHandlers.keydown);
         this._target.addEventListener('keyup', this._eventHandlers.keyup);
 
-        // Release (key up) if window loses focus
+        // Switching virtual desktops can deactivate the native window
+        // without a DOM blur. Use the same key tracking and release path.
         window.addEventListener('blur', this._eventHandlers.blur);
+        window.addEventListener('cage-window-deactivated', this._eventHandlers.blur);
+        document.addEventListener('visibilitychange', this._eventHandlers.visibilitychange);
 
         //Log.Debug("<< Keyboard.grab");
     }
@@ -285,6 +291,8 @@ export default class Keyboard {
         this._target.removeEventListener('keydown', this._eventHandlers.keydown);
         this._target.removeEventListener('keyup', this._eventHandlers.keyup);
         window.removeEventListener('blur', this._eventHandlers.blur);
+        window.removeEventListener('cage-window-deactivated', this._eventHandlers.blur);
+        document.removeEventListener('visibilitychange', this._eventHandlers.visibilitychange);
 
         // Release (key up) all keys that are in a down state
         this._allKeysUp();

@@ -12,11 +12,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestBrowserExitRetryUsesFreshSampleAndKeepsFailureEvidence(t *testing.T) {
-	for _, condition := range []string{"recovers", "unavailable", "settings mismatch", "invalid address", "canceled", "fault drill"} {
+	for _, condition := range []string{"recovers", "unavailable", "settings mismatch", "invalid address", "auth", "old 503", "no response", "canceled", "fault drill"} {
 		t.Run(condition, func(t *testing.T) {
 			s := testServer(t)
 			cfg := cage.DefaultConfig()
@@ -28,12 +28,18 @@ func TestBrowserExitRetryUsesFreshSampleAndKeepsFailureEvidence(t *testing.T) {
 					t.Errorf("unexpected browser request: %s %s", r.Method, r.URL.Path)
 				}
 				count := requests.Add(1)
-				v := browserObservation{Timezone: cfg.Timezone, ExpectedTimezone: cfg.Timezone, Language: cfg.BrowserLanguage, Platform: "Linux x86_64", Network: networkObservation{Status: 503}}
+				v := browserObservation{Timezone: cfg.Timezone, ExpectedTimezone: cfg.Timezone, Language: cfg.BrowserLanguage, Platform: "Linux x86_64", Network: networkObservation{Status: 503, Reason: "timeout"}}
 				switch condition {
 				case "recovers":
 					if count == 2 {
 						v.Network = networkObservation{Status: 200, IP: "8.8.8.8"}
 					}
+				case "old 503":
+					v.Network.Reason = ""
+				case "auth":
+					v.Network.Reason = "reality_auth"
+				case "no response":
+					v.Network = networkObservation{}
 				case "settings mismatch":
 					v.Language = "wrong-language"
 				case "invalid address":

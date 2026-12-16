@@ -92,3 +92,40 @@ for (const stopError of ["", "测试：停止环境超时"]) {
     await fixture.browser.close();
   }
 }
+
+// Quitting a stopped or remote environment skips the confirmation dialog.
+// If the suspension or native close fails, retry only the desktop exit.
+for (const mode of ["local", "remote"]) {
+  const exitSignal = desktopExitSignal();
+  let suspends = 0, closes = 0;
+  const fixture = await createWorkbench({
+    clientContext: { mode, connection_id: mode, connection: { state: "connected" } },
+    nativeRequest(request) {
+      if (request.action === "quitNow" && ++closes === 1 && mode === "remote") throw new Error("quit failed");
+      exitSignal.notify(request);
+      return true;
+    },
+    async beforeNavigate(page, state) {
+      state.status.vm_running = mode === "remote";
+      await page.route("**/api/account/suspend", route =>
+        route.fulfill(++suspends === 1 ? { status: 503, body: "suspend failed" } : { json: {} }));
+    },
+  });
+  try {
+    const { page, state, errors } = fixture;
+    page.setDefaultTimeout(5000);
+    await page.getByRole("button", { name: "设置", exact: true }).first().waitFor();
+    await page.evaluate(() => window.cageNativeAction("quit"));
+    const dialog = page.getByRole("dialog", { name: "未能完成退出" });
+    await dialog.getByRole("alert").waitFor();
+    assert.equal(await dialog.getByRole("button", { name: "重试停止并退出" }).count(), 0);
+    await Promise.all([exitSignal.wait(), dialog.getByRole("button", { name: "仅退出桌面应用" }).click()]);
+    assert.equal(suspends, mode === "local" ? 2 : 0);
+    assert.equal(closes, mode === "local" ? 1 : 2);
+    assert.ok(!state.requests.some(request => request.path === "/stop"));
+    assert.deepEqual(errors, []);
+    console.log(mode, "desktop exit failure displayed and retried without stopping the environment");
+  } finally {
+    await fixture.browser.close();
+  }
+}

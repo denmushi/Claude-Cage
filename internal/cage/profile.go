@@ -9,8 +9,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/sylvinus/agent-vm/internal/durable"
+	"github.com/lima-vm/lima/v2/pkg/osutil"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 )
+
+func processStartToken(pid int) string { return osutil.ProcessStartToken(pid) }
 
 type runningProfile struct {
 	PID         int    `json:"pid"`
@@ -93,14 +97,47 @@ func (c Config) RecordRunningAt(dir string) error {
 	return durable.SyncDir(dir)
 }
 
+// RunningRecordPaths enumerates possible instance records in a literal
+// directory. Glob interprets brackets in profile names and hides read errors,
+// either of which can make a running environment appear stopped.
+func RunningRecordPaths(root string) ([]string, error) {
+	dir, err := os.Open(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	// On Windows ReadDir on a regular file can look like an empty listing.
+	info, err := dir.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, errors.New("环境运行状态目录无效")
+	}
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			paths = append(paths, filepath.Join(root, entry.Name(), "cage-running.json"))
+		}
+	}
+	return paths, nil
+}
+
 // CheckRunning prevents a profile edit from silently leaving a running VM on
 // its previous proxy or locale. Stopping and listing remain possible.
 func (c Config) CheckRunning(state string) error {
-	files, err := filepath.Glob(filepath.Join(state, "lima", "*", "cage-running.json"))
+	files, err := RunningRecordPaths(filepath.Join(state, "lima"))
 	if err != nil {
 		return err
 	}
-	containerRecords, err := filepath.Glob(filepath.Join(state, "container", "*", "cage-running.json"))
+	containerRecords, err := RunningRecordPaths(filepath.Join(state, "container"))
 	if err != nil {
 		return err
 	}

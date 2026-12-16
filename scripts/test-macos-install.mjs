@@ -38,9 +38,15 @@ try {
   await fs.mkdir(stage);
   await fs.mkdir(mount);
   run("ditto", [source, path.join(stage, "Cage.app")]);
-  run("hdiutil", ["create", "-quiet", "-volname", "Cage-Isolated-QA", "-srcfolder", stage, "-format", "UDZO", image]);
+  run("bash", [path.join(import.meta.dirname, "create-macos-dmg.sh"), stage, "-volname", "Cage-Isolated-QA", image]);
   run("hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount, image]);
   mounted = true;
+  const cloudKit = "Contents/Resources/cloud-linux-amd64.tar";
+  assert.equal(
+    await hash(path.join(mount, "Cage.app", cloudKit)),
+    (await fs.readFile(path.join(source, cloudKit + ".sha256"), "utf8")).trim(),
+    "the mounted DMG must contain the complete cloud deployment kit",
+  );
   const result = {
     dmg_sha256: await hash(image),
     backend_sha256: await hash(path.join(source, "Contents/Resources/cage")),

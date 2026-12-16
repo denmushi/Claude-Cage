@@ -9,6 +9,7 @@ import (
 )
 
 func TestInstallTLS12PreludeOptInAndCleanup(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	if got := InstallTLS12Prelude(false); got != "" {
 		t.Fatalf("TLS 1.2 compatibility must be off by default, got: %q", got)
 	}

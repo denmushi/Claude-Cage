@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/guestprofile"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 )
 
 // The server that runs on the guest, started here as a local process.
@@ -74,10 +74,10 @@ func TestGuestSharedPreservesPathWithProfileTemplateText(t *testing.T) {
 	if _, err := guestprofile.Create(s.profile, guestprofile.Options{Username: "alex", AudioName: "speakers"}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(s.controlSession.close)
+	t.Cleanup(s.link().session.close)
 	ctx := t.Context()
 	// Use the same reusable control connection as a real workbench request.
-	_, sent, err := s.controlSession.run(ctx, ctx, func(ctx context.Context) *exec.Cmd {
+	_, sent, err := s.link().session.run(ctx, ctx, func(ctx context.Context) *exec.Cmd {
 		return exec.CommandContext(ctx, "python3", "-I", "-u", "-c", guestSessionServer)
 	}, "true")
 	if err != nil || !sent {
@@ -319,6 +319,11 @@ func TestGuestSessionDropsStalledTransport(t *testing.T) {
 // not close the shared connection.
 func TestGuestSessionKeepsLiveTransportAfterOneTimeout(t *testing.T) {
 	run, session, starts := localGuestSession(t)
+	// A cold interpreter can take longer than the script deadline. Establish
+	// a working connection before timing out a request on that connection.
+	if reply, sent, err := run(context.Background(), "printf ready"); err != nil || !sent || string(reply.stdout) != "ready" {
+		t.Fatalf("start transport: sent=%v reply=%q err=%v", sent, reply.stdout, err)
+	}
 	for range guestSessionTimeouts + 1 {
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		if _, sent, err := run(ctx, "sleep 5"); !sent || !errors.Is(err, context.DeadlineExceeded) {

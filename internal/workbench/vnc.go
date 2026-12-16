@@ -2,7 +2,6 @@ package workbench
 
 import (
 	"context"
-	"github.com/gorilla/websocket"
 	"io"
 	"net"
 	"net/http"
@@ -10,8 +9,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
+	"github.com/gorilla/websocket"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
 func (s *Server) vnc(w http.ResponseWriter, r *http.Request) {
@@ -28,27 +29,54 @@ func (s *Server) vnc(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	address := "127.0.0.1:15900"
-	if containerenv.Configured(s.profile) {
-		environment, err := containerenv.Load(s.profile)
-		if err != nil {
-			requestError(w, err)
-			return
-		}
-		state, err := environment.State(r.Context())
-		if err != nil || !state.Ready {
-			http.Error(w, "容器画面连接尚未就绪", 409)
-			return
-		}
-		address = state.VNCAddress
+	if !containerenv.Configured(s.profile) {
+		// The browser listens on its guest's loopback. Use this profile's
+		// SSH connection even when another VM still forwards the old host port.
+		s.streamVNCOverSSH(w, r, "-T", "-W", "127.0.0.1:15900", s.sshTarget())
+		return
 	}
-	remote, e := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(r.Context(), "tcp", address)
+	environment, err := containerenv.Load(s.profile)
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	state, err := environment.State(r.Context())
+	if err != nil || !state.Ready {
+		http.Error(w, "容器画面连接尚未就绪", 409)
+		return
+	}
+	remote, e := (&net.Dialer{Timeout: 6 * time.Second}).DialContext(r.Context(), "tcp", state.VNCAddress)
 	if e != nil {
 		http.Error(w, "画面连接暂时不可用", 502)
 		return
 	}
 	defer remote.Close()
 	s.streamVNC(w, r, remote, remote, func() { _ = remote.Close() })
+}
+
+func (s *Server) streamVNCOverSSH(w http.ResponseWriter, r *http.Request, args ...string) {
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	cmd := s.sshCommand(ctx, args...)
+	cmd.WaitDelay = 2 * time.Second
+	reader, err := cmd.StdoutPipe()
+	if err != nil {
+		http.Error(w, "无法连接应用画面", 502)
+		return
+	}
+	defer reader.Close()
+	writer, err := cmd.StdinPipe()
+	if err != nil {
+		http.Error(w, "无法连接应用画面", 502)
+		return
+	}
+	defer writer.Close()
+	if err = cmd.Start(); err != nil {
+		http.Error(w, "无法连接应用画面", 502)
+		return
+	}
+	defer func() { cancel(); _ = cmd.Wait() }()
+	s.streamVNC(w, r, reader, writer, func() { cancel(); _ = writer.Close(); _ = reader.Close() })
 }
 
 func (s *Server) streamVNC(w http.ResponseWriter, r *http.Request, reader io.Reader, writer io.Writer, closeTransport func()) {
@@ -119,7 +147,7 @@ func (s *Server) streamVNC(w http.ResponseWriter, r *http.Request, reader io.Rea
 			}
 			// Allow short input bursts to drain. A stalled guest still has a
 			// bounded queue and cannot hide a client disconnect indefinitely.
-			timer := time.NewTimer(time.Second)
+			timer := time.NewTimer(3 * time.Second)
 			select {
 			case input <- b:
 				timer.Stop()

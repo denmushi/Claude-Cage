@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
-	"github.com/sylvinus/agent-vm/internal/relay"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/relay"
 )
 
 // Build ./cmd/cage and pass its absolute path in CAGE_MOBILE_E2E_BINARY.
@@ -38,6 +38,19 @@ func TestIsolatedWorkbench(t *testing.T) {
 	dir := t.TempDir()
 	profile := filepath.Join(dir, "profile")
 	if err := os.Mkdir(profile, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh profile has no authorized projects. Register a real directory
+	// outside the private profile without requiring a running VM to share it.
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths, err := json.Marshal(map[string][]string{"paths": {project}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNewPrivate(filepath.Join(profile, "projects.json"), paths); err != nil {
 		t.Fatal(err)
 	}
 	config := filepath.Join(profile, "config.json")
@@ -190,19 +203,32 @@ func TestIsolatedWorkbench(t *testing.T) {
 	pass := hex.EncodeToString(adminBytes[:16])
 	call(desktopOrigin, "POST", "/api/account/create", map[string]string{"username": "isolated-mobile", "password": pass, "confirm_password": pass}, 200)
 	var projects struct{ Projects []struct{ Path string } }
-	if json.Unmarshal(call(mobileOrigin, "GET", "/api/mobile/cli/projects", nil, 200), &projects) != nil || len(projects.Projects) == 0 {
-		t.Fatal("no projects from isolated workbench")
+	if json.Unmarshal(call(mobileOrigin, "GET", "/api/mobile/cli/projects", nil, 200), &projects) != nil || len(projects.Projects) != 1 || projects.Projects[0].Path != project {
+		t.Fatal("isolated workbench did not expose exactly the registered project")
 	}
 	before := awaitFile(filepath.Join(profile, "workbench.json"))
 	const id = "b4fc408f-a017-4b2e-b95c-744e01af058e"
 	input := map[string]string{"id": id, "workspace": projects.Projects[0].Path}
-	call(mobileOrigin, "POST", "/api/mobile/cli/sessions", input, 200)
+	// #1428 exercises reconnection without a running VM. The host persists
+	// the new session before trying to start its shared terminal. Only that
+	// terminal launch may fail, and the saved session must remain readable.
+	call(mobileOrigin, "GET", "/api/mobile/cli/sessions/"+id, nil, 404)
+	response := call(mobileOrigin, "POST", "/api/mobile/cli/sessions", input, http.StatusConflict)
+	if strings.TrimSpace(string(response)) != "环境尚未就绪或正在重启" {
+		t.Fatal("expected only the stopped environment to prevent terminal startup")
+	}
 	if !strings.Contains(string(call(mobileOrigin, "GET", "/api/mobile/cli/sessions", nil, 200)), id) {
 		t.Fatal("created session missing")
 	}
-	var snapshot struct{ Revision json.Number }
-	if json.Unmarshal(call(mobileOrigin, "GET", "/api/mobile/cli/sessions/"+id, nil, 200), &snapshot) != nil || snapshot.Revision == "" {
-		t.Fatal("invalid real session revision")
+	type savedSession struct {
+		ID, Workspace, Generation string
+		Revision                  json.Number
+		TerminalAvailable         bool `json:"terminal_available"`
+	}
+	var snapshot savedSession
+	if json.Unmarshal(call(mobileOrigin, "GET", "/api/mobile/cli/sessions/"+id, nil, 200), &snapshot) != nil ||
+		snapshot.ID != id || snapshot.Workspace != project || snapshot.Generation == "" || snapshot.Revision == "" || snapshot.Revision == "0" || snapshot.TerminalAvailable {
+		t.Fatal("missing or invalid saved session after terminal startup was refused")
 	}
 	call(mobileOrigin, "GET", "/api/mobile/cli/sessions/"+id+"?after="+snapshot.Revision.String(), nil, 204)
 	if after := awaitFile(filepath.Join(profile, "workbench.json")); !bytes.Equal(before, after) {
@@ -232,7 +258,8 @@ func TestIsolatedWorkbench(t *testing.T) {
 					t.Fatal(err)
 				}
 				v, err := c.Do(ctx, "GET", "/api/mobile/cli/sessions/"+id, nil)
-				if err != nil || v.Status != 200 || !strings.Contains(string(v.Body), id) {
+				var resumed savedSession
+				if err != nil || v.Status != 200 || json.Unmarshal(v.Body, &resumed) != nil || resumed != snapshot {
 					c.Close()
 					t.Fatal("saved connection lost original host session")
 				}

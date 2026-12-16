@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/lima-vm/sshocker/pkg/reversesshfs"
-	"github.com/sylvinus/agent-vm/internal/cage"
 )
 
 func TestProjectShareOptionsCacheNamesAndAttributes(t *testing.T) {

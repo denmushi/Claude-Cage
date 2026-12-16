@@ -1,7 +1,7 @@
 package main
 
 import (
-	"github.com/sylvinus/agent-vm/internal/agentcli"
+	"github.com/Lee-xeo/Claude-Cage/internal/agentcli"
 	"io"
 )
 

@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 // CachedSelection records a directory created by a successful receive or copy.
@@ -183,7 +183,7 @@ func (store CacheStore) save(record cacheRecord) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), path)
+	return replaceCacheRecord(file.Name(), path)
 }
 
 func (store CacheStore) load(id string) (cacheRecord, error) {

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
 func TestExitProbeBodyTimeoutKeepsDeadlineAndShortReadCause(t *testing.T) {

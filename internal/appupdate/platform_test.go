@@ -3,7 +3,7 @@ package appupdate
 import (
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/appupdate/catalog"
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate/catalog"
 )
 
 func TestPlatformReleaseNeverInstallsAnotherPlatform(t *testing.T) {

@@ -19,10 +19,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/durable"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
 
 const gateRecordName = "cage-gate.json"
@@ -33,13 +34,21 @@ type gateRecord struct {
 	RunID  string `json:"run_id"`
 }
 
+var ErrObservationSuperseded = errors.New("联网检测所属的授权已失效")
+
+// ErrGateNotListening is limited to an absent or refused control socket.
+// Timeouts, permission failures and rejected requests remain distinct.
+var ErrGateNotListening = errors.New("网络门槛控制器未监听")
+
 type gateCommand struct {
-	Node     string        `json:"node,omitempty"`
-	Action   string        `json:"action"`
-	Fault    bool          `json:"fault,omitempty"`
-	Reason   string        `json:"reason,omitempty"`
-	Report   *SafetyReport `json:"report,omitempty"`
-	ReportID string        `json:"report_id,omitempty"`
+	ExpectedEpoch uint64        `json:"expected_epoch,omitempty"`
+	Configuration string        `json:"configuration,omitempty"`
+	Node          string        `json:"node,omitempty"`
+	Action        string        `json:"action"`
+	Fault         bool          `json:"fault,omitempty"`
+	Reason        string        `json:"reason,omitempty"`
+	Report        *SafetyReport `json:"report,omitempty"`
+	ReportID      string        `json:"report_id,omitempty"`
 }
 
 // StartGateControl publishes an authenticated Unix endpoint in host-private
@@ -129,7 +138,7 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 				return
 			}
 			if len(command.Reason) > 200 {
-				if command.Action != "close" {
+				if command.Action != "close" && command.Action != "close-observed" {
 					w.WriteHeader(400)
 					return
 				}
@@ -146,8 +155,11 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 				if e == nil {
 					e = cfg.RequireManagedProxy(filepath.Dir(configPath))
 				}
+				if e == nil && (command.Action == "grant" || command.Action == "renew") && cfg.Fingerprint() != gate.Status().Configuration {
+					e = errors.New("运行配置已变化，请重新应用设置")
+				}
 				if e != nil {
-					gate.Close("代理节点未应用，外网保持关闭")
+					gate.Close("代理配置无法验证，外网保持关闭")
 					w.WriteHeader(409)
 					_ = json.NewEncoder(w).Encode(map[string]string{"error": e.Error()})
 					return
@@ -160,6 +172,13 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 				operationError = gate.SyncProxyRevision(cfg)
 				if operationError == nil {
 					operationError = cfg.RecordRunningAt(instanceDir)
+					if operationError == nil {
+						// Existing node listeners cache the gate fingerprint in
+						// their handler. Without rebuilding them here, a later
+						// "check" sees no configuration change and skips its
+						// own refresh, leaving every account listener stale.
+						nodes.refresh()
+					}
 				} else {
 					gate.Close("配置无法同步，请停止并重新启动环境后检测")
 				}
@@ -182,6 +201,13 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 				} else {
 					gate.Close("配置无法同步，请停止并重新启动环境后检测")
 				}
+			case "fault-observed":
+				epoch := command.ExpectedEpoch
+				operationError = gate.setFault(command.Fault, &epoch)
+				if errors.Is(operationError, ErrObservationSuperseded) {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
 			case "fault":
 				operationError = gate.SetFault(command.Fault)
 			case "grant":
@@ -192,6 +218,11 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 				}
 			case "renew":
 				operationError = gate.Renew(command.ReportID)
+			case "close-observed":
+				if !gate.closeObserved(record.RunID, command.Configuration, command.ExpectedEpoch, command.Reason) {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
 			case "close":
 				gate.Close(command.Reason)
 			default:
@@ -218,6 +249,8 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 			nodes.close()
 			gate.Close("网络控制服务已停止")
 			_ = server.Close()
+			// Serve may not have registered the listener yet.
+			_ = listener.Close()
 			// The watcher may be writing a diagnostic into the instance folder;
 			// the caller can remove that folder once stop returns.
 			<-watched
@@ -304,9 +337,19 @@ func (c *GateClient) request(ctx context.Context, command *gateCommand) (GateSta
 	req.Header.Set("Authorization", "Bearer "+c.record.Token)
 	resp, err := client.Do(req)
 	if err != nil {
+		var op *net.OpError
+		if ctx.Err() == nil && errors.As(err, &op) && op.Op == "dial" && !op.Timeout() && !errors.Is(op, os.ErrPermission) {
+			// Winsock need not report a removed Unix socket as a missing file.
+			if _, statErr := os.Lstat(c.record.Socket); errors.Is(statErr, os.ErrNotExist) || usererror.ConnectionRefused(op) {
+				return state, ErrGateNotListening
+			}
+		}
 		return state, errors.New("无法连接 VM 外网络门槛控制器")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		return state, ErrObservationSuperseded
+	}
 	if resp.StatusCode != 200 {
 		var message struct {
 			Error string `json:"error"`
@@ -330,6 +373,21 @@ func (c *GateClient) BeginCheck(ctx context.Context) (GateStatus, error) {
 func (c *GateClient) SetFault(ctx context.Context, fault bool) (GateStatus, error) {
 	return c.request(ctx, &gateCommand{Action: "fault", Fault: fault})
 }
+
+// SetObservedFault binds both edges of the failure drill to its checking epoch.
+func (c *GateClient) SetObservedFault(ctx context.Context, observed GateStatus, fault bool) (GateStatus, error) {
+	if observed.RunID != c.record.RunID || observed.Mode != GateChecking {
+		return GateStatus{}, ErrObservationSuperseded
+	}
+	if observed.SupportsObservedClose {
+		return c.request(ctx, &gateCommand{Action: "fault-observed", ExpectedEpoch: observed.Epoch, Fault: fault})
+	}
+	if err := c.CheckObservation(ctx, observed); err != nil {
+		return GateStatus{}, err
+	}
+	return c.SetFault(ctx, fault)
+}
+
 func (c *GateClient) Grant(ctx context.Context, report SafetyReport) (GateStatus, error) {
 	return c.request(ctx, &gateCommand{Action: "grant", Report: &report})
 }
@@ -344,6 +402,34 @@ func gateCloseReason(reason string) string {
 		}
 	}
 	return reason
+}
+
+// CloseObserved never applies a failure from a different gate instance.
+// Older controllers have no atomic observation command. Preserve their
+// fail-closed behavior after checking the most recent status.
+func (c *GateClient) CloseObserved(ctx context.Context, observed GateStatus, reason string) (GateStatus, error) {
+	if observed.RunID != c.record.RunID || observed.Mode == GateClosed {
+		return GateStatus{}, ErrObservationSuperseded
+	}
+	if observed.SupportsObservedClose {
+		return c.request(ctx, &gateCommand{Action: "close-observed", ExpectedEpoch: observed.Epoch, Configuration: observed.Configuration, Reason: gateCloseReason(reason)})
+	}
+	if err := c.CheckObservation(ctx, observed); err != nil {
+		return GateStatus{}, err
+	}
+	return c.Close(ctx, "请重启环境加载新版网络组件。"+reason)
+}
+
+// CheckObservation confirms that the gate still owns the sampled transition.
+func (c *GateClient) CheckObservation(ctx context.Context, observed GateStatus) error {
+	current, err := c.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if current.RunID != observed.RunID || current.Epoch != observed.Epoch || current.Configuration != observed.Configuration || current.Mode != observed.Mode {
+		return ErrObservationSuperseded
+	}
+	return nil
 }
 
 func (c *GateClient) Close(ctx context.Context, reason string) (GateStatus, error) {

@@ -40,6 +40,60 @@ fi
 
 REMOUNT_VIRTIOFS=0
 
+# APT prints nothing between its "Get:" lines while one large index or package
+# downloads, and the host reads a silent first boot as a stall. Forward APT's
+# own download percentage (APT::Status-Fd "dlstatus:<item>:<percent>:<text>")
+# as a log line whenever it has grown by half a point since the last line.
+# Repeated, unchanged or falling values and changing ETA text print nothing, so
+# a transfer that stops still looks stopped. APT's stdout, stderr and exit
+# status pass through unchanged. The status pipe is only for downloads: callers
+# must not run dpkg through this, as maintainer scripts could inherit it.
+apt_get_progress() {
+	if ! command -v python3 >/dev/null 2>&1; then
+		apt-get "$@"
+		return
+	fi
+	# Keep APT stdout on fd 4 while fd 3 feeds the progress reader.
+	# Capture only APT's exit code on fd 5, independently of the pipe.
+	{
+		apt_get_progress_status=$(
+			{
+				{
+					apt_get_progress_rc=0
+					apt-get -o APT::Status-Fd=3 "$@" 3>&1 1>&4 4>&- 5>&- || apt_get_progress_rc=$?
+					echo "${apt_get_progress_rc}" >&5
+				} | {
+					# Read status lines as APT writes them. Debian's default
+					# awk can buffer a short stream until APT has already quit.
+					# Drain the pipe if the helper fails to avoid SIGPIPE.
+					python3 -u -c '
+import sys
+
+last = None
+for line in sys.stdin:
+    fields = line.split(":", 3)
+    if len(fields) != 4 or fields[0] != "dlstatus":
+        continue
+    try:
+        percent = float(fields[2])
+    except ValueError:
+        continue
+    if not 0 <= percent <= 100:
+        continue
+    if last is None or percent < last:
+        last = percent
+    elif percent >= last + 0.5:
+        print(f"apt-get {sys.argv[1]}: {percent:.1f}% downloaded")
+        last = percent
+' "$1" || true
+					cat >/dev/null
+				} >&4 5>&-
+			} 5>&1
+		)
+	} 4>&1
+	return "${apt_get_progress_status:-1}"
+}
+
 if head -c 4 "$(command -v apt-get)" | grep -qP '\x7fELF' >/dev/null 2>&1; then
 	pkgs=""
 	if [ "${LIMA_CIDATA_MOUNTTYPE}" = "reverse-sshfs" ]; then
@@ -59,7 +113,15 @@ if head -c 4 "$(command -v apt-get)" | grep -qP '\x7fELF' >/dev/null 2>&1; then
 	if [ -n "${pkgs}" ]; then
 		DEBIAN_FRONTEND=noninteractive
 		export DEBIAN_FRONTEND
-		apt-get update
+		# These boot dependencies only need binary package indexes. Limit
+		# this update without changing the guest's configured sources.
+		apt_get_progress update \
+			-o Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false \
+			-o Acquire::Languages=none
+		# Download with progress first; the install then unpacks from the
+		# cache without the status pipe.
+		# shellcheck disable=SC2086
+		apt_get_progress install -y --no-upgrade --no-install-recommends -q --download-only ${pkgs}
 		# shellcheck disable=SC2086
 		apt-get install -y --no-upgrade --no-install-recommends -q ${pkgs}
 	fi

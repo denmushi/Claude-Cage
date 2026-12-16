@@ -1,6 +1,7 @@
 package managedproxy
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,20 +10,36 @@ import (
 	"time"
 )
 
-// longRunningProcess starts a process that outlives the test unless stopped.
+func TestPreflightCoreHelper(t *testing.T) {
+	if os.Getenv("GO_TEST_PREFLIGHT_CORE") != "1" {
+		return
+	}
+	_, _ = os.Stdout.Write([]byte{1})
+	time.Sleep(time.Minute)
+}
+
 func longRunningProcess(t *testing.T) (*exec.Cmd, string, <-chan struct{}) {
 	t.Helper()
-	name, args := "sleep", []string{"30"}
-	if runtime.GOOS == "windows" {
-		name, args = "ping", []string{"-n", "30", "127.0.0.1"}
-	}
-	path, err := exec.LookPath(name)
+	path, err := os.Executable()
 	if err != nil {
-		t.Skipf("%s unavailable", name)
+		t.Fatal(err)
 	}
-	cmd := exec.Command(path, args...)
+	cmd := exec.CommandContext(t.Context(), path, "-test.run=^TestPreflightCoreHelper$")
+	cmd.Env = append(os.Environ(), "GO_TEST_PREFLIGHT_CORE=1")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
+	}
+	// Start may return before Linux exposes the child's image in /proc.
+	// Only inspect its identity after the helper itself has run.
+	var ready [1]byte
+	if _, err := io.ReadFull(stdout, ready[:]); err != nil || ready[0] != 1 {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("preflight helper did not start: ready=%v err=%v", ready, err)
 	}
 	exited := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(exited) }()
@@ -53,8 +70,8 @@ func TestStopPreflightProcessKillsOnlyTheRecordedCore(t *testing.T) {
 
 	reused := record
 	reused.Started++
-	other, err := os.Executable()
-	if err != nil {
+	other := filepath.Join(t.TempDir(), "other-core")
+	if err := os.WriteFile(other, nil, 0700); err != nil {
 		t.Fatal(err)
 	}
 	attempts := map[string]func() error{

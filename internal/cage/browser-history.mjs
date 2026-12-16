@@ -10,6 +10,15 @@ const validRanges = new Map([
 ]);
 const phoneHistoryLimit = 500;
 
+// Chromium can keep the automatic startup page as entry zero. Do not send
+// Back to that placeholder, or discard an explicit navigation or SPA entry.
+export function navigationEntry({ currentIndex, entries }, offset) {
+  const index = currentIndex + offset;
+  const entry = entries[index];
+  if (index === 0 && entry?.url === "about:blank" && entry.transitionType === "auto_toplevel") return;
+  return entry;
+}
+
 export function isHistoryURL(value) {
   if (typeof value !== "string" || !value || value.length > 16384) return false;
   try {

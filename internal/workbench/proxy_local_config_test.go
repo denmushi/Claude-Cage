@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
-	"github.com/sylvinus/agent-vm/internal/proxyimport"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/proxyimport"
 )
 
 func configImportRequest(s *Server, method, path, body string, trusted bool) *httptest.ResponseRecorder {
@@ -168,5 +168,106 @@ func TestImportLocalConfigSurfacesAndRejectsEncryptedClient(t *testing.T) {
 	after, _ := managedproxy.Load(s.profile)
 	if !reflect.DeepEqual(before, after) {
 		t.Fatal("encrypted local config import modified store")
+	}
+}
+
+// #1574: re-importing a local configuration whose only node was renamed must
+// not dead-end. The rejection is reported on the source in proxy.status, and
+// the user can confirm the update from the same import entry.
+func TestImportLocalRenamedExitIsVisibleAndConfirmable(t *testing.T) {
+	s := testServer(t)
+	root := t.TempDir()
+	file := filepath.Join(root, "config.yaml")
+	write := func(name, server string) {
+		t.Helper()
+		data := "proxies:\n  - {name: " + name + ", type: ss, server: " + server + ", port: 443, cipher: aes-128-gcm, password: same-secret}\n"
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("HK-Old", "203.0.113.10")
+	oldDiscover, oldValidate, oldStart := discoverProxyConfigs, validateProxyCore, startProxyCore
+	t.Cleanup(func() { discoverProxyConfigs, validateProxyCore, startProxyCore = oldDiscover, oldValidate, oldStart })
+	discoverProxyConfigs = func(key []byte) ([]proxyimport.Config, error) {
+		return proxyimport.Scan([]proxyimport.Location{{Client: "Clash", Directory: root}}, key), nil
+	}
+	validateProxyCore = func(_ context.Context, profile string, p managedproxy.Store) error {
+		_, err := p.Runtime(profile)
+		return err
+	}
+	startProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	localID := func() string {
+		t.Helper()
+		w := configImportRequest(s, "GET", "/api/proxy/local-configs", "", true)
+		var result struct {
+			Configs []proxyimport.Config `json:"configs"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result.Configs) != 1 {
+			t.Fatal(err, w.Body.String())
+		}
+		return result.Configs[0].ID
+	}
+	importLocal := func(body string) Job {
+		t.Helper()
+		if w := configImportRequest(s, "POST", "/api/proxy/import-local", body, true); w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return awaitJobIdle(t, &s.jobs)
+	}
+	if job := importLocal(`{"id":"` + localID() + `"}`); job.Error != "" {
+		t.Fatal(job.Error)
+	}
+	p, _ := managedproxy.Load(s.profile)
+	source := p.Sources[len(p.Sources)-1]
+	old := source.Nodes[0].ID
+	if err := s.changeProxy("select", proxyInput{NodeID: old}, nil); err != nil {
+		t.Fatal(err)
+	}
+	write("HK-New", "203.0.113.20")
+	id := localID()
+	rejected := importLocal(`{"id":"` + id + `"}`)
+	if rejected.Recovery != "proxy-route-removed" || !strings.Contains(rejected.Error, "原配置已保留") {
+		t.Fatalf("renamed exit was accepted: %+v", rejected)
+	}
+	var status struct {
+		Selected string `json:"selected"`
+		Sources  []struct {
+			ID    string `json:"id"`
+			Error string `json:"error"`
+			Nodes []struct {
+				Name string `json:"name"`
+			} `json:"nodes"`
+		} `json:"sources"`
+	}
+	readStatus := func() {
+		t.Helper()
+		status.Sources = nil
+		w := request(s, "GET", "/api/proxy", s.origin, "", true)
+		if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
+			t.Fatal(err, w.Body.String())
+		}
+	}
+	readStatus()
+	last := status.Sources[len(status.Sources)-1]
+	if status.Selected != old || last.ID != source.ID || !strings.Contains(last.Error, `"HK-Old"`) || !strings.Contains(last.Error, "原配置已保留") {
+		t.Fatalf("proxy.status does not report the rejected update on its source: %+v", status)
+	}
+	// A normal refresh has no trusted-window proof or content-bound handle.
+	if job := refreshProxyJob(t, s, proxyInput{ID: source.ID, ConfirmRefresh: rejected.ID}); job.Error == "" {
+		t.Fatal("ordinary refresh confirmed a local import")
+	}
+	write("HK-Later", "203.0.113.21")
+	if job := importLocal(`{"id":"` + localID() + `","confirm_refresh":"` + rejected.ID + `"}`); job.Error == "" {
+		t.Fatal("a different local snapshot confirmed the pending import")
+	}
+	write("HK-New", "203.0.113.20")
+	confirmed := importLocal(`{"id":"` + id + `","confirm_refresh":"` + rejected.ID + `"}`)
+	if confirmed.Error != "" {
+		t.Fatalf("confirmed local update was rejected: %s", confirmed.Error)
+	}
+	readStatus()
+	last = status.Sources[len(status.Sources)-1]
+	if status.Selected != "" || last.ID != source.ID || last.Error != "" || len(last.Nodes) != 1 || last.Nodes[0].Name != "HK-New" {
+		t.Fatalf("confirmed update did not replace the source: %+v", status)
 	}
 }

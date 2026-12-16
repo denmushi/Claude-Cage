@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 	"os"
 	"path/filepath"
 	"sync"
@@ -41,7 +41,7 @@ func TestFavoritesPersistenceAndFolders(t *testing.T) {
 	post(fmt.Sprintf(`{"action":"save_folder","id":%q,"title":"工作"}`, folder))
 	// A new server instance reads the saved file without an active VM.
 	reopened := &Server{profile: s.profile}
-	f, err := reopened.readFavorites()
+	f, err := reopened.favorites().read()
 	if err != nil || f.Folders[0].Title != "工作" || f.Items[0].URL != "https://example.com/new" {
 		t.Fatalf("persistence: %+v %v", f, err)
 	}
@@ -100,7 +100,7 @@ func TestConcurrentFavoritesKeepBothAdditions(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	f, err := s.readFavorites()
+	f, err := s.favorites().read()
 	if err != nil || len(f.Items) != 8 {
 		t.Fatalf("concurrent additions lost: %+v, %v", f, err)
 	}
@@ -145,5 +145,41 @@ func testSharedPhoneFavorites(t *testing.T, ctx context.Context, s *Server, phon
 	w = pairedHostRequest(s, "POST", "/api/favorites", fmt.Sprintf(`{"action":"delete","id":%q}`, f.Items[0].ID))
 	if w.Code != 200 || len(call("GET", "").Items) != 0 {
 		t.Fatal("desktop deletion did not reach phone")
+	}
+}
+
+// The bookmarks need no Server: a store on a file is the whole of them.
+func TestFavoriteStoreStandsWithoutAServer(t *testing.T) {
+	store := &favoriteStore{file: filepath.Join(t.TempDir(), "favorites.json")}
+	if f, err := store.change(nil); err != nil || len(f.Items) != 0 || len(f.Folders) != 0 {
+		t.Fatalf("a missing file must read as empty: %+v %v", f, err)
+	}
+	f, err := store.change(&favoriteChange{Action: "save_folder", Title: " 工作 "})
+	if err != nil || len(f.Folders) != 1 || f.Folders[0].Title != "工作" {
+		t.Fatalf("folder not saved: %+v %v", f, err)
+	}
+	folder := f.Folders[0].ID
+	if _, err = store.change(&favoriteChange{Action: "save", Title: "示例", URL: "https://user:secret@example.com/"}); err == nil {
+		t.Fatal("an address with credentials was saved")
+	}
+	f, err = store.change(&favoriteChange{Action: "save", Title: "示例", URL: "https://example.com/", FolderID: folder})
+	if err != nil || len(f.Items) != 1 || f.Items[0].FolderID != folder {
+		t.Fatalf("bookmark not saved: %+v %v", f, err)
+	}
+	// Saving the same address again updates the bookmark instead of adding one.
+	if f, err = store.change(&favoriteChange{Action: "save", Title: "改名", URL: "https://example.com/"}); err != nil || len(f.Items) != 1 || f.Items[0].Title != "改名" {
+		t.Fatalf("repeat save: %+v %v", f, err)
+	}
+	// Deleting a folder keeps its bookmarks, outside any folder.
+	if _, err = store.change(&favoriteChange{Action: "save", ID: f.Items[0].ID, Title: "改名", URL: "https://example.com/", FolderID: folder}); err != nil {
+		t.Fatal(err)
+	}
+	if f, err = store.change(&favoriteChange{Action: "delete_folder", ID: folder}); err != nil || len(f.Folders) != 0 || len(f.Items) != 1 || f.Items[0].FolderID != "" {
+		t.Fatalf("folder delete: %+v %v", f, err)
+	}
+	// What was saved is what another store on the same file reads.
+	again, err := (&favoriteStore{file: store.file}).read()
+	if err != nil || len(again.Items) != 1 || again.Items[0].URL != "https://example.com/" {
+		t.Fatalf("reopened: %+v %v", again, err)
 	}
 }

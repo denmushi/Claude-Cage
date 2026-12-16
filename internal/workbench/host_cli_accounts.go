@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -199,7 +200,7 @@ func (s *Server) cliAccountCommand(ctx context.Context, c *hostCLIConn, in hostC
 	return c.event(hostCLIEvent{Type: "exit"})
 }
 
-func (s *Server) cliDefaultAccount(project string) (claudeSelection, error) {
+func (s *Server) cliDefaultAccount(ctx context.Context, project string) (claudeSelection, error) {
 	id, err := s.cliPinnedAccount()
 	if err != nil {
 		return claudeSelection{}, err
@@ -214,13 +215,24 @@ func (s *Server) cliDefaultAccount(project string) (claudeSelection, error) {
 	if readErr != nil {
 		return selection, readErr
 	}
-	if len(list.Accounts) == 1 {
-		a := list.Accounts[0]
-		if !a.Enabled && a.Status == "ready" && !a.CodeUnlinked {
-			return s.selectClaudeAccount(a.ID, false, project)
+	registered := slices.DeleteFunc(list.Accounts, claudeAccount.browserDraft)
+	if len(registered) != 1 {
+		return selection, err
+	}
+	a := registered[0]
+	if a.Enabled || a.Status != "ready" || a.CodeUnlinked {
+		return selection, err
+	}
+	if a.Source == "managed" && !a.BrowserProfile {
+		// An archived login keeps its settings in the default directory.
+		// Probe its identity without enrolling a different subscription.
+		probe, cancel := context.WithTimeout(ctx, claudeDefaultProbeTimeout)
+		defer cancel()
+		if reading, err := s.probeClaude(probe, "default"); err == nil && a.signedInByDefault(reading.subject()) {
+			return claudeSelection{ID: a.ID, GuestID: "default", Subject: a.subject()}, nil
 		}
 	}
-	return selection, err
+	return s.selectClaudeAccount(a.ID, false, project)
 }
 
 // A login the CLI user just completed can be used explicitly without

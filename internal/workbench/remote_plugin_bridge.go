@@ -16,12 +16,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/sylvinus/agent-vm/internal/desktop"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
-	"github.com/sylvinus/agent-vm/internal/remotehost"
-	"github.com/sylvinus/agent-vm/internal/version"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -423,6 +423,7 @@ type clientPluginBridgeManager struct {
 	hostName   string
 	profileDir string
 	ask        func(context.Context, string, string) (desktop.Scope, bool)
+	uiAsk      func(context.Context, uiApprovalRequest) (desktop.Scope, bool)
 	grants     *hostGrants
 
 	ctx    context.Context
@@ -546,6 +547,7 @@ func (m *clientPluginBridgeManager) pluginEnv(manifest hostbridge.Manifest) ([]s
 func (m *clientPluginBridgeManager) localApprove(manifest hostbridge.Manifest) func(context.Context, hostbridge.ToolRequest) error {
 	approvals := newHostApprovals()
 	approvals.ask = m.ask
+	approvals.uiAsk = m.uiAsk
 	approvals.grants = m.grants
 	approvals.permissions = map[string][]string{manifest.Name: manifest.Permissions}
 	label := strings.TrimSpace(m.hostName)
@@ -556,7 +558,16 @@ func (m *clientPluginBridgeManager) localApprove(manifest hostbridge.Manifest) f
 		title := fmt.Sprintf("允许远程主机「%s」使用你这台电脑上的插件？", label)
 		msg := "请求来源　远程主机「" + label + "」\n插件「" + request.Plugin + "」\n工具　" + request.Tool + "\n\n" + request.Arguments +
 			"\n\n插件将以你的系统账户权限在当前这台电脑上运行。「始终允许」只记住远程主机对该插件的使用，可在插件页随时撤销。"
-		return approvals.decide(ctx, hostGrantRemotePlugin+request.Plugin, manifest.Permissions, request.Arguments, len(request.Arguments), title, msg, remoteApprovalPrompt{})
+		uiReq := uiApprovalRequest{
+			Kind:        "tool",
+			Target:      "remote_to_local",
+			HostName:    label,
+			Plugin:      request.Plugin,
+			Tool:        request.Tool,
+			Arguments:   request.Arguments,
+			Permissions: manifest.Permissions,
+		}
+		return approvals.decideWithRequest(ctx, hostGrantRemotePlugin+request.Plugin, manifest.Permissions, request.Arguments, len(request.Arguments), title, msg, remoteApprovalPrompt{}, uiReq, false)
 	}
 }
 

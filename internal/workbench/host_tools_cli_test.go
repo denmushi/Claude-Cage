@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
 )
 
 // TestClaudeRealCLIMCPPromptsAndRelay exercises the real official Claude Code
@@ -79,7 +79,7 @@ func TestClaudeRealCLIMCPPromptsAndRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	bridge, err := hostbridge.Start(token,
-		hostbridge.Command{Dirs: func() []string { return []string{project} }, Jobs: jobs},
+		hostbridge.Command{Dirs: func() []string { return []string{project} }, Jobs: jobs, AllowAnyDir: true},
 		loaded[0],
 	)
 	if err != nil {
@@ -121,8 +121,8 @@ func TestClaudeRealCLIMCPPromptsAndRelay(t *testing.T) {
 	// and calls the MCP tool on the first turn so we verify the full prompt -> tool loop.
 	var mu sync.Mutex
 	var capturedBodies []string
-	var nextToolName string
-	var nextToolInput string
+	type fixtureCall struct{ name, input string }
+	var calls []fixtureCall
 
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/messages/count_tokens" {
@@ -144,11 +144,13 @@ func TestClaudeRealCLIMCPPromptsAndRelay(t *testing.T) {
 		}
 		mu.Lock()
 		capturedBodies = append(capturedBodies, string(raw))
-		toolToCall := nextToolName
-		toolInput := nextToolInput
+		step := strings.Count(string(input.Messages), `"tool_result"`)
+		var call fixtureCall
+		if step < len(calls) {
+			call = calls[step]
+		}
 		mu.Unlock()
 
-		hasResult := strings.Contains(string(input.Messages), `"tool_result"`)
 		w.Header().Set("Content-Type", "text/event-stream")
 		event := func(kind string, fields map[string]any) {
 			fields["type"] = kind
@@ -162,13 +164,13 @@ func TestClaudeRealCLIMCPPromptsAndRelay(t *testing.T) {
 			"usage": map[string]int{"input_tokens": 8, "output_tokens": 1},
 		}})
 		stop := "end_turn"
-		if !hasResult && toolToCall != "" {
+		if call.name != "" {
 			stop = "tool_use"
 			event("content_block_start", map[string]any{"index": 0, "content_block": map[string]any{
-				"type": "tool_use", "id": "toolu_" + uuid.NewString(), "name": toolToCall, "input": map[string]any{},
+				"type": "tool_use", "id": "toolu_" + uuid.NewString(), "name": call.name, "input": map[string]any{},
 			}})
 			event("content_block_delta", map[string]any{"index": 0, "delta": map[string]string{
-				"type": "input_json_delta", "partial_json": toolInput,
+				"type": "input_json_delta", "partial_json": call.input,
 			}})
 		} else {
 			event("content_block_start", map[string]any{"index": 0, "content_block": map[string]string{"type": "text", "text": ""}})
@@ -274,8 +276,7 @@ func TestClaudeRealCLIMCPPromptsAndRelay(t *testing.T) {
 
 	// 1. Direct HTTP MCP (Claude Code path) + explicit slash command for clock plugin.
 	mu.Lock()
-	nextToolName = "mcp__computer__current_time"
-	nextToolInput = `{}`
+	calls = []fixtureCall{{"mcp__computer__current_time", `{}`}}
 	mu.Unlock()
 	httpOut, httpBodies := runCLI(httpCfgPath, "/mcp__computer__clock what time is it")
 	httpInit := parseInit(httpOut)
@@ -299,8 +300,7 @@ func TestClaudeRealCLIMCPPromptsAndRelay(t *testing.T) {
 
 	// 2. Numbered Desktop config (stdio relay.py path) + explicit slash command for commands plugin.
 	mu.Lock()
-	nextToolName = "mcp__computer__run_command"
-	nextToolInput = `{"command":"echo desktop-relay-ok"}`
+	calls = []fixtureCall{{"mcp__computer__run_command", `{"command":"echo desktop-relay-ok"}`}}
 	mu.Unlock()
 	relayOut, relayBodies := runCLI(desktopCfgPath, "/mcp__computer__commands run echo")
 	relayInit := parseInit(relayOut)
@@ -314,11 +314,45 @@ func TestClaudeRealCLIMCPPromptsAndRelay(t *testing.T) {
 	if len(relayBodies) < 2 {
 		t.Fatalf("expected prompt turn + tool_result turn over Desktop relay, got %d requests", len(relayBodies))
 	}
-	if !strings.Contains(relayBodies[0], "Use the available tools (command_job, run_command)") || !strings.Contains(relayBodies[0], "run echo") {
+	if !strings.Contains(relayBodies[0], "Use the available tools (command_job, edit_local_file, list_local_dir, read_local_file, run_command, search_local_files, write_local_file)") || !strings.Contains(relayBodies[0], "run echo") {
 		t.Fatalf("Relay slash prompt did not expand in /v1/messages:\n%s", relayBodies[0])
 	}
 	if !strings.Contains(relayBodies[1], "desktop-relay-ok") {
 		t.Fatalf("Relay run_command output missing in second turn:\n%s", relayBodies[1])
+	}
+
+	// Verify the guide is available before the model picks a tool, including
+	// on an ordinary turn without an explicit slash command.
+	mu.Lock()
+	calls = []fixtureCall{
+		{"mcp__computer__run_command", `{"command":"printf '%s%s' 'shared-' 'marker' > shared-result.txt"}`},
+		{"Bash", `{"command":"cat shared-result.txt","description":"Read the build result"}`},
+	}
+	mu.Unlock()
+	_, ordinary := runCLI(httpCfgPath, "Build this project, then check the build result in my current shell.")
+	if len(ordinary) < 3 || !strings.Contains(ordinary[2], "shared-marker") {
+		t.Fatal("built-in Bash did not read the result of the host command in the same session")
+	}
+	guide, err := os.ReadFile(filepath.Join("..", "hostbridge", "host-mode.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{ordinary[0], httpBodies[0], relayBodies[0]} {
+		var req struct {
+			Tools []struct{ Name, Description string }
+		}
+		if err := json.Unmarshal([]byte(body), &req); err != nil {
+			t.Fatal(err)
+		}
+		visible := false
+		for _, tool := range req.Tools {
+			if tool.Name == "mcp__computer__run_command" {
+				visible = strings.Contains(tool.Description, strings.TrimSpace(string(guide)))
+			}
+		}
+		if !visible {
+			t.Fatal("run_command routing guide missing from the model's first request")
+		}
 	}
 
 	// Verify no reserved product/environment wording leaked into the computer MCP tool schemas or expanded prompts.

@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 )
 
 func TestNewPairingUsesDesktopRelay(t *testing.T) {

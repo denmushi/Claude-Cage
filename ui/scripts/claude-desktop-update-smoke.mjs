@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { createWorkbench } from "./workbench-fixture.mjs";
 
-const { browser, page, state, errors } = await createWorkbench();
+let releaseStatus;
+const waitingForStatus = new Promise(resolve => { releaseStatus = resolve; });
+const { browser, page, state, errors } = await createWorkbench({
+  waitForReady: false,
+  beforeNavigate: page => page.route("**/api/status", async route => {
+    await waitingForStatus;
+    await route.fallback();
+  }),
+});
 const desktop = { installed: true, running: true, version: "4.4212.0", failed: false };
 const actions = [];
 let failUpdate = true;
@@ -16,9 +24,11 @@ await page.route("**/api/claude-desktop**", async route => {
   if (action === "update") {
     desktop.running = false;
     if (failUpdate) job.error = "测试：下载失败，登录资料和已安装版本保留";
-    else desktop.version = "4.4213.0";
+    else {
+      desktop.version = "4.4213.0";
+      desktop.running = true;
+    }
   }
-  if (action === "start") desktop.running = true;
   state.status.job = job;
   return route.fulfill({ json: job });
 });
@@ -29,7 +39,8 @@ try {
     vm_running: true, controller: { version: "0.2.0" }, components: { status: "current", update_required: false },
     tools: { claude: { current: "1.0.0", required: "1.0.0" } }, tools_update_allowed: true,
   } }));
-  await page.reload();
+  await page.getByText("正在连接工作区…", { exact: true }).waitFor();
+  releaseStatus();
   await page.getByRole("button", { name: /^设置/ }).click();
   await page.getByRole("button", { name: "环境与恢复", exact: true }).click();
   const versions = page.getByRole("region", { name: "环境版本" });
@@ -46,7 +57,7 @@ try {
   failUpdate = false;
   await versions.getByRole("button", { name: "更新 Claude Desktop", exact: true }).click();
   await versions.getByText("v4.4213.0", { exact: true }).waitFor();
-  assert.deepEqual(actions, ["update", "update", "start"]);
+  assert.deepEqual(actions, ["update", "update"]);
   assert.equal(desktop.installed, true);
   assert.equal(desktop.running, true);
   assert.deepEqual(errors, []);

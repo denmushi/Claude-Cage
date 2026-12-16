@@ -10,9 +10,21 @@ import (
 	"runtime"
 	"strconv"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 	"github.com/pbnjay/memory"
-	"github.com/sylvinus/agent-vm/internal/paths"
 )
+
+// Executable returns the path for launching Cage again and locating its
+// bundled resources. On macOS os.Executable can name the install-cli link,
+// which may be removed or repointed while a controller is running. Linux
+// already resolves the executable and Windows adds the app directory to PATH.
+func Executable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil || runtime.GOOS != "darwin" {
+		return exe, err
+	}
+	return paths.Resolve(exe)
+}
 
 // A VM handed more CPU or RAM than the host can spare makes the host
 // unusable while the agent runs, unattended, for a while. So a --cpus or
@@ -33,6 +45,25 @@ var WindowsAvailableMemory = func() uint64 {
 		return memory.FreeMemory()
 	}
 	return 0
+}
+
+// WindowsCommitAvailable returns the bytes Windows can still commit system
+// wide (commit limit minus commit charge) and whether they could be read.
+// It is separate from physical memory: QEMU commits the guest RAM up front,
+// so a host with plenty of free RAM still fails to start a guest when the
+// commit limit is nearly reached. Known with 0 bytes is a real, exhausted
+// headroom; not known leaves the physical sample alone in effect.
+var WindowsCommitAvailable = windowsCommitAvailable
+
+// commitHeadroom converts GetPerformanceInfo page counts to bytes.
+func commitHeadroom(limitPages, totalPages, pageSize uint64) (uint64, bool) {
+	if limitPages == 0 || pageSize == 0 {
+		return 0, false
+	}
+	if totalPages >= limitPages {
+		return 0, true
+	}
+	return (limitPages - totalPages) * pageSize, true
 }
 
 var positiveRe = regexp.MustCompile(`^[1-9][0-9]*$`)

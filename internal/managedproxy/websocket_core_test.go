@@ -77,6 +77,7 @@ func TestCoreWebSocketAliasesReachHandshake(t *testing.T) {
 					t.Fatal(err)
 				}
 				store.Port = 0
+				prepareCoreSocket(t, profile)
 				runtime, err := store.Runtime(profile)
 				if err != nil {
 					t.Fatal(err)
@@ -100,10 +101,6 @@ func TestCoreWebSocketAliasesReachHandshake(t *testing.T) {
 				if err := Write(config, runtime); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.MkdirAll(filepath.Dir(Socket(profile)), 0700); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(Socket(profile))) })
 				core, err := CorePath()
 				if err != nil {
 					t.Fatal(err)

@@ -110,9 +110,21 @@ try {
   unblock();
   await desktopButton.waitFor({state:"detached"});
   await mobileButton.waitFor({state:"detached"});
-  assert.equal(await composer.isDisabled(), true);
+  // Recoverable connection wait: the draft is editable, sending is not.
+  const sendButton = phone.getByRole("button",{name:"发送",exact:true});
+  assert.equal(await composer.isDisabled(), false);
+  // The visible field extends above and below its one-line text area.
+  const field = await phone.locator(".composer-field").boundingBox();
+  await phone.touchscreen.tap(field.x + field.width / 2, field.y + 6);
+  assert.equal(await composer.evaluate(input => document.activeElement === input), true);
+  await phone.keyboard.insertText("可以继续发送");
+  assert.equal(await sendButton.isDisabled(), true);
+  await composer.press("Control+Enter");
   Object.assign(view,{can_send:true,revision:3});
-  await composer.fill("可以继续发送");
+  await phone.waitForFunction(() => document.querySelector(".compose button[type=submit]")?.disabled === false);
+  // The draft survives readiness and is not sent automatically (any
+  // /messages request would hit the unexpected-request assertion).
+  assert.equal(await composer.inputValue(), "可以继续发送");
   assert.deepEqual(callers.sort(), ["desktop","phone"]);
   assert.deepEqual(input, []);
   assert.deepEqual(errors, []);

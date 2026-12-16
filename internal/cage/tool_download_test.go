@@ -47,6 +47,7 @@ func toolFixtureBytes() []byte {
 }
 
 func TestToolParallelDownloadFallbackAndHash(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	data := toolFixtureBytes()
 	for _, mode := range []string{"parallel", "ignored", "wrong-range", "corrupt"} {
 		t.Run(mode, func(t *testing.T) {
@@ -235,15 +236,12 @@ func TestToolParallelCancellationAndResume(t *testing.T) {
 }
 
 func TestGuestServiceEntrypointsIncludeToolDownloader(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for name, script := range map[string]string{"first-install": GuestSetup, "start-and-sync": DefaultConfig().StartScript()} {
 		t.Run(name, func(t *testing.T) {
-			_, functions, ok := strings.Cut(script, "\nCAGE_WAIT_SERVICES\n")
-			if !ok {
-				t.Fatal("service entry missing")
-			}
-			functions, _, ok = strings.Cut(functions, "sudo tee /usr/local/lib/tailnet-client.mjs")
-			if !ok {
-				t.Fatal("service function boundary missing")
+			functions := toolInstallFunctions()
+			if !strings.Contains(script, "\n"+functions+"\n") {
+				t.Fatal("service entry missing tool download functions")
 			}
 			dir := t.TempDir()
 			curl := `#!/bin/sh
@@ -274,6 +272,7 @@ exit 99
 }
 
 func TestToolDownloadRecoversFromSustainedLowSpeed(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, mode := range []string{"single", "parallel"} {
 		t.Run(mode, func(t *testing.T) {
 			data := toolFixtureBytes()
@@ -362,6 +361,7 @@ func TestToolDownloadRecoversFromSustainedLowSpeed(t *testing.T) {
 }
 
 func TestToolMirrorFallbackPreservesOfficialProgress(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, mode := range []string{"complete", "corrupt", "missing", "interrupted"} {
 		t.Run(mode, func(t *testing.T) {
 			const data = "verified package contents"
@@ -432,6 +432,7 @@ func TestToolMirrorFallbackPreservesOfficialProgress(t *testing.T) {
 }
 
 func TestToolParallelRetriesOneDroppedRange(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	data := toolFixtureBytes()
 	width := (len(data) + 3) / 4
 	var dropped atomic.Bool

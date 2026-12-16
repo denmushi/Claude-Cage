@@ -24,6 +24,8 @@ var errClaudeNeedsLogin = errors.New("所选 Claude 账号需要重新登录")
 // A profile ID selects a guest CLI configuration directory. Only public status
 // fields enter this registry; the official CLI owns authentication in the VM.
 type claudeAccount struct {
+	BrowserInstanceID       string       `json:"browser_instance_id,omitempty"`
+	BrowserProfile          bool         `json:"browser_profile,omitempty"`
 	DesktopInstanceID       string       `json:"desktop_instance_id,omitempty"`
 	DesktopStatus           string       `json:"desktop_status,omitempty"`
 	CodeUnlinked            bool         `json:"code_unlinked,omitempty"`
@@ -70,22 +72,29 @@ type claudeGuestSnapshot struct {
 	Quota          *claudeQuota `json:"quota"`
 }
 
+// The user explicitly restored this separate display for paired phones.
+type restoredDefaultDesktop struct {
+	AccountID string `json:"account_id,omitempty"`
+}
+
 type claudeAccountList struct {
-	DefaultDesktopRemoved bool              `json:"default_desktop_removed,omitempty"`
-	PendingDesktop        string            `json:"pending_desktop,omitempty"`
-	DesktopRedirects      map[string]string `json:"desktop_redirects,omitempty"`
-	DesktopLabels         map[string]string `json:"desktop_labels,omitempty"`
-	DismissedDefaults     []string          `json:"dismissed_defaults,omitempty"`
-	PendingProxyNode      string            `json:"pending_proxy_node,omitempty"`
-	LastNumber            uint32            `json:"last_number,omitempty"`
-	Accounts              []claudeAccount   `json:"accounts"`
-	PendingLogin          string            `json:"pending_login,omitempty"`
-	Scheduling            claudeScheduling  `json:"scheduling"`
+	RestoredDefault       *restoredDefaultDesktop `json:"restored_default,omitempty"`
+	DefaultDesktopRemoved bool                    `json:"default_desktop_removed,omitempty"`
+	PendingDesktop        string                  `json:"pending_desktop,omitempty"`
+	DesktopRedirects      map[string]string       `json:"desktop_redirects,omitempty"`
+	DesktopLabels         map[string]string       `json:"desktop_labels,omitempty"`
+	DismissedDefaults     []string                `json:"dismissed_defaults,omitempty"`
+	PendingProxyNode      string                  `json:"pending_proxy_node,omitempty"`
+	LastNumber            uint32                  `json:"last_number,omitempty"`
+	Accounts              []claudeAccount         `json:"accounts"`
+	PendingLogin          string                  `json:"pending_login,omitempty"`
+	Scheduling            claudeScheduling        `json:"scheduling"`
 }
 
 type claudeScheduling struct {
-	Mode         string `json:"mode"`
-	SwitchPolicy string `json:"switch_policy"`
+	Mode            string `json:"mode"`
+	SwitchPolicy    string `json:"switch_policy"`
+	ManualUsageOnly bool   `json:"manual_usage_only,omitempty"`
 }
 
 func (p claudeScheduling) defaults() claudeScheduling {
@@ -109,11 +118,15 @@ type claudeAccountManager struct {
 	panelUntil      time.Time
 	defaultGate     chan struct{}
 	loginNotice     string
+	loginAccount    string
+	recoveredDraft  string
+	recoveredOwner  string
 	defaultChecked  time.Time
 	defaultReading  claudeGuestSnapshot
 	defaultError    error
 	probe           func(context.Context, string) (claudeGuestSnapshot, error)
 	recoverLogin    func(context.Context, string, string, string) (claudeGuestSnapshot, error)
+	discardProfile  func(context.Context, string) error
 	mu              sync.Mutex
 	lastPick        string
 	recent          map[string]claudeProjectPick
@@ -178,6 +191,13 @@ func (s *Server) loadClaudeAccounts() (claudeAccountList, error) {
 		}
 		if a.ProxyNodeID != "" && !validClaudeID(a.ProxyNodeID) || !validClaudeID(a.ID) || ids[a.ID] || a.Source != "managed" && a.Source != "default" || a.Source == "default" && (a.Email == "" || a.ProfileID != "") || a.ProfileID != "" && !validClaudeID(a.ProfileID) || len(a.HandoffGroup) > 64 {
 			return list, errors.New("Claude 账号文件含无效或重复的记录，请从备份恢复")
+		}
+		// Existing browsers live in their numbered Desktop's HOME.
+		if a.BrowserProfile && a.BrowserInstanceID == "" {
+			a.BrowserInstanceID = a.DesktopInstanceID
+		}
+		if a.BrowserProfile != (a.BrowserInstanceID != "") || a.BrowserProfile && (!validClaudeID(a.BrowserInstanceID) || a.DesktopDedicatedNetwork || validClaudeID(a.DesktopInstanceID) && a.DesktopInstanceID != a.BrowserInstanceID) {
+			return list, errors.New("账号浏览器配置无效，请从备份恢复")
 		}
 		// Older quota probes could mark a Desktop-only identity as changed.
 		// Keep any historical readings, but discard the unbound probe status.
@@ -245,6 +265,10 @@ func (s *Server) saveClaudeAccounts(list claudeAccountList) error {
 	return nil
 }
 
+func (a claudeAccount) browserDraft() bool {
+	return a.BrowserProfile && a.Email == ""
+}
+
 func (a claudeAccount) guestID() string {
 	if a.Source == "default" {
 		return "default"
@@ -289,7 +313,7 @@ func (list *claudeAccountList) change(input claudeAccountInput) error {
 		next.Label = label
 	}
 	if input.DesktopDedicatedNetwork != nil {
-		if input.ProxyNodeID != nil || a.ProxyNodeID != "" {
+		if input.ProxyNodeID != nil || a.ProxyNodeID != "" || a.BrowserProfile {
 			return errors.New("请从账号出口选择代理节点或跟随环境出口")
 		}
 		next.DesktopDedicatedNetwork = *input.DesktopDedicatedNetwork
@@ -357,6 +381,9 @@ func (list claudeAccountList) observe(id string, observed claudeGuestSnapshot, n
 			a.Status = "duplicate"
 			return nil
 		}
+	}
+	if a.browserDraft() && a.Label == pendingBrowserLabel {
+		a.Label = email
 	}
 	a.Status, a.Email, a.Organization, a.Plan = "ready", email, organization, observed.Plan
 	a.mergeQuota(observed.Quota, now)
@@ -436,7 +463,7 @@ func (list claudeAccountList) explicitCodeAccount(id string) (claudeSelection, e
 	if a == nil || a.CodeUnlinked || a.Status != "ready" || !validClaudeID(a.ID) || !validClaudeGuestID(a.guestID()) {
 		return claudeSelection{}, errClaudeNeedsLogin
 	}
-	subject := (claudeGuestSnapshot{LoggedIn: true, Email: a.Email, Organization: a.Organization}).subject()
+	subject := a.subject()
 	if subject == "" {
 		return claudeSelection{}, errClaudeNeedsLogin
 	}
@@ -466,12 +493,15 @@ func (s *Server) selectClaudeAccount(requestedID string, login bool, workspace s
 		if requestedID == "" {
 			if list.PendingLogin == "" {
 				list.PendingLogin = randomToken()[:24]
-				m.loginNotice = ""
 				err = s.saveClaudeAccounts(list)
 			}
 			requestedID = list.PendingLogin
 		} else if a := list.find(requestedID); a == nil || a.Source != "managed" {
 			err = errors.New("请在普通终端管理环境的默认登录")
+		}
+		if err == nil {
+			m.loginNotice = ""
+			m.loginAccount = requestedID
 		}
 	}
 	m.mu.Unlock()
@@ -488,7 +518,7 @@ func (s *Server) selectClaudeAccount(requestedID string, login bool, workspace s
 	if requestedID != "" && requestedID != "auto" {
 		return list.explicitCodeAccount(requestedID)
 	}
-	if len(list.Accounts) == 0 {
+	if !slices.ContainsFunc(list.Accounts, func(a claudeAccount) bool { return !a.browserDraft() }) {
 		return empty, nil
 	}
 	return s.allocateClaudeAccount(list, workspace, s.readClaudeGuestQuotas)
@@ -509,7 +539,7 @@ func (s *Server) readClaudeGuestQuotas(ctx context.Context, ids []string) (map[s
 	// server-controlled deadline; keep completed chunks when a later one fails.
 	readings := make(map[string]claudeGuestQuota)
 	for chunk := range slices.Chunk(ids, 96) {
-		data, err := s.guest(ctx, "exec /usr/local/bin/cage-claude-account quotas "+strings.Join(chunk, " "))
+		data, err := s.guest(ctx, "exec /usr/local/libexec/claude-account quotas "+strings.Join(chunk, " "))
 		if err != nil {
 			return readings, err
 		}
@@ -597,7 +627,7 @@ func (s *Server) allocateClaudeAccount(previous claudeAccountList, workspace str
 	// Only a positively verified matching default profile can be admitted.
 	for i := range list.Accounts {
 		a := &list.Accounts[i]
-		if a.Source == "default" && (defaultSubject == "" || defaultSubject != claudeIdentityHash(a.Email, a.Organization)) {
+		if a.Source == "default" && !a.signedInByDefault(defaultSubject) {
 			a.Enabled = false // local selection view, not the persisted preference
 		}
 	}

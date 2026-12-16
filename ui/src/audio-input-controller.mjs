@@ -1,10 +1,7 @@
+import { audioRetryDelay, reconnectDelayMs, stableConnectionMs } from "./audio-retry.mjs";
+
 const maxSocketBackpressure = 32768;
-const reconnectDelayMs = 2500;
 const occupiedDelayMs = 10000;
-const maxReconnectDelayMs = 60000;
-// A connection that lasted this long was working; one that ends sooner was
-// refused or its guest feeder could not start.
-const stableConnectionMs = 10000;
 
 export function classifyMicrophoneError(error) {
   const name = error?.name || "";
@@ -110,7 +107,7 @@ export class AudioInput {
       this.stopCapture();
       this._publish("idle", "");
       if (failed) {
-        delayMs = Math.min(delayMs * 2 ** Math.min(this.failures, 5), maxReconnectDelayMs);
+        delayMs = audioRetryDelay(this.failures, delayMs);
         this.failures++;
       } else {
         this.failures = 0;

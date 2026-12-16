@@ -1,8 +1,8 @@
 package workbench
 
 import (
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 // config.json owns the active policy; the node manager stores inactive policies

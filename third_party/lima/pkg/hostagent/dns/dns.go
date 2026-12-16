@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	gvDNS "github.com/containers/gvisor-tap-vsock/pkg/services/dns"
 	"github.com/miekg/dns"
 	"github.com/sirupsen/logrus"
 )
@@ -157,10 +158,12 @@ func (h *Handler) handleQuery(ctx context.Context, w dns.ResponseWriter, req *dn
 	if Exchange != nil {
 		defer w.Close()
 		answer, err := Exchange(ctx, req)
-		if err != nil {
+		if err != nil || answer == nil {
 			answer = new(dns.Msg)
 			answer.SetRcode(req, dns.RcodeServerFailure)
+			answer.RecursionAvailable = true
 		}
+		gvDNS.FitReply(req, answer, h.truncate)
 		_ = w.WriteMsg(answer)
 		return
 	}

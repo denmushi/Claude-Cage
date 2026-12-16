@@ -2,7 +2,7 @@ package workbench
 
 import (
 	"encoding/json"
-	"github.com/sylvinus/agent-vm/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 	"testing"
 )
 

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/transfermeta"
+	"github.com/Lee-xeo/Claude-Cage/internal/transfermeta"
 )
 
 const maxImageBytes = 20 << 20
@@ -228,9 +228,9 @@ func (s *Server) imageInput(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) guestImage(ctx context.Context, target string, data []byte) (map[string]any, error) {
-	script := "sudo -H -u cage /usr/local/bin/cage-image-input save"
+	script := "sudo -H -u cage /usr/local/libexec/image-input save"
 	if target == "desktop" {
-		script = "systemctl is-active --quiet cage-claude-desktop.service && sudo -H -u cage env DISPLAY=:78 XAUTHORITY=/run/cage-desktop/Xauthority /usr/local/bin/cage-image-input paste"
+		script = "systemctl is-active --quiet desktop-session.service && sudo -H -u cage env DISPLAY=:78 XAUTHORITY=/run/desktop-session/Xauthority /usr/local/libexec/image-input paste"
 	}
 	script, err := s.linuxTemplate(script)
 	if err != nil {
@@ -260,7 +260,10 @@ func (s *Server) guestImage(ctx context.Context, target string, data []byte) (ma
 	}
 	if target == "terminal" {
 		path, ok := result["path"].(string)
-		if !ok || !s.linuxPathHasPrefix(path, "/home/cage/.local/share/cage/attachments/image-") || strings.ContainsAny(path, "'\r\n\x00") {
+		// A helper started before the environment was updated still answers with
+		// the former data directory.
+		inAttachments := s.linuxPathHasPrefix(path, "/home/cage/.local/share/workbench/attachments/image-") || s.linuxPathHasPrefix(path, "/home/cage/.local/share/cage/attachments/image-")
+		if !ok || !inAttachments || strings.ContainsAny(path, "'\r\n\x00") {
 			return nil, errors.New("图片保存路径无效")
 		}
 	}

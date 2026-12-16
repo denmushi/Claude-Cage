@@ -22,3 +22,26 @@
 @media (max-width: 600px) {
   .device-reset-modes, .device-reset-current { grid-template-columns: 1fr; }
 }
+
+.device-reset-hostname-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.device-reset-hostname {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin-block: 12px;
+}
+
+.device-reset-hostname label {
+  display: grid;
+  gap: 6px;
+}
+
+.device-reset-hostname p {
+  margin: 0;
+}

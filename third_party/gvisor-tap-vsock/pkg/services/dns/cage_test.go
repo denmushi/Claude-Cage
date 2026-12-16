@@ -78,6 +78,10 @@ func TestCageDNSTCPPreservesMaxMsgSizeWithEDNS(t *testing.T) {
 		}
 		return reply, nil
 	}}
+	h.handleUDP(w, q)
+	if w.msg == nil || !w.msg.Truncated || len(w.msg.Answer) != 0 {
+		t.Fatalf("UDP returned a partial RRset instead of requesting TCP: %+v", w.msg)
+	}
 	h.handleTCP(w, q)
 	if w.msg == nil || len(w.msg.Answer) != 40 || w.msg.Truncated {
 		t.Fatalf("TCP response was shrunk to EDNS UDPSize: answers=%d truncated=%v", len(w.msg.Answer), w.msg.Truncated)

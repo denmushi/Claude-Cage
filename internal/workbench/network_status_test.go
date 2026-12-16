@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestNetworkStatusImmediatelyAfterManualGrant(t *testing.T) {
@@ -59,7 +59,7 @@ func TestNetworkStatusImmediatelyAfterManualGrant(t *testing.T) {
 				s.checkProxyHealth() // The isolated profile has no running proxy core.
 				issue = "内置代理未就绪；外网保持关闭"
 			} else {
-				s.finishSafetyObservation(t.Context(), client, openBeforeFailure, "", issue, true)
+				s.finishSafetyObservation(t.Context(), client, openBeforeFailure, "", issue, true, "")
 			}
 			s.publishGate(openBeforeFailure) // A delayed poll must not clear the current failure.
 			s.proxyNetworkLost = true
@@ -129,5 +129,35 @@ func TestNetworkIntentDiagnosticLastsUntilDurableRepair(t *testing.T) {
 	}
 	if s.networkPaused || s.currentNetworkErrorLocked() != locationFailure || gate.Status().Mode != cage.GateClosed {
 		t.Fatal("durable resume may clear the intent error, but cannot grant network access")
+	}
+}
+
+func TestNetworkInterruptionKeepsBrowserFailureIfStatusPollPublishesFirst(t *testing.T) {
+	s := testServer(t)
+	open := cage.GateStatus{Mode: cage.GateOpen, RunID: "run", Configuration: "config", Epoch: 1}
+	closed := open
+	closed.Mode, closed.Epoch = cage.GateClosed, 2
+	s.publishGate(open)
+	s.publishGate(closed)
+	s.publishGateWithWait(closed, "browser_check")
+	s.publishGate(closed)
+	if got := s.interruptionStatusLocked(time.Now()); got == nil || got.Wait != "browser_check" {
+		t.Fatalf("status poll lost browser failure: %+v", got)
+	}
+}
+
+func TestNetworkInterruptionDoesNotShowOldPressureDuringManualCheck(t *testing.T) {
+	s, _ := failedMonitoringServer(t)
+	s.recovery.pressureLogged, s.recovery.pressureGuest = true, true
+	got := s.interruptionStatusLocked(time.Now())
+	if got == nil || got.Wait != "guest_memory" {
+		t.Fatalf("missing guest pressure: %+v", got)
+	}
+	check := *s.safety.Gate
+	check.Mode, check.Epoch = cage.GateChecking, check.Epoch+1
+	s.publishGate(check)
+	got = s.interruptionStatusLocked(time.Now())
+	if got == nil || got.Wait != "" {
+		t.Fatalf("manual check showed previous pressure wait: %+v", got)
 	}
 }

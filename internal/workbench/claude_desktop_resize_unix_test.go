@@ -51,7 +51,7 @@ func TestDesktopResizeScriptAppliesTheViewersDensity(t *testing.T) {
 	write(filepath.Join(bin, "xsettingsd"), "#!/bin/sh\ntrap 'echo reload >> \"$CAGE_RESIZE_FIXTURE/reloads\"' HUP\nwhile :; do sleep 1 & wait $!; done\n", 0o700)
 	resize := func(scale string) string {
 		t.Helper()
-		script := strings.NewReplacer("/run/cage-desktop", desktop, "/run/cage-phone-desktop", phone).Replace(desktopResizeScript(1000, 800, scale))
+		script := strings.NewReplacer("/run/desktop-session", desktop, "/run/phone-desktop", phone).Replace(desktopResizeScript(1000, 800, scale))
 		cmd := exec.Command(bash, "--noprofile", "--norc", "-c", script)
 		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
 		output, err := cmd.CombinedOutput()
@@ -77,7 +77,7 @@ func TestDesktopResizeScriptAppliesTheViewersDensity(t *testing.T) {
 	if output := resize("1.25"); output != "" || read(filepath.Join(desktop, "desktop-size")) != "1000 800 \n" || read(filepath.Join(desktop, "xsettings.conf")) != "" {
 		t.Fatalf("fixed density changed: %q", output)
 	}
-	if !strings.Contains(read(filepath.Join(root, "modes")), "--output VNC-0 --mode cage-1000x800") {
+	if !strings.Contains(read(filepath.Join(root, "modes")), "--output VNC-0 --mode mode-1000x800") {
 		t.Fatal("size not applied")
 	}
 
@@ -101,8 +101,8 @@ func TestDesktopResizeScriptAppliesTheViewersDensity(t *testing.T) {
 	if output := resize("1.25"); output != "scale 1.25\n" {
 		t.Fatalf("applied density not reported: %q", output)
 	}
-	// A session of an earlier version keeps the one setting it had.
-	if conf := read(filepath.Join(desktop, "xsettings.conf")); conf != "Xft/DPI 122880\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI 122880\nGtk/DecorationLayout \":\"\n" {
+	// A session of an earlier version keeps the one setting it had plus explicit Xft font rendering.
+	if conf := read(filepath.Join(desktop, "xsettings.conf")); conf != "Xft/DPI 122880\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI 122880\nXft/Antialias 1\nXft/Hinting 1\nXft/HintStyle \"hintslight\"\nXft/RGBA \"none\"\nGtk/DecorationLayout \":\"\n" {
 		t.Fatalf("settings: %q", conf)
 	}
 	if read(filepath.Join(desktop, "display-scale")) != "1.25\n" || read(filepath.Join(desktop, "desktop-size")) != "1000 800 1.25\n" {
@@ -116,7 +116,7 @@ func TestDesktopResizeScriptAppliesTheViewersDensity(t *testing.T) {
 	// A density change keeps the session's other settings, such as reduced animations.
 	write(filepath.Join(desktop, "xsettings.fixed"), "Gtk/DecorationLayout \":\"\nGtk/EnableAnimations 0\n", 0o600)
 	resize("1.5")
-	if conf := read(filepath.Join(desktop, "xsettings.conf")); conf != "Xft/DPI 147456\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI 147456\nGtk/DecorationLayout \":\"\nGtk/EnableAnimations 0\n" {
+	if conf := read(filepath.Join(desktop, "xsettings.conf")); conf != "Xft/DPI 147456\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI 147456\nXft/Antialias 1\nXft/Hinting 1\nXft/HintStyle \"hintslight\"\nXft/RGBA \"none\"\nGtk/DecorationLayout \":\"\nGtk/EnableAnimations 0\n" {
 		t.Fatalf("settings: %q", conf)
 	}
 	reloads(2)

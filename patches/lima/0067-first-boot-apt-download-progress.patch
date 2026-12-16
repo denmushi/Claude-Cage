@@ -1,0 +1,307 @@
+Subject: [PATCH] cidata: report apt download progress during boot dependencies
+
+Report numeric APT download progress in the first-boot log so the idle
+timer can distinguish a long transfer from a stalled one. Leave APT output
+and status intact and keep the status descriptor away from dpkg scripts.
+
+diff --git a/pkg/cidata/cidata.TEMPLATE.d/boot.Linux/30-install-packages.sh b/pkg/cidata/cidata.TEMPLATE.d/boot.Linux/30-install-packages.sh
+index ec416235..4a7f2591 100644
+--- a/pkg/cidata/cidata.TEMPLATE.d/boot.Linux/30-install-packages.sh
++++ b/pkg/cidata/cidata.TEMPLATE.d/boot.Linux/30-install-packages.sh
+@@ -40,6 +40,60 @@ fi
+ 
+ REMOUNT_VIRTIOFS=0
+ 
++# APT prints nothing between its "Get:" lines while one large index or package
++# downloads, and the host reads a silent first boot as a stall. Forward APT's
++# own download percentage (APT::Status-Fd "dlstatus:<item>:<percent>:<text>")
++# as a log line whenever it has grown by half a point since the last line.
++# Repeated, unchanged or falling values and changing ETA text print nothing, so
++# a transfer that stops still looks stopped. APT's stdout, stderr and exit
++# status pass through unchanged. The status pipe is only for downloads: callers
++# must not run dpkg through this, as maintainer scripts could inherit it.
++apt_get_progress() {
++	if ! command -v python3 >/dev/null 2>&1; then
++		apt-get "$@"
++		return
++	fi
++	# Keep APT stdout on fd 4 while fd 3 feeds the progress reader.
++	# Capture only APT's exit code on fd 5, independently of the pipe.
++	{
++		apt_get_progress_status=$(
++			{
++				{
++					apt_get_progress_rc=0
++					apt-get -o APT::Status-Fd=3 "$@" 3>&1 1>&4 4>&- 5>&- || apt_get_progress_rc=$?
++					echo "${apt_get_progress_rc}" >&5
++				} | {
++					# Read status lines as APT writes them. Debian's default
++					# awk can buffer a short stream until APT has already quit.
++					# Drain the pipe if the helper fails to avoid SIGPIPE.
++					python3 -u -c '
++import sys
++
++last = None
++for line in sys.stdin:
++    fields = line.split(":", 3)
++    if len(fields) != 4 or fields[0] != "dlstatus":
++        continue
++    try:
++        percent = float(fields[2])
++    except ValueError:
++        continue
++    if not 0 <= percent <= 100:
++        continue
++    if last is None or percent < last:
++        last = percent
++    elif percent >= last + 0.5:
++        print(f"apt-get {sys.argv[1]}: {percent:.1f}% downloaded")
++        last = percent
++' "$1" || true
++					cat >/dev/null
++				} >&4 5>&-
++			} 5>&1
++		)
++	} 4>&1
++	return "${apt_get_progress_status:-1}"
++}
++
+ if head -c 4 "$(command -v apt-get)" | grep -qP '\x7fELF' >/dev/null 2>&1; then
+ 	pkgs=""
+ 	if [ "${LIMA_CIDATA_MOUNTTYPE}" = "reverse-sshfs" ]; then
+@@ -61,9 +115,13 @@ if head -c 4 "$(command -v apt-get)" | grep -qP '\x7fELF' >/dev/null 2>&1; then
+ 		export DEBIAN_FRONTEND
+ 		# These boot dependencies only need binary package indexes. Limit
+ 		# this update without changing the guest's configured sources.
+-		apt-get update \
++		apt_get_progress update \
+ 			-o Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false \
+ 			-o Acquire::Languages=none
++		# Download with progress first; the install then unpacks from the
++		# cache without the status pipe.
++		# shellcheck disable=SC2086
++		apt_get_progress install -y --no-upgrade --no-install-recommends -q --download-only ${pkgs}
+ 		# shellcheck disable=SC2086
+ 		apt-get install -y --no-upgrade --no-install-recommends -q ${pkgs}
+ 	fi
+diff --git a/pkg/cidata/install_packages_test.go b/pkg/cidata/install_packages_test.go
+new file mode 100644
+index 00000000..4a386dd2
+--- /dev/null
++++ b/pkg/cidata/install_packages_test.go
+@@ -0,0 +1,199 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package cidata
++
++import (
++	"errors"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++
++	"gotest.tools/v3/assert"
++)
++
++func renderedInstallPackagesScript(t *testing.T) string {
++	t.Helper()
++	args := &TemplateArgs{
++		Name:       "default",
++		User:       "foo",
++		UID:        501,
++		Home:       "/home/foo.guest",
++		Shell:      "/bin/bash",
++		SSHPubKeys: []string{"ssh-rsa dummy foo@example.com"},
++		MountType:  "reverse-sshfs",
++		CACerts:    CACerts{RemoveDefaults: &defaultRemoveDefaults},
++	}
++	layout, err := ExecuteTemplateCIDataISO(args)
++	assert.NilError(t, err)
++	for _, f := range layout {
++		if f.Path == "boot.Linux/30-install-packages.sh" {
++			b, err := io.ReadAll(f.Reader)
++			assert.NilError(t, err)
++			return string(b)
++		}
++	}
++	t.Fatal("30-install-packages.sh missing from cidata layout")
++	return ""
++}
++
++// The shipped apt_get_progress function, exactly as rendered into cidata.
++func aptGetProgressFunction(t *testing.T) string {
++	t.Helper()
++	script := renderedInstallPackagesScript(t)
++	start := strings.Index(script, "apt_get_progress() {\n")
++	assert.Assert(t, start >= 0, "apt_get_progress missing")
++	end := strings.Index(script[start:], "\n}\n")
++	assert.Assert(t, end >= 0, "apt_get_progress unterminated")
++	return script[start : start+end+3]
++}
++
++// #1684: downloads report progress, and dpkg never runs with the status pipe.
++func TestInstallPackagesDownloadsWithProgressBeforeInstall(t *testing.T) {
++	script := strings.ReplaceAll(renderedInstallPackagesScript(t), "\\\n", " ")
++	update := strings.Index(script, "apt_get_progress update ")
++	download := strings.Index(script, "apt_get_progress install -y --no-upgrade --no-install-recommends -q --download-only ${pkgs}\n")
++	install := strings.Index(script, "\t\tapt-get install -y --no-upgrade --no-install-recommends -q ${pkgs}\n")
++	assert.Assert(t, update >= 0 && download > update && install > download, "update %d, download %d, install %d", update, download, install)
++	assert.Assert(t, !strings.Contains(script, "apt_get_progress install -y --no-upgrade --no-install-recommends -q ${pkgs}"))
++}
++
++const fakeAptGet = `#!/bin/sh
++printf '%s\n' "$*" >> "$FIXTURE/args"
++status() { printf 'dlstatus:%s:%s:Retrieving file %s of 3 (%s remaining)\n' "$1" "$2" "$1" "$3" >&3; }
++case "$MODE" in
++progress)
++  printf 'Get:1 https://deb.debian.org/debian trixie/main amd64 Packages [9600 kB]\n'
++  # Connecting: zero progress with a changing ETA is not progress.
++  status 1 0.0000 '10min 0s'; status 1 0.0000 '9min 59s'; status 1 0.0000 '1:02:03'
++  # The same file grows in small steps without any other output.
++  status 1 0.2000 '1h'; status 1 0.4000 '1h'; status 1 0.7000 '1h'; status 1 1.3000 '1h'
++  # The forwarded line must reach the log while the transfer is still running.
++  i=0
++  until grep -q '^apt-get update: 1\.3% downloaded$' "$OUT"; do
++    i=$((i + 1))
++    if [ "$i" -gt 100 ]; then echo 'progress was not forwarded during the transfer' >&2; exit 97; fi
++    sleep 0.1
++  done
++  # Repeated, then falling (total grew), then a sub-threshold rise.
++  status 1 1.3000 '50min'; status 1 1.3000 '2h'; status 1 1.0000 '2h'; status 1 1.4000 '2h'
++  status 2 2.0000 '1min'
++  printf 'pmstatus:rsync:90.0000:Installing rsync\n' >&3
++  printf 'Fetched 9600 kB in 12min 18s (13.0 kB/s)\n'
++  ;;
++stalled)
++  printf 'Get:1 https://deb.debian.org/debian trixie/main amd64 Packages [9600 kB]\n'
++  # The same percentage repeated with a changing ETA, then (total grew) zero.
++  for eta in '1h' '59min' '1h 2min' '3h'; do status 1 3.0000 "$eta"; done
++  for eta in '10min 0s' '9min 59s' '12min 3s' '1:02:03' 'unknown'; do status 1 0.0000 "$eta"; done
++  printf 'dlstatus:1:abc:Retrieving file 1 of 3\n' >&3
++  printf 'dlstatus:1:-50.0000:Retrieving file 1 of 3\n' >&3
++  printf 'pmstatus:rsync:99.0000:Installing rsync\n' >&3
++  printf 'media-change: 50.0000\n' >&3
++  ;;
++fail)
++  printf 'Get:1 https://deb.debian.org/debian trixie/main amd64 Packages [9600 kB]\n'
++  status 1 0.0000 '1h'; status 1 5.0000 '1h'
++  echo 'E: Failed to fetch https://deb.debian.org/debian/dists/trixie/main/binary-amd64/Packages.xz  Connection timed out' >&2
++  exit 100
++  ;;
++no-python)
++  exit 3
++  ;;
++esac
++`
++
++func runAptGetProgress(t *testing.T, mode, path string) (stdout, stderr, args string, code int) {
++	t.Helper()
++	dir := t.TempDir()
++	bin := filepath.Join(dir, "bin")
++	assert.NilError(t, os.Mkdir(bin, 0o755))
++	assert.NilError(t, os.WriteFile(filepath.Join(bin, "apt-get"), []byte(fakeAptGet), 0o755))
++	outPath := filepath.Join(dir, "out")
++	out, err := os.Create(outPath)
++	assert.NilError(t, err)
++	if path == "" {
++		path = bin
++	} else {
++		path = bin + string(os.PathListSeparator) + path
++	}
++	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", "set -eux\n"+aptGetProgressFunction(t)+
++		"apt_get_progress update -o Acquire::Languages=none\necho continued\n")
++	cmd.Env = append(os.Environ(), "PATH="+path, "FIXTURE="+dir, "MODE="+mode, "OUT="+outPath)
++	// A file, not a pipe: the fake apt-get reads it to see what the log shows.
++	cmd.Stdout = out
++	var errBuf strings.Builder
++	cmd.Stderr = &errBuf
++	err = cmd.Run()
++	assert.NilError(t, out.Close())
++	if exitErr := (*exec.ExitError)(nil); errors.As(err, &exitErr) {
++		code = exitErr.ExitCode()
++	} else {
++		assert.NilError(t, err)
++	}
++	b, _ := os.ReadFile(outPath)
++	a, _ := os.ReadFile(filepath.Join(dir, "args"))
++	return string(b), errBuf.String(), string(a), code
++}
++
++func progressLines(stdout string) []string {
++	var lines []string
++	for _, line := range strings.Split(stdout, "\n") {
++		if strings.HasSuffix(line, "% downloaded") {
++			lines = append(lines, line)
++		}
++	}
++	return lines
++}
++
++// #1684: a single slow index prints one Get: line until it finishes. The
++// first-boot watcher must see its growth, and must not see repeated or
++// zero-progress status, ETA changes, or a failing download as progress.
++func TestAptGetProgress(t *testing.T) {
++	if runtime.GOOS == "windows" {
++		t.Skip("guest boot script")
++	}
++	sysPath := os.Getenv("PATH")
++
++	t.Run("growth during a silent transfer", func(t *testing.T) {
++		stdout, stderr, args, code := runAptGetProgress(t, "progress", sysPath)
++		assert.Equal(t, code, 0, stderr)
++		assert.DeepEqual(t, progressLines(stdout), []string{
++			"apt-get update: 0.7% downloaded",
++			"apt-get update: 1.3% downloaded",
++			"apt-get update: 2.0% downloaded",
++		})
++		assert.Assert(t, strings.Contains(stdout, "Get:1 https://deb.debian.org/debian trixie/main amd64 Packages [9600 kB]\n"))
++		assert.Assert(t, strings.Contains(stdout, "Fetched 9600 kB"))
++		assert.Assert(t, strings.HasSuffix(stdout, "continued\n"), stdout)
++		assert.Assert(t, !strings.Contains(stdout, "dlstatus") && !strings.Contains(stdout, "remaining"), stdout)
++		assert.Equal(t, args, "-o APT::Status-Fd=3 update -o Acquire::Languages=none\n")
++	})
++
++	t.Run("stalled status is not progress", func(t *testing.T) {
++		stdout, stderr, _, code := runAptGetProgress(t, "stalled", sysPath)
++		assert.Equal(t, code, 0, stderr)
++		assert.DeepEqual(t, progressLines(stdout), []string(nil))
++		assert.Assert(t, !strings.Contains(stdout, "dlstatus") && !strings.Contains(stdout, "pmstatus"), stdout)
++	})
++
++	t.Run("apt failure stays fatal and visible", func(t *testing.T) {
++		stdout, stderr, _, code := runAptGetProgress(t, "fail", sysPath)
++		assert.Equal(t, code, 100, stderr)
++		assert.Assert(t, strings.Contains(stderr, "E: Failed to fetch https://deb.debian.org/debian/dists/trixie/main/binary-amd64/Packages.xz  Connection timed out"))
++		assert.DeepEqual(t, progressLines(stdout), []string{"apt-get update: 5.0% downloaded"})
++		assert.Assert(t, !strings.Contains(stdout, "continued"), stdout)
++	})
++
++	t.Run("without python apt runs unchanged", func(t *testing.T) {
++		// PATH holds only the fake apt-get, so no python3 is found.
++		stdout, _, args, code := runAptGetProgress(t, "no-python", "")
++		assert.Equal(t, code, 3)
++		assert.Equal(t, args, "update -o Acquire::Languages=none\n")
++		assert.Assert(t, !strings.Contains(stdout, "continued"), stdout)
++	})
++}
+diff --git a/pkg/cidata/template_test.go b/pkg/cidata/template_test.go
+index f4a40fe8..eb82f471 100644
+--- a/pkg/cidata/template_test.go
++++ b/pkg/cidata/template_test.go
+@@ -423,9 +423,9 @@ func TestTemplateDependencyAptUpdateSkipsSourcesAndTranslations(t *testing.T) {
+ 		b, err := io.ReadAll(f.Reader)
+ 		assert.NilError(t, err)
+ 		for _, line := range strings.Split(strings.ReplaceAll(string(b), "\\\n", " "), "\n") {
+-			if strings.HasPrefix(strings.TrimSpace(line), "apt-get update") {
++			if strings.HasPrefix(strings.TrimSpace(line), "apt_get_progress update") {
+ 				assert.Equal(t, strings.Join(strings.Fields(line), " "),
+-					"apt-get update -o Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false -o Acquire::Languages=none")
++					"apt_get_progress update -o Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false -o Acquire::Languages=none")
+ 				return
+ 			}
+ 		}

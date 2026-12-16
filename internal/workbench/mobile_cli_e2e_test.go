@@ -24,10 +24,10 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/relay"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
-	"github.com/sylvinus/agent-vm/internal/relay"
-	"github.com/sylvinus/agent-vm/internal/remotelink"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -65,7 +65,7 @@ func mobileTestSSHRewrite(t *testing.T, s *Server, home string, env []string, re
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		s.controlSession.close()
+		s.link().session.close()
 		listener.Close()
 	})
 	dir := s.instanceDir()

@@ -23,11 +23,13 @@ destination="$output_root/build-$(date +%Y%m%d-%H%M%S)-$suffix"
 
 if [[ "$platform" == macos ]]; then
   source scripts/macos-build-env.sh
+  # npm ci reads ui/package-lock.json only when the UI is built (#1443).
+  [[ "$skip_ui" == true ]] || macos_check_node
   macos_prepare_caches
   macos_check_toolchain
 fi
 if [[ "$skip_ui" == false ]]; then
-  [[ -d ui/node_modules ]] || npm --prefix ui ci --no-audit --no-fund
+  [[ -d ui/node_modules ]] || npm --prefix ui ci --include=dev --no-audit --no-fund
   npm --prefix ui run build
 else
   node ui/scripts/verify-build.mjs
@@ -37,7 +39,7 @@ go list -deps ./cmd/cage-client > "$stage/dependencies.txt"
 if grep -Eq 'internal/limaembed|github.com/lima-vm/lima/v2|github.com/Code-Hex/vz' "$stage/dependencies.txt"; then
   echo 'The client unexpectedly depends on a virtual machine runtime; build stopped.' >&2; exit 1
 fi
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/sylvinus/agent-vm/internal/version.Version=$version" -o "$stage/cage" ./cmd/cage-client
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/Lee-xeo/Claude-Cage/internal/version.Version=$version" -o "$stage/cage" ./cmd/cage-client
 "$stage/cage" verify-web-assets
 mkdir -p "$stage/result"
 
@@ -46,7 +48,7 @@ if [[ "$platform" == macos ]]; then
   mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
   xcrun swiftc ${swift_flags[@]+"${swift_flags[@]}"} -O -target "$(uname -m)-apple-macosx14.0" -parse-as-library \
     -framework Cocoa -framework WebKit -framework Security -framework LocalAuthentication -framework UserNotifications \
-    desktop/Cage.swift desktop/InterfaceLanguage.swift desktop/MacKeyboard.swift desktop/NativeInput.swift desktop/Updates.swift desktop/AccountDevice.swift \
+    desktop/Cage.swift desktop/InterfaceLanguage.swift desktop/MacKeyboard.swift desktop/NativeInput.swift desktop/SharedClipboard.swift desktop/Updates.swift desktop/AccountDevice.swift \
     -o "$bundle/Contents/MacOS/Cage"
   node scripts/bundle-cloud-kit.mjs "$bundle/Contents/Resources"
   cp "$stage/cage" "$bundle/Contents/Resources/cage"

@@ -14,9 +14,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/sylvinus/agent-vm/internal/desktop"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -30,15 +30,17 @@ const (
 // the connected desktop client. The client validates all strings locally and
 // formats its own dialog wording with its locally stored host name.
 type remoteApprovalPrompt struct {
-	Kind      string `json:"kind"` // "command" or "tool"
-	Plugin    string `json:"plugin,omitempty"`
-	Tool      string `json:"tool,omitempty"`
-	Project   string `json:"project,omitempty"`
-	Dir       string `json:"dir,omitempty"`
-	Shell     string `json:"shell,omitempty"`
-	Command   string `json:"command,omitempty"`
-	Arguments string `json:"arguments,omitempty"`
-	FromView  bool   `json:"from_view,omitempty"`
+	Kind         string `json:"kind"` // "command" or "tool"
+	Plugin       string `json:"plugin,omitempty"`
+	Tool         string `json:"tool,omitempty"`
+	Project      string `json:"project,omitempty"`
+	Dir          string `json:"dir,omitempty"`
+	Shell        string `json:"shell,omitempty"`
+	Command      string `json:"command,omitempty"`
+	Arguments    string `json:"arguments,omitempty"`
+	FromView     bool   `json:"from_view,omitempty"`
+	ProjectGrant bool   `json:"project_grant,omitempty"`
+	ForceAsk     bool   `json:"force_ask,omitempty"`
 }
 
 type approvalFrame struct {
@@ -376,17 +378,21 @@ func formatRemoteApprovalDialog(hostName string, p remoteApprovalPrompt) (title,
 		label = "远程主机"
 	}
 	if p.Kind == "command" {
-		project := filepath.Base(p.Project)
-		if project == "" || project == "." || project == string(filepath.Separator) {
-			project = p.Project
+		projectLine := ""
+		if strings.TrimSpace(p.Project) != "" {
+			project := filepath.Base(p.Project)
+			if project == "" || project == "." || project == string(filepath.Separator) {
+				project = p.Project
+			}
+			projectLine = "\n项目「" + project + "」"
 		}
 		shellLine := ""
 		if p.Shell != "" {
 			shellLine = "\nShell　" + p.Shell
 		}
 		return fmt.Sprintf("允许在远程主机「%s」上运行命令？", label),
-			"远程主机　" + label + "\n项目「" + project + "」\n目录　" + p.Dir + shellLine + "\n\n" + p.Command +
-				"\n\n命令将以远程主机的系统账户权限在该服务器上运行。「始终允许」会记住远程主机上对该项目的授权，以后在该项目中运行命令不再询问；可在插件页随时撤销。"
+			"远程主机　" + label + projectLine + "\n目录　" + p.Dir + shellLine + "\n\n" + p.Command +
+				"\n\n命令将以远程主机的系统账户权限在该服务器上运行。「始终允许」会记住远程主机上的授权，以后运行命令不再询问；可在插件页随时撤销。"
 	}
 	title = fmt.Sprintf("允许远程主机「%s」上的 Claude 使用插件？", label)
 	source := ""
@@ -398,9 +404,43 @@ func formatRemoteApprovalDialog(hostName string, p remoteApprovalPrompt) (title,
 		"\n\n插件将在远程主机上运行。「始终允许」会记住远程主机上对该插件的授权，以后不再询问；可在插件页随时撤销。"
 }
 
+func remoteApprovalUIRequest(hostName string, p remoteApprovalPrompt) uiApprovalRequest {
+	label := strings.TrimSpace(hostName)
+	if label == "" {
+		label = "远程主机"
+	}
+	req := uiApprovalRequest{
+		Kind:      p.Kind,
+		Target:    "remote",
+		HostName:  label,
+		Plugin:    p.Plugin,
+		Tool:      p.Tool,
+		Project:   p.Project,
+		Dir:       p.Dir,
+		Shell:     p.Shell,
+		Command:   p.Command,
+		Arguments: p.Arguments,
+		FromView:  p.FromView,
+		ForceAsk:  p.ForceAsk,
+	}
+	if p.Kind == "command" {
+		req.ProjectName = approvalProjectName(p.Project)
+		req.ProjectGrant = p.ProjectGrant
+		req.Permissions = hostCommandsPermissions
+		if p.ProjectGrant {
+			req.Permissions = []string{"commands"}
+		}
+	}
+	return req
+}
+
 // runRemoteApprovalClient attaches to a remote server's approval channel and
-// displays native confirmation dialogs on this desktop computer until ctx ends.
+// displays confirmation dialogs on this desktop computer until ctx ends.
 func runRemoteApprovalClient(ctx context.Context, session *remotehost.Session, hostName string, ask func(context.Context, string, string) (desktop.Scope, bool)) {
+	runRemoteApprovalClientWithUI(ctx, session, hostName, ask, nil)
+}
+
+func runRemoteApprovalClientWithUI(ctx context.Context, session *remotehost.Session, hostName string, ask func(context.Context, string, string) (desktop.Scope, bool), uiAsk func(context.Context, uiApprovalRequest) (desktop.Scope, bool)) {
 	if ask == nil {
 		ask = desktop.AskScope
 	}
@@ -409,7 +449,7 @@ func runRemoteApprovalClient(ctx context.Context, session *remotehost.Session, h
 		if ctx.Err() != nil || session.Context.Err() != nil {
 			return
 		}
-		err := serveRemoteApprovalOnce(ctx, session, hostName, ask)
+		err := serveRemoteApprovalOnce(ctx, session, hostName, ask, uiAsk)
 		if ctx.Err() != nil || session.Context.Err() != nil {
 			return
 		}
@@ -429,7 +469,7 @@ func runRemoteApprovalClient(ctx context.Context, session *remotehost.Session, h
 	}
 }
 
-func serveRemoteApprovalOnce(ctx context.Context, session *remotehost.Session, hostName string, ask func(context.Context, string, string) (desktop.Scope, bool)) error {
+func serveRemoteApprovalOnce(ctx context.Context, session *remotehost.Session, hostName string, ask func(context.Context, string, string) (desktop.Scope, bool), uiAsk func(context.Context, uiApprovalRequest) (desktop.Scope, bool)) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stopSession := context.AfterFunc(session.Context, cancel)
@@ -533,8 +573,15 @@ func serveRemoteApprovalOnce(ctx context.Context, session *remotehost.Session, h
 					_ = send(approvalFrame{Type: "answer", ID: id, Scope: "deny", Answered: false})
 					return
 				}
-				title, msg := formatRemoteApprovalDialog(hostName, prompt)
-				scope, answered := ask(askCtx, title, msg)
+				var scope desktop.Scope
+				var answered bool
+				if uiAsk != nil {
+					scope, answered = uiAsk(askCtx, remoteApprovalUIRequest(hostName, prompt))
+				}
+				if !answered {
+					title, msg := formatRemoteApprovalDialog(hostName, prompt)
+					scope, answered = ask(askCtx, title, msg)
+				}
 				_ = send(approvalFrame{Type: "answer", ID: id, Scope: formatApprovalScope(scope), Answered: answered})
 			}()
 		}

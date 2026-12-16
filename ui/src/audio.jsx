@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Mic, MicOff, Volume2, VolumeX } from "lucide-react";
 import { AudioOutput } from "./audio-output";
+import { useWindowVisibility } from "./window-visibility";
 import { AudioInput } from "./audio-input";
 import { useTranslation } from "./interface-language.mjs";
 
@@ -16,6 +17,7 @@ export function useAudioOutput(enabled) {
   const [state, setState] = useState("idle");
   const [error, setError] = useState("");
   const player = useRef();
+  const visible = useWindowVisibility();
   useEffect(() => {
     const output = new AudioOutput(setState, setError);
     player.current = output;
@@ -29,6 +31,7 @@ export function useAudioOutput(enabled) {
       player.current = null;
     };
   }, []);
+  useEffect(() => player.current?.setVisible(visible), [visible]);
   useEffect(() => {
     player.current?.setVolume(preferences.volume);
     player.current?.setActive(enabled && !preferences.muted && preferences.volume > 0);

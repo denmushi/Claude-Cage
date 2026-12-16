@@ -39,11 +39,17 @@ export class BrowserVisibility {
     return result;
   }
 
+  // Window-manager calls stall on a busy guest. The 4.5s command default turns
+  // that stall into a failed tab open; these calls share the tab-creation budget.
+  window(method, params) {
+    return this.cdp(method, params, undefined, 12000);
+  }
+
   activate(targetId) {
     const result = this.queue.catch(() => {}).then(async () => {
-      await this.cdp("Target.activateTarget", { targetId });
+      await this.window("Target.activateTarget", { targetId });
       if (this.visible || !await this.canHide()) {
-        const { windowId, bounds } = await this.cdp("Browser.getWindowForTarget", { targetId });
+        const { windowId, bounds } = await this.window("Browser.getWindowForTarget", { targetId });
         await this.ensureFullscreen(windowId, bounds);
       } else {
         await this.apply();
@@ -63,7 +69,7 @@ export class BrowserVisibility {
   }
 
   async setBounds(windowId, bounds, { allowMaximized = false } = {}) {
-    await this.cdp("Browser.setWindowBounds", { windowId, bounds });
+    await this.window("Browser.setWindowBounds", { windowId, bounds });
     // The CDP reply can precede the window manager's state transition.
     // Fullscreen/minimized changes must observe the intermediate state, which
     // Openbox may report as maximized instead of normal.

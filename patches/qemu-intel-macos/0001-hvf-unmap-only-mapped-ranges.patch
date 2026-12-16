@@ -1,0 +1,66 @@
+Intel macOS: use the ROMD state of the FlatRange passed to the HVF listener.
+
+Only map sections eligible for direct memory access. A removal uses the old
+flat range, so it unmaps exactly what its corresponding addition mapped.
+
+--- a/include/system/memory.h
++++ b/include/system/memory.h
+@@ -92,6 +92,7 @@
+  *     relative to the region's address space
+  * @readonly: writes to this section are ignored
+  * @nonvolatile: this section is non-volatile
++ * @romd_mode: ROMD state when this section was rendered
+  * @unmergeable: this section should not get merged with adjacent sections
+  */
+ struct MemoryRegionSection {
+@@ -103,6 +104,7 @@
+     bool readonly;
+     bool nonvolatile;
+     bool unmergeable;
++    bool romd_mode;
+ };
+ 
+ typedef struct IOMMUTLBEntry IOMMUTLBEntry;
+--- a/system/memory.c
++++ b/system/memory.c
+@@ -245,6 +245,7 @@
+         .readonly = fr->readonly,
+         .nonvolatile = fr->nonvolatile,
+         .unmergeable = fr->unmergeable,
++        .romd_mode = fr->romd_mode,
+     };
+ }
+ 
+--- a/accel/hvf/hvf-all.c
++++ b/accel/hvf/hvf-all.c
+@@ -99,22 +99,15 @@
+     hv_return_t ret;
+     void *mem;
+ 
+-    if (!memory_region_is_ram(area)) {
+-        if (writable) {
+-            return;
+-        } else if (!memory_region_is_romd(area)) {
+-            /*
+-             * If the memory device is not in romd_mode, then we actually want
+-             * to remove the hvf memory slot so all accesses will trap.
+-             */
+-             add = false;
+-        }
+-    }
+-
+-    if (!QEMU_IS_ALIGNED(size, page_size) ||
++    /* region_del is for the old flat range; the device may have changed
++     * ROMD mode before that notification. Use the same eligibility test
++     * on both snapshots so an unmapped section remains a no-op.
++     */
++    if ((!memory_region_is_ram(area) &&
++         !(area->rom_device && section->romd_mode)) ||
++        !size || !QEMU_IS_ALIGNED(size, page_size) ||
+         !QEMU_IS_ALIGNED(gpa, page_size)) {
+-        /* Not page aligned, so we can not map as RAM */
+-        add = false;
++        return;
+     }
+ 
+     if (!add) {

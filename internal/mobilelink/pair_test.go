@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/relay"
-	"github.com/sylvinus/agent-vm/internal/remotelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/relay"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
 )
 
 func TestScanEnrollsOnlyHolderOfOriginalCode(t *testing.T) {

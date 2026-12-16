@@ -12,6 +12,7 @@ const proxy = {
 let fail = false, sequence = 0;
 const f = await createWorkbench({beforeNavigate: async (page,state)=>{
  state.settings.exit_policy = {...policies.first};
+ await page.route('**/api/settings/dns-check', route=>route.fulfill({json:{ok:false,target:"deb.debian.org",endpoints:["1.1.1.1","8.8.8.8"].map(host=>({host,status:"connection",detail:"tls"}))}}));
  await page.route('**/api/proxy', r=>r.fulfill({json:proxy}));
  await page.route('**/api/proxy/route', r=>{
   const ids=r.request().postDataJSON().node_ids;
@@ -30,6 +31,21 @@ try {
  const ip=page.getByLabel('绑定的 IPv4 地址',{exact:true});
  assert.equal(await ip.inputValue(),policies.first.ip);
  const dns=page.getByLabel('加密 DNS',{exact:true});
+ await page.locator('summary').filter({hasText:'加密 DNS'}).click();
+ const primaryPicker=page.getByRole('combobox',{name:'加密 DNS预设',exact:true});
+ const fallbackPicker=page.getByRole('combobox',{name:'备用加密 DNS预设',exact:true});
+ await page.getByRole('button',{name:'测试加密 DNS',exact:true}).click();
+ const hint=page.getByText(/如果节点测速或出口验证正常/);
+ await hint.waitFor();
+ await chooseInline(primaryPicker,'https://9.9.9.9/dns-query');
+ assert.equal(await dns.inputValue(),'https://9.9.9.9/dns-query');
+ await hint.waitFor({state:'hidden'});
+ const fallback=page.getByRole('textbox',{name:/^备用加密 DNS/});
+ await fallback.fill('https://custom.example/dns-query');
+ await chooseInline(fallbackPicker,'https://149.112.112.112/dns-query');
+ assert.equal(await fallback.inputValue(),'https://custom.example/dns-query\nhttps://149.112.112.112/dns-query');
+ assert.notEqual(state.settings.dns_url,'https://9.9.9.9/dns-query','preset saved before confirmation');
+ await fallback.fill('');
  await dns.fill('https://dns.google/dns-query');
  const select=async(id)=>{
   await chooseInline(page.getByRole('combobox',{name:'最终出口',exact:true}),id);
@@ -44,7 +60,7 @@ try {
  await page.waitForFunction(ip=>document.querySelector('.network-exit-policy input[spellcheck="false"]')?.value===ip,policies.first.ip);
  fail=true;
  await select('second');
- await page.getByRole('alert').filter({hasText:'代理启动失败'}).waitFor();
+ await page.getByRole('region',{name:'设置',exact:true}).getByRole('alert').filter({hasText:'代理启动失败'}).waitFor();
  assert.equal(await ip.inputValue(),policies.first.ip,'failed node switch replaced the binding');
  assert.equal(await dns.inputValue(),'https://dns.google/dns-query');
  assert.equal(state.settings.exit_policy.ip,policies.first.ip);

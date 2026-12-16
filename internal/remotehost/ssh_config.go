@@ -272,7 +272,7 @@ func sshConfigProfile(alias, defaultUser string, keys []string, values map[strin
 			if len(args) != 1 {
 				return HostProfile{}, "SSH 配置参数数量无效"
 			}
-		case "identityfile", "addkeystoagent", "forwardagent", "forwardx11", "forwardx11trusted",
+		case "identityfile", "addkeystoagent", "usekeychain", "forwardagent", "forwardx11", "forwardx11trusted",
 			"localforward", "remoteforward", "dynamicforward", "requesttty", "serveraliveinterval",
 			"serveralivecountmax", "tcpkeepalive", "loglevel", "compression", "sendenv", "setenv",
 			"stricthostkeychecking", "userknownhostsfile", "globalknownhostsfile", "hashknownhosts",

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -206,6 +207,10 @@ func (h *rootedHandlers) checkHandle(fh windows.Handle) error {
 }
 
 func ntCreate(dir windows.Handle, name string, access, attrs, disposition, options, objFlags uint32) (windows.Handle, error) {
+	return ntCreateWithEA(dir, name, access, attrs, disposition, options, objFlags, nil)
+}
+
+func ntCreateWithEA(dir windows.Handle, name string, access, attrs, disposition, options, objFlags uint32, ea []byte) (windows.Handle, error) {
 	objectName, err := windows.NewNTUnicodeString(name)
 	if err != nil {
 		return windows.InvalidHandle, err
@@ -218,7 +223,9 @@ func ntCreate(dir windows.Handle, name string, access, attrs, disposition, optio
 	oa.Length = uint32(unsafe.Sizeof(*oa))
 	var fh windows.Handle
 	err = windows.NtCreateFile(&fh, access|windows.SYNCHRONIZE, oa, &windows.IO_STATUS_BLOCK{}, nil, attrs, fileShareAll,
-		disposition, options|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_FOR_BACKUP_INTENT, 0, 0)
+		disposition, options|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_FOR_BACKUP_INTENT,
+		uintptr(unsafe.Pointer(unsafe.SliceData(ea))), uint32(len(ea)))
+	runtime.KeepAlive(ea)
 	if err != nil {
 		return windows.InvalidHandle, ntError(err)
 	}
@@ -340,10 +347,22 @@ func (h *rootedHandlers) openFile(r *sftp.Request) (*os.File, error) {
 		disposition = windows.FILE_OPEN_IF
 	}
 	var attrs uint32 = fileAttributeNormal
-	if m, ok := openMode(r); ok && m&0o200 == 0 {
-		attrs = fileAttributeReadonly
+	var ea []byte
+	if m, ok := openMode(r); ok {
+		if m&0o200 == 0 {
+			attrs = fileAttributeReadonly
+		}
+		if !h.cloud && pf.Creat && m&0o111 != 0 {
+			// Only create with the EA. O_CREAT on an existing file must
+			// neither grant nor revoke the original execute bits.
+			disposition = windows.FILE_CREATE
+			ea = execAttribute(m)
+		}
 	}
-	fh, err := ntCreate(parent, base, access, attrs, disposition, options, windows.OBJ_DONT_REPARSE)
+	fh, err := ntCreateWithEA(parent, base, access, attrs, disposition, options, windows.OBJ_DONT_REPARSE, ea)
+	if ea != nil && !pf.Excl && errors.Is(err, os.ErrExist) {
+		fh, err = ntCreate(parent, base, access, attrs, windows.FILE_OPEN, options, windows.OBJ_DONT_REPARSE)
+	}
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: r.Filepath, Err: err}
 	}
@@ -363,6 +382,10 @@ func (h *rootedHandlers) openFile(r *sftp.Request) (*os.File, error) {
 			windows.CloseHandle(fh)
 			return nil, errDenied
 		}
+	}
+	if err := rejectGuestLinkHandle(fh); err != nil {
+		windows.CloseHandle(fh)
+		return nil, err
 	}
 	if pf.Trunc {
 		if err := windows.Ftruncate(fh, 0); err != nil {
@@ -439,15 +462,12 @@ func (h *rootedHandlers) mkdir(r *sftp.Request) error {
 	return windows.CloseHandle(fh)
 }
 
-// symlink is not supported: creating a symlink needs a privilege, or the developer mode,
-// and CreateSymbolicLink takes a path, so it would follow symlinks in the parent directories.
-func (h *rootedHandlers) symlink(*sftp.Request) error {
-	return sftp.ErrSSHFxOpUnsupported
-}
-
 func (h *rootedHandlers) link(r *sftp.Request) error {
 	return h.twoPaths(r.Filepath, r.Target, windows.FILE_WRITE_ATTRIBUTES|windows.FILE_READ_ATTRIBUTES,
 		windows.FILE_NON_DIRECTORY_FILE, true, func(src, newParent windows.Handle, newBase string) error {
+			if err := rejectGuestLinkHandle(src); err != nil {
+				return err
+			}
 			return setName(src, fileLinkInformation, 0, newParent, newBase)
 		})
 }
@@ -540,7 +560,9 @@ func setName(src windows.Handle, class, flags uint32, dir windows.Handle, name s
 	info.RootDirectory = dir
 	info.FileNameLength = uint32(len(name16) * 2)
 	copy(unsafe.Slice(&info.FileName[0], len(name16)), name16)
-	return windows.NtSetInformationFile(src, &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&buf[0])), uint32(size), class)
+	// NT requires the full aligned structure even for a one-unit name.
+	// FileNameLength above excludes the buffer's trailing padding.
+	return windows.NtSetInformationFile(src, &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&buf[0])), uint32(len(buf)*8), class)
 }
 
 // fileBasicInformation is FILE_BASIC_INFORMATION. Zero values are left unchanged.
@@ -560,13 +582,19 @@ func (h *rootedHandlers) setstat(r *sftp.Request) error {
 	if flags.Size {
 		access |= windows.FILE_WRITE_DATA
 	}
+	if flags.Permissions && !h.cloud {
+		access |= windows.FILE_WRITE_EA
+	}
 	parent, fh, err := h.openChecked(r.Filepath, access, 0, false)
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(parent)
 	defer windows.CloseHandle(fh)
-	return setstatHandle(fh, r)
+	if err := rejectGuestLinkHandle(fh); err != nil {
+		return err
+	}
+	return h.setstatHandle(fh, r)
 }
 
 // fsetstat applies a FSETSTAT to the file f of the handle.
@@ -574,12 +602,11 @@ func (h *rootedHandlers) fsetstat(f *os.File, r *sftp.Request) error {
 	if r.AttrFlags().UidGid && !h.keepsOwner(r.Attributes()) {
 		return &os.PathError{Op: "chown", Path: f.Name(), Err: syscall.EWINDOWS}
 	}
-	return setstatHandle(windows.Handle(f.Fd()), r)
+	return h.setstatHandle(windows.Handle(f.Fd()), r)
 }
 
 // setstatHandle applies the attributes of r to fh. r.Filepath is only used in errors.
-
-func setstatHandle(fh windows.Handle, r *sftp.Request) error {
+func (h *rootedHandlers) setstatHandle(fh windows.Handle, r *sftp.Request) error {
 	flags := r.AttrFlags()
 	attrs := r.Attributes()
 	if attrs == nil {
@@ -591,7 +618,7 @@ func setstatHandle(fh windows.Handle, r *sftp.Request) error {
 		}
 	}
 	if flags.Permissions {
-		// As os.Chmod: only the owner write bit is used, for the read-only attribute.
+		// Preserve the Windows read-only mapping alongside guest execute bits.
 		var fi windows.ByHandleFileInformation
 		if err := windows.GetFileInformationByHandle(fh, &fi); err != nil {
 			return &os.PathError{Op: "chmod", Path: r.Filepath, Err: err}
@@ -608,6 +635,11 @@ func setstatHandle(fh windows.Handle, r *sftp.Request) error {
 			uint32(unsafe.Sizeof(info)), windows.FileBasicInformation)
 		if err != nil {
 			return &os.PathError{Op: "chmod", Path: r.Filepath, Err: ntError(err)}
+		}
+		if !h.cloud && fi.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DEVICE) == 0 {
+			if err := setGuestExecute(fh, attrs.Mode); err != nil {
+				return &os.PathError{Op: "chmod", Path: r.Filepath, Err: err}
+			}
 		}
 	}
 	if flags.Acmodtime {

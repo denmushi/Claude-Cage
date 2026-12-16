@@ -1,4 +1,4 @@
-Subject: [PATCH] Expose WHPX-supported SSE features in the Windows qemu64 fallback
+Subject: [PATCH] Expose WHPX-supported CPU features in the Windows qemu64 fallback
 
 Keep the explicit CPU model and newer QEMU host passthrough. On Windows
 x64, use WHvGetCapability to select additional qemu64 features.
@@ -20,10 +20,10 @@ index 0000000..99a48c3
 +func whpxQEMU64() string { return "qemu64" }
 diff --git a/pkg/driver/qemu/cpu_windows_amd64.go b/pkg/driver/qemu/cpu_windows_amd64.go
 new file mode 100644
-index 0000000..77bdb8c
+index 0000000..e9d2ff8
 --- /dev/null
 +++ b/pkg/driver/qemu/cpu_windows_amd64.go
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,52 @@
 +// SPDX-FileCopyrightText: Copyright The Lima Authors
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -67,6 +67,8 @@ index 0000000..77bdb8c
 +		{1 << 3, "+sse4.1"},
 +		{1 << 4, "+sse4.2"},
 +		{1 << 7, "+popcnt"},
++		{1 << 16, "+aes"},
++		{1 << 17, "+pclmulqdq"},
 +	} {
 +		if bits&feature.mask != 0 {
 +			model += "," + feature.flag
@@ -76,10 +78,10 @@ index 0000000..77bdb8c
 +}
 diff --git a/pkg/driver/qemu/cpu_windows_amd64_test.go b/pkg/driver/qemu/cpu_windows_amd64_test.go
 new file mode 100644
-index 0000000..d4e0f08
+index 0000000..f93a761
 --- /dev/null
 +++ b/pkg/driver/qemu/cpu_windows_amd64_test.go
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,46 @@
 +// SPDX-FileCopyrightText: Copyright The Lima Authors
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -95,10 +97,12 @@ index 0000000..d4e0f08
 +
 +func TestWHPXQEMU64Features(t *testing.T) {
 +	for bits, want := range map[uint64]string{
-+		0:    "qemu64",
-+		0x60: "qemu64", // AMD SSE4a and XOP do not imply SSE4.2.
-+		0x0c: "qemu64,+ssse3,+sse4.1",
-+		0x9c: "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt",
++		0:       "qemu64",
++		0x60:    "qemu64", // AMD SSE4a and XOP do not imply SSE4.2.
++		0x0c:    "qemu64,+ssse3,+sse4.1",
++		0x9c:    "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt",
++		0x10000: "qemu64,+aes",
++		0x3009c: "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq",
 +	} {
 +		if got := whpxQEMU64Model(bits); got != want {
 +			t.Errorf("WHPX feature mask %#x: got %q, want %q", bits, got, want)

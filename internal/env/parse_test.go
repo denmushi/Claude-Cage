@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/bashref"
+	"github.com/Lee-xeo/Claude-Cage/internal/bashref"
 )
 
 var corpus = []string{

@@ -49,6 +49,11 @@ var (
 	toolNamePattern  = regexp.MustCompile("^[a-zA-Z0-9_.:-]{1,128}$")
 )
 
+// CLIMissingMessage explains a guest without a runnable Claude Code, as left
+// by an interrupted background self-update, and how to restore it. The guest
+// helpers print this exact text, and the workbench localizes it as one key.
+const CLIMissingMessage = "未找到官方 Claude Code CLI，可能是后台自动更新中断。请在“版本与组件”中点击“更新环境工具”重新安装；会话历史已保留"
+
 const (
 	maxPromptBytes = 64 << 10
 	maxEventBytes  = 8 << 20
@@ -251,6 +256,10 @@ func readResult(reader io.Reader, sessionID string, onText func(string), approva
 		}
 		if e.Type == "system" && e.Subtype == "cage_identity_unverified" {
 			return result, errors.New("无法验证本会话原先使用的上游，请检查主机配置或新建会话")
+		}
+		if e.Type == "system" && e.Subtype == "cage_cli_missing" {
+			// Checked before any identity binding: the session stays resumable.
+			return result, errors.New(CLIMissingMessage)
 		}
 		if e.Type == "system" && e.Subtype == "cage_identity_unverified_start" {
 			return result, errors.New("无法验证当前 Claude 账号或上游配置，请在电脑 Cage 检查账号和环境配置")

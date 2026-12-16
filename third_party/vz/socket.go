@@ -7,6 +7,7 @@ package vz
 */
 import "C"
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -301,6 +302,27 @@ func (v *VirtioSocketConnection) Write(b []byte) (n int, err error) { return v.r
 // Close will be called when caused something error in socket.
 func (v *VirtioSocketConnection) Close() error {
 	return v.rawConn.Close()
+}
+
+// CloseRead shuts down the reading side of the connection.
+//
+// With CloseWrite, it lets a proxy pass a half-close on: without them, a
+// peer that closed its side was never seen to by the guest, whose end of
+// the connection stayed open.
+func (v *VirtioSocketConnection) CloseRead() error {
+	if conn, ok := v.rawConn.(interface{ CloseRead() error }); ok {
+		return conn.CloseRead()
+	}
+	return errors.ErrUnsupported
+}
+
+// CloseWrite shuts down the writing side of the connection: the guest reads
+// an EOF and can still answer.
+func (v *VirtioSocketConnection) CloseWrite() error {
+	if conn, ok := v.rawConn.(interface{ CloseWrite() error }); ok {
+		return conn.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }
 
 // LocalAddr returns the local network address.

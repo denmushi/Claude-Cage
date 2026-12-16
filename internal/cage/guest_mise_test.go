@@ -35,6 +35,7 @@ func miseArchive(t *testing.T, member, content string) ([]byte, string) {
 }
 
 func TestMiseArchivesHaveIndependentPinsResumeAndFallback(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, tc := range []struct{ arch, mode, sources string }{
 		{"amd64", "fresh", "release:0"}, {"arm64", "fresh", "release:0"},
 		{"amd64", "official-failure", "release:0 npm:0"},
@@ -47,7 +48,7 @@ func TestMiseArchivesHaveIndependentPinsResumeAndFallback(t *testing.T) {
 			binary := "#!/bin/sh\necho 2026.10.25\n# " + tc.arch + "\n"
 			npm, nh := miseArchive(t, "package/bin/mise", binary)
 			release, rh := miseArchive(t, "mise/bin/mise", binary)
-			cache := filepath.Join(dir, ".cache", "cage", "downloads", rh)
+			cache := filepath.Join(dir, ".cache", "tool-downloads", rh)
 			write := func(path string, data []byte, mode os.FileMode) {
 				t.Helper()
 				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {

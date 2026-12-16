@@ -6,11 +6,14 @@ import { createPrivacyController } from './browser-privacy-fixture.mjs';
 assert.equal(process.platform, 'linux');
 const languages = process.env.CAGE_TEST_LANGUAGES?.split(',') || ['en-US', 'zh-TW', 'zh-CN', 'ja-JP', 'de-DE', 'fr-FR'];
 for (const language of languages) {
-  process.env.CAGE_LANGUAGE = language;
+  process.env.BROWSER_LANG = language;
   // Cage applies both the guest locale and the browser language at startup.
   process.env.LANG = process.env.LC_ALL = process.env.CAGE_TEST_SYSTEM_LOCALE || language.replace('-', '_') + '.UTF-8';
+  const expectedLanguages = [...new Set([language, language.split('-')[0]])];
+  // This fixture starts the controller after the guest startup would have written the profile.
+  const profileLanguages = expectedLanguages.join(',');
   const fixture = await createPrivacyController({
-    preferences: { intl: { accept_languages: 'en-US', selected_languages: 'en-US' } },
+    preferences: { intl: { accept_languages: profileLanguages, selected_languages: profileLanguages } },
   });
   try {
     const { api, cdp, evaluate, restart, waitFor } = fixture;
@@ -49,6 +52,8 @@ for (const language of languages) {
     console.log(JSON.stringify({ configured: language, normal: page, audit }));
     assert.equal(page.language, language);
     assert.equal(audit.language, language);
+    assert.deepEqual(page.languages, expectedLanguages);
+    assert.deepEqual(audit.languages, expectedLanguages);
     assert.equal(audit.timezone, audit.expected_timezone);
     const tabsAfter = await api('/tabs');
     assert.equal(tabsAfter.active, tabsBefore.active);
@@ -73,12 +78,12 @@ for (const language of languages) {
     await cdp(normal, 'Page.navigate', { url: fixture.origin + '/language' });
     await waitFor(() => evaluate(normal, 'document.readyState === "complete"'), 'language page loaded');
     const header = await evaluate(normal, `fetch('/language-header').then(r=>r.text())`);
-    assert.match(header, new RegExp('^' + language + '(?:,|$)', 'i'));
+    assert.deepEqual(header.split(',').map(value => value.split(';')[0].trim()), expectedLanguages);
 
-    // The command-line preference must also survive a profile restart.
+    // The language preference must also survive a profile restart.
     await restart();
-    assert.equal(await evaluate((await api('/tabs')).active, 'navigator.language'), language);
-    console.log(JSON.stringify({ configured: language, privateLanguage, header, staleProfileRestart: 'passed' }));
+    assert.deepEqual(await evaluate((await api('/tabs')).active, '[...navigator.languages]'), expectedLanguages);
+    console.log(JSON.stringify({ configured: language, privateLanguage, header, profileRestart: 'passed' }));
   } finally {
     await fixture.close();
   }

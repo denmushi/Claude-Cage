@@ -37,38 +37,101 @@
 .token-totals dd small { font-size: .857rem; font-weight: 450; color: var(--muted); }
 .token-section-heading h3 { margin: 0; color: var(--strong); font-size: 1rem; font-weight: 600; }
 .token-section-heading > span { color: var(--muted); font-size: .857rem; }
+.token-activity { position: relative; }
 .token-heat-scroll { overflow-x: auto; padding: 14px 2px 6px; }
 .token-heatmap { display: grid; grid-template-columns: repeat(var(--token-weeks), minmax(10px, 1fr)); grid-template-rows: 22px repeat(7, minmax(10px, 1fr)); gap: 4px; min-width: 680px; }
 .token-month { grid-row: 1; white-space: nowrap; font-size: .786rem; color: var(--muted); }
-.token-cell { display: block; min-height: 0; min-width: 0; width: 100%; aspect-ratio: 1; border: 1px solid transparent; border-radius: 4px; padding: 0; background: color-mix(in srgb, var(--ink) 6%, var(--paper)); transition: transform 110ms var(--ease-out), border-color 110ms var(--ease-out); }
-.token-cell:not(.token-future):hover { transform: scale(1.22); border-color: var(--strong); z-index: 1; position: relative; }
-.token-cell.level--1 { background: color-mix(in srgb, var(--ink) 5%, var(--paper)); border-color: transparent; }
-:root[data-preset="high-contrast"] .token-cell.level--1 { border-color: var(--line); }
-.token-cell.level-0 { background: color-mix(in srgb, var(--ink) 12%, var(--paper)); border-color: transparent; }
-.token-cell.level-1 { background: color-mix(in srgb, var(--success) 24%, var(--paper)); }
-.token-cell.level-2 { background: color-mix(in srgb, var(--success) 46%, var(--paper)); }
-.token-cell.level-3 { background: color-mix(in srgb, var(--success) 72%, var(--paper)); }
-.token-cell.level-4 { background: var(--success); }
-.token-cell[aria-pressed="true"], .token-cell:focus-visible { outline: 2px solid var(--strong); outline-offset: 1px; }
+.token-cell { display: block; min-height: 0; min-width: 0; width: 100%; aspect-ratio: 1; border: 1px solid transparent; border-radius: 4px; padding: 0; background: var(--cell-bg, color-mix(in srgb, var(--ink) 6%, var(--paper))); transition: transform 110ms var(--ease-out), border-color 110ms var(--ease-out), box-shadow 110ms var(--ease-out); }
+.token-cell.level--1,
+.token-heat-tooltip-dot.level--1 { --cell-bg: color-mix(in srgb, var(--ink) 5%, var(--paper)); }
+:root[data-preset="high-contrast"] .token-cell.level--1,
+:root[data-preset="high-contrast"] .token-heat-tooltip-dot.level--1 { border-color: var(--line); }
+.token-cell.level-0,
+.token-heat-tooltip-dot.level-0 { --cell-bg: color-mix(in srgb, var(--ink) 12%, var(--paper)); }
+.token-cell.level-1,
+.token-heat-tooltip-dot.level-1 { --cell-bg: color-mix(in srgb, var(--success) 24%, var(--paper)); }
+.token-cell.level-2,
+.token-heat-tooltip-dot.level-2 { --cell-bg: color-mix(in srgb, var(--success) 46%, var(--paper)); }
+.token-cell.level-3,
+.token-heat-tooltip-dot.level-3 { --cell-bg: color-mix(in srgb, var(--success) 72%, var(--paper)); }
+.token-cell.level-4,
+.token-heat-tooltip-dot.level-4 { --cell-bg: var(--success); }
+.token-usage button.token-cell:not(.token-future) { cursor: pointer; }
+.token-usage button.token-cell:not(.token-future):hover { transform: scale(1.22); background: var(--cell-bg, color-mix(in srgb, var(--ink) 6%, var(--paper))); border-color: var(--strong); box-shadow: 0 2px 6px rgb(0 0 0 / 0.14); z-index: 2; position: relative; }
+.token-cell[aria-pressed="true"] { outline: 1.5px solid var(--strong); outline-offset: 1px; z-index: 1; position: relative; }
+.token-cell:focus-visible { outline: 2px solid var(--strong); outline-offset: 1px; z-index: 2; position: relative; }
 .token-cell.token-future { opacity: .38; cursor: default; }
+.token-heat-tooltip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 20;
+  pointer-events: none;
+  width: max-content;
+  max-width: min(260px, calc(100vw - 16px));
+  padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  border-radius: 9px;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: var(--shadow-md);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.token-heat-tooltip::after {
+  content: "";
+  position: absolute;
+  left: var(--token-arrow-x, 50%);
+  width: 8px;
+  height: 8px;
+  background: var(--paper);
+  border-right: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+}
+.token-heat-tooltip[data-placement="top"]::after {
+  bottom: -5px;
+  transform: translateX(-50%) rotate(45deg);
+}
+.token-heat-tooltip[data-placement="bottom"]::after {
+  top: -5px;
+  transform: translateX(-50%) rotate(-135deg);
+}
+.token-heat-tooltip-main,
+.token-heat-tooltip-empty {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  line-height: 1.3;
+}
+.token-heat-tooltip-main strong { font-size: .857rem; font-weight: 620; color: var(--strong); }
+.token-heat-tooltip-empty strong { font-size: .786rem; font-weight: 560; color: var(--strong); }
+.token-heat-tooltip-empty span { font-size: .786rem; color: var(--muted); }
+.token-heat-tooltip-metric { font-size: .75rem; color: var(--muted); padding-inline-start: 2px; }
+.token-heat-tooltip-meta { display: flex; align-items: center; gap: 5px; margin-top: 2px; padding-inline-start: 16px; font-size: .75rem; color: var(--muted); line-height: 1.3; }
+.token-heat-tooltip-dot { display: inline-block; width: 9px; height: 9px; flex: none; border-radius: 3px; border: 1px solid transparent; background: var(--cell-bg, color-mix(in srgb, var(--ink) 6%, var(--paper))); }
 .token-activity-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin-top: 8px; }
 .token-heat-legend { display: flex; gap: 18px; justify-content: flex-end; color: var(--muted); font-size: .786rem; }
 .token-heat-legend span { display: inline-flex; align-items: center; gap: 4px; }
 .token-heat-legend .token-cell { width: 11px; height: 11px; flex: none; border-radius: 3px; }
-.token-day-detail { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: .857rem; color: var(--muted); }
-.token-day-detail strong { font-weight: 560; color: var(--strong); font-variant-numeric: tabular-nums; }
+.token-day-detail { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: .857rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.token-day-detail strong { font-weight: 560; color: var(--strong); }
 .token-trend { margin-top: 32px; }
 .token-controls-section { margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--line-subtle); display: grid; gap: 12px; }
 .token-controls-bar { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px 16px; }
-.token-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: start; flex: 1; min-width: 0; }
-.token-filters label { display: flex; flex-direction: column; gap: 6px; min-width: 118px; max-width: 100%; font-size: .786rem; color: var(--muted); }
-.token-filters .inline-select-trigger { min-height: 34px; height: 34px; min-width: 118px; max-width: 240px; text-align: start; font-size: .857rem; }
+.token-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: start; flex: 1 1 320px; min-width: 0; }
+/* Each filter keeps its width whatever is selected: a longer name would
+   otherwise wrap the row and push the content below down. */
+.token-filters label { display: flex; flex-direction: column; gap: 6px; flex: 1 1 118px; min-width: 0; max-width: 240px; font-size: .786rem; color: var(--muted); }
+.token-filters .inline-select-trigger { min-height: 34px; height: 34px; min-width: 0; width: 100%; max-width: none; text-align: start; font-size: .857rem; }
 .token-breakdown { margin-top: 28px; }
 .token-breakdown table { width: 100%; margin-top: 14px; border-collapse: collapse; font-size: .929rem; font-variant-numeric: tabular-nums; }
 .token-breakdown th, .token-breakdown td { padding: 11px 0; border-bottom: 1px solid var(--line-subtle); text-align: end; vertical-align: middle; }
+.token-breakdown th:not(:first-child), .token-breakdown td { padding-inline-start: 10px; }
+.token-breakdown td { white-space: nowrap; }
 .token-breakdown th:first-child { text-align: start; width: 56%; padding-right: 16px; font-weight: 400; }
 .token-breakdown thead th { color: var(--muted); font-weight: 400; font-size: .857rem; }
-.token-breakdown tbody th button { background: transparent; border: none; padding: 0; color: var(--ink); text-align: start; font: inherit; min-height: 28px; }
+.token-breakdown tbody th button { background: transparent; border: none; padding: 0; color: var(--ink); text-align: start; font: inherit; line-height: 1.35; white-space: normal; min-height: 28px; cursor: pointer; }
+.token-breakdown tbody th button:hover:not(:disabled) { background: transparent; border-color: transparent; color: var(--strong); text-decoration: underline; text-underline-offset: 3px; }
 .token-breakdown td small { display: block; color: var(--muted); margin-top: 3px; font-size: .8rem; }
 .token-client-track { height: 4px; background: color-mix(in srgb, var(--ink) 8%, var(--paper)); border-radius: 3px; margin-top: 4px; }
 .token-client-track span { display: block; height: 100%; background: var(--success); border-radius: inherit; }
@@ -79,10 +142,12 @@
 .settings-page .settings-content .token-segments button[aria-pressed="true"],
 .token-segments button[aria-pressed="true"] { background: color-mix(in srgb, var(--chrome) 90%, var(--paper)); color: var(--strong); font-weight: 600; }
 .token-curve-scroll { overflow-x: auto; margin-top: 12px; }
-.token-curve { display: block; width: 100%; min-width: 800px; overflow: visible; }
+.token-curve { display: block; width: 100%; min-width: 680px; overflow: visible; }
 .token-curve text { font-family: inherit; fill: var(--muted); font-size: 15px; }
 .token-grid-line { stroke: var(--line-subtle); stroke-dasharray: 3 4; }
+.token-curve-guide { stroke: color-mix(in srgb, var(--success) 40%, var(--line)); stroke-width: 1; stroke-dasharray: 3 3; pointer-events: none; }
 .token-curve-line { fill: none; stroke: var(--success); stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.token-curve-hit { fill: transparent; cursor: pointer; }
 .token-curve-dot { fill: var(--success); outline: none; }
 .token-curve-dot:focus { stroke: var(--strong); stroke-width: 2; }
 .token-chart-caption { margin: 6px 0 0; min-height: 20px; }
@@ -99,13 +164,21 @@
 .token-empty, .token-notice { color: var(--muted); }
 .token-spinning { animation: token-spin 1s linear infinite; }
 @keyframes token-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .token-spinning { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .token-spinning { animation: none; } .token-cell { transition: none; } }
 @media (max-width: 700px) {
   .token-usage { padding: 0; }
   .token-page-heading, .token-section-heading { flex-wrap: wrap; }
   .token-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 8px; }
   .token-totals > div:nth-child(odd)::before { display: none; }
-  .token-filters { gap: 10px; }
-  .token-filters label { flex: 1 1 118px; }
+  .token-controls-bar { flex-direction: column; align-items: stretch; }
+  .token-refresh { align-self: flex-start; }
+  .token-filters { gap: 10px; flex-basis: auto; }
+  .token-filters label { max-width: none; }
+  .token-breakdown th:first-child { width: auto; padding-right: 8px; }
   .token-trend .token-section-heading { align-items: flex-start; }
 }
+/* While loading, hold roughly the height of the loaded totals, calendar and
+   trend (954px and 933px in 1280px and 960px windows, without records), so the
+   account sections below do not jump down when the data arrives. Not while an
+   error is shown. */
+.token-usage:has(> .token-loading):not(:has(> .token-error)) { min-height: 940px; }

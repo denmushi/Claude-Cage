@@ -63,9 +63,19 @@ func NewBrowser(origin, directory string, client OperationClient) (browser *Brow
 		root.Close()
 		return nil, "", errors.New("build directory must contain mobile.html")
 	}
+	b := &Browser{origin: u, root: root, api: operations(client.Do), cookie: randomToken()}
+	return b, b.IssueLaunchURL(), nil
+}
+
+// IssueLaunchURL replaces any outstanding entry for this browser. Only the
+// native owner may request one, never an HTTP caller or the remote peer.
+func (b *Browser) IssueLaunchURL() string {
 	token := randomToken()
-	b := &Browser{origin: u, root: root, api: operations(client.Do), launch: sha256.Sum256([]byte(token)), launchTTL: time.Now().Add(2 * time.Minute), cookie: randomToken()}
-	return b, origin + "/link-bootstrap#" + token, nil
+	b.mu.Lock()
+	b.launch = sha256.Sum256([]byte(token))
+	b.launchTTL = time.Now().Add(2 * time.Minute)
+	b.mu.Unlock()
+	return b.origin.String() + "/link-bootstrap#" + token
 }
 
 func (b *Browser) Close() error { return b.root.Close() }

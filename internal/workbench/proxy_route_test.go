@@ -4,15 +4,95 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 	"go.yaml.in/yaml/v3"
 )
+
+func TestLocalProfilesAllocateIndependentProxyPorts(t *testing.T) {
+	oldValidate, oldStart, oldStop := validateProxyCore, startProxyCore, stopProxyCore
+	t.Cleanup(func() { validateProxyCore, startProxyCore, stopProxyCore = oldValidate, oldStart, oldStop })
+	validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	listeners := make(map[string]net.Listener)
+	stopProxyCore = func(profile string) error {
+		if listener := listeners[profile]; listener != nil {
+			delete(listeners, profile)
+			return listener.Close()
+		}
+		return nil
+	}
+	startProxyCore = func(_ context.Context, profile string, store managedproxy.Store) error {
+		listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", store.Port))
+		if err == nil {
+			listeners[profile] = listener
+			t.Cleanup(func() { _ = listener.Close() })
+		}
+		return err
+	}
+	var applied []managedproxy.Store
+	profiles := []*Server{testServer(t), testServer(t)}
+	for _, s := range profiles {
+		p, err := managedproxy.Load(s.profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Revision = ""
+		if err = p.Save(s.profile); err != nil {
+			t.Fatal(err)
+		}
+		if err = s.changeProxy("select", proxyInput{NodeID: p.Selected}, nil); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig(s.configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err = managedproxy.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision)
+		if err != nil || !p.AutoPort || p.Port != listeners[s.profile].Addr().(*net.TCPAddr).Port {
+			t.Fatalf("the applied route did not describe its running proxy: %+v, %v", p.Port, err)
+		}
+		applied = append(applied, p)
+	}
+	if applied[0].Port == applied[1].Port {
+		t.Fatal("profiles shared a proxy port")
+	}
+	s := profiles[0]
+	// Reapplying an owned endpoint must retain its port even when the core's
+	// readiness check fails. Ordinary application stops that core before rebinding.
+	if err := s.changeProxy("restart", proxyInput{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if port := listeners[s.profile].Addr().(*net.TCPAddr).Port; port != applied[0].Port {
+		t.Fatalf("restarting our own proxy moved its port from %d to %d", applied[0].Port, port)
+	}
+	// A stopped profile can also lose its port to an unrelated listener.
+	if err := stopProxyCore(s.profile); err != nil {
+		t.Fatal(err)
+	}
+	occupied, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", applied[0].Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	if err = s.changeProxy("restart", proxyInput{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := managedproxy.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision)
+	if err != nil || p.Port == applied[0].Port || p.Selected != applied[0].Selected || !p.AutoPort {
+		t.Fatalf("the route could not recover its occupied automatic port: %d, %v", p.Port, err)
+	}
+}
 
 func TestProxyRouteAPIIsAtomicAndSurvivesRefresh(t *testing.T) {
 	s := testServer(t)
@@ -53,6 +133,9 @@ func TestProxyRouteAPIIsAtomicAndSurvivesRefresh(t *testing.T) {
 		if !job.Running {
 			if job.Error != "" {
 				t.Fatal(job.Error)
+			}
+			if !strings.Contains(job.Message, "启动 Cage 环境后完成联网检查") || !job.SettingsSaved {
+				t.Fatalf("an applied chain without a running VM must report the pending check: %+v", job)
 			}
 			break
 		}
@@ -365,4 +448,68 @@ func TestProxyRelayGroupRouteAPIValidationRefreshAndDelete(t *testing.T) {
 	if len(single.RouteHops) != 0 || len(single.Chain) != 0 || single.Selected != exitID {
 		t.Fatalf("select did not clear relay route: %+v", single)
 	}
+}
+
+// #1576: the old route is rolled back after a failed core start. Its
+// configuration is valid but proxy.status must still explain the stop.
+func TestProxyStoppedReportsLastCoreStartFailure(t *testing.T) {
+	s := testServer(t)
+	oldValidate, oldStart, oldStop := validateProxyCore, startProxyCore, stopProxyCore
+	t.Cleanup(func() { validateProxyCore, startProxyCore, stopProxyCore = oldValidate, oldStart, oldStop })
+	validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	stopProxyCore = func(string) error { return nil }
+	const reason = "Cage 代理端口已被占用，请更换独立端口"
+	startProxyCore = func(context.Context, string, managedproxy.Store) error { return errors.New(reason) }
+	submit := func(action, body string) Job {
+		t.Helper()
+		w := request(s, "POST", "/api/proxy/"+action, s.origin, body, true)
+		if w.Code != http.StatusOK {
+			t.Fatalf("submit: %d %s", w.Code, w.Body.String())
+		}
+		return awaitJobIdle(t, &s.jobs)
+	}
+	check := func(want string) {
+		t.Helper()
+		var view struct {
+			State      string
+			RouteError string `json:"route_error"`
+		}
+		w := request(s, "GET", "/api/proxy", s.origin, "", true)
+		if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil || view.State != "stopped" || view.RouteError != want {
+			t.Fatalf("state=%q route_error=%q, want stopped and %q: %v", view.State, view.RouteError, want, err)
+		}
+	}
+	check("")
+	if job := submit("restart", "{}"); job.Error != reason || job.ProxyCheckPending || job.SettingsSaved {
+		t.Fatalf("failed restart: %+v", job)
+	}
+	check(reason)
+	// A different revision cannot inherit a failed startup of the old route.
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := managedproxy.Load(s.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Revision = managedproxy.Token()
+	cfg.ProxyRevision = store.Revision
+	if err := store.Save(s.profile); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivate(s.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	// An unrelated mutation error is not an explanation for the stopped core.
+	if job := submit("delete", `{"id":"missing"}`); job.Error == "" {
+		t.Fatal("missing source deleted")
+	}
+	check("")
+	startProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	if job := submit("restart", "{}"); job.Error != "" || !job.ProxyCheckPending || !job.SettingsSaved {
+		t.Fatalf("retry: %+v", job)
+	}
+	check("")
 }

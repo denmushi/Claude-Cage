@@ -10,6 +10,7 @@ export function InlineSelect({
   children,
   value,
   onValueChange,
+  onOpen,
   disabled,
   editable = false,
   inline = false,
@@ -45,7 +46,9 @@ export function InlineSelect({
             .includes(value.toLowerCase()),
         )
       : options;
-  const visible = open && !disabled && filtered.length > 0;
+  // Pending saves use aria-disabled to keep keyboard focus on the trigger.
+  const blocked = props["aria-disabled"] === true || props["aria-disabled"] === "true";
+  const visible = open && !disabled && !blocked && filtered.length > 0;
   const active = filtered.findIndex(
     (item) => item.value === cursor && !item.disabled,
   );
@@ -80,8 +83,10 @@ export function InlineSelect({
     document.addEventListener("click", outside, true);
     return () => document.removeEventListener("click", outside, true);
   }, [open]);
-  const show = () => {
-    setCursor(selected?.value ?? null);
+  const show = (next = selected?.value ?? null) => {
+    if (blocked) return;
+    if (!open) onOpen?.();
+    setCursor(next);
     setOpen(true);
   };
   const choose = (item) => {
@@ -92,7 +97,7 @@ export function InlineSelect({
   };
   const keydown = (event) => {
     const key = event.key;
-    if (event.nativeEvent.isComposing) return;
+    if (blocked || event.nativeEvent.isComposing) return;
     if (key === "Tab") {
       setOpen(false);
     } else if (key === "Escape" && open) {
@@ -123,8 +128,7 @@ export function InlineSelect({
               );
       if (!visible && selected && key.startsWith("Arrow"))
         next = enabled.indexOf(selected);
-      setCursor(enabled[next]?.value ?? null);
-      setOpen(true);
+      show(enabled[next]?.value ?? null);
     }
   };
   const common = {
@@ -182,13 +186,13 @@ export function InlineSelect({
         <input
           {...common}
           aria-autocomplete="list"
+          readOnly={blocked || props.readOnly}
           autoComplete="off"
           value={value}
-          onClick={show}
+          onClick={() => show()}
           onChange={(event) => {
             onValueChange(event.target.value);
-            setCursor(null);
-            setOpen(true);
+            show(null);
           }}
         />
       ) : (

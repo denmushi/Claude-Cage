@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"path/filepath"
 
-	"github.com/sylvinus/agent-vm/internal/uilocale"
+	"github.com/Lee-xeo/Claude-Cage/internal/uilocale"
 )
 
 func (s *Server) interfaceLanguage(w http.ResponseWriter, r *http.Request) {

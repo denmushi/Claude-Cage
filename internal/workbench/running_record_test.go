@@ -60,6 +60,33 @@ func TestVMRecordWithReusedPIDIsNotRunning(t *testing.T) {
 	}
 }
 
+func TestVMStateRequiresReadableLiteralInstanceDirectory(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "accounts [personal]")
+	root := filepath.Join(profile, "state", "lima")
+	if err := os.MkdirAll(filepath.Dir(root), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := controllerVMState(profile); err == nil {
+		t.Error("failed directory scan was reported as stopped")
+	}
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	instance := filepath.Join(root, "live")
+	if err := os.MkdirAll(instance, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivate(filepath.Join(instance, "cage-running.json"), map[string]int{"pid": os.Getpid()}); err != nil {
+		t.Fatal(err)
+	}
+	if running, err := controllerVMState(profile); !running || err != nil {
+		t.Fatal("missed a running environment in a profile with brackets", err)
+	}
+}
+
 func TestUnreadableVMRecordNamesNoOwner(t *testing.T) {
 	s := testServer(t)
 	dir := filepath.Join(s.profile, "state", "lima", "interrupted")

@@ -15,7 +15,9 @@ keywords: 云端 远程部署 VPS SSH 无KVM rootless 服务器 主机 指纹 �
 
 ## 准备服务器
 
-当前目标为 Linux x86_64，具备 systemd 用户服务、cgroup v2、rootless 用户命名空间、至少 65,536 个 subordinate UID/GID，以及 `/dev/fuse`、`/dev/net/tun`。普通 SSH 用户需要相应权限；还需 OpenSSH、curl、tar、sha256sum、iproute2 与 iptables 等基础工具。
+目标服务器可使用 Linux x86_64（amd64）或 ARM64（aarch64），需具备 systemd 用户服务、cgroup v2、rootless 用户命名空间、至少 65,536 个 subordinate UID/GID，以及 `/dev/fuse`、`/dev/net/tun`。普通 SSH 用户需要相应权限；还需 OpenSSH、curl、tar、sha256sum、iproute2 与 iptables 等基础工具。
+
+容器引擎需要 SSH 用户的 D-Bus 会话总线。在 Debian 或 Ubuntu 精简镜像上，请检查是否已安装 `dbus-user-session`。安装后重新登录，确认 `test -S "/run/user/$(id -u)/bus"` 成功。若用户服务仍在后台运行，请先保存任务，再由管理员重启该用户的服务管理器。
 
 用户管理器 `user@<UID>.service` 须委派 `cpu`、`memory`、`pids` 控制器。Ubuntu 22.04 等发行版默认不委派 `cpu`，部署预检会提示；由管理员添加含 `Delegate=cpu memory pids` 的 drop-in，执行 `systemctl daemon-reload` 后重新登录或重启该用户管理器。
 
@@ -30,9 +32,9 @@ keywords: 云端 远程部署 VPS SSH 无KVM rootless 服务器 主机 指纹 �
 
 ## 从侧栏部署并连接
 
-1. 打开 Cage，进入左栏“SSH 主机”，点击加号填写名称、地址、端口、用户名和本机密钥文件或 SSH agent。自定义路径可在“云端安装路径”设置。使用 SSH agent 时见下文[指定 SSH agent](#指定-ssh-agent)。
+1. 打开 Cage，进入左栏“SSH 主机”，点击加号填写名称、地址、端口、用户名和本机密钥文件或 SSH agent。自定义路径可在“云端安装路径”设置。使用 SSH agent 时见下文[指定 SSH agent](#指定-ssh-agent)。 如果通过桌面 Agent 添加了主机，点击“已保存的主机”旁的“刷新”即可在当前侧栏看到它。
 2. 点击“连接此主机”，将 SSH 主机指纹与服务器独立显示的记录核对。指纹变化时先核查原因，再继续。
-3. 首次使用空配置目录时，点击“部署并连接”。Cage 传输匹配的程序和脚本，在服务器准备独立引擎与持久环境。
+3. 首次使用空配置目录时，点击“部署并连接”。Cage 根据服务器架构传输相应的包，在服务器准备独立引擎与持久环境。默认桌面构建只随附 amd64 包；首次部署到 ARM64 时需要带 ARM64 包的桌面构建，也可按部署说明手动安装后连接。
 4. 已部署且就绪时直接进入；能确认归属的用户服务已停止时会尝试启动。安装中断后可用同一版本重试。
 5. 云端工作台打开后，创建或解锁服务器自己的 Cage 账户，再配置服务器的代理和项目。
 
@@ -67,6 +69,8 @@ keywords: 云端 远程部署 VPS SSH 无KVM rootless 服务器 主机 指纹 �
 上传由本机选择器读取你选定的文件，下载由服务器提供文件内容，再明确保存到本机。远端文件与本地副本的保存位置分别显示。
 
 ## 云端插件、自动同步与本机插件反向共享
+
+云端容器可以运行内置的 Claude Desktop，也可以使用兼容的环境内插件。Antigravity、Codex 等插件提供的桌面应用需要本地虚拟机。即使插件已同步到云端，侧栏里的应用入口也会显示“此环境不支持”。要使用这些应用，请切回本地虚拟机。
 
 - **自动增量同步**：连上并解锁云端主机后，桌面端会自动把本机兼容的环境内插件（`guest`）与无头主机插件（`host`）同步到云端（单向增量，不删除云端已有插件，不同步授权与密钥；需要图形桌面的屏幕/键鼠插件会自动跳过）。
 - **在远程宿主机受控执行命令**：开启云端插件开关后，云端容器内的 Claude 可通过内置 `commands` 插件在云端已打开的服务器项目目录中运行命令（不触碰客户端反向挂载的本机目录）；需要确认时，原生弹窗会回流到你面前的桌面端并明确标出当前远程主机名。

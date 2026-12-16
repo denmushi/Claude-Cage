@@ -7,7 +7,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/workbench"
+	"github.com/Lee-xeo/Claude-Cage/internal/workbench"
 )
 
 // A guest connection refused by the closed egress gate does not say why, so

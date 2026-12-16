@@ -26,7 +26,15 @@ KNOWN_CATEGORIES = ("desktop", "developer", "system", "network", "files", "produ
 KNOWN_PLATFORMS = ("darwin", "linux", "windows")
 KNOWN_TARGETS = ("workspace", "local")
 RESERVED_ENV = {"HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "LC_ALL", "TZ"}
-RESERVED_TOOL_NAMES = {"run_command", "command_job"}
+RESERVED_TOOL_NAMES = {
+    "run_command",
+    "command_job",
+    "read_local_file",
+    "write_local_file",
+    "edit_local_file",
+    "list_local_dir",
+    "search_local_files",
+}
 ALLOWED_VIEW_EXTS = {
     ".html", ".htm", ".js", ".mjs", ".css", ".json", ".txt",
     ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
@@ -89,7 +97,7 @@ No unknown fields are allowed anywhere in `extension.json`.
 
 - Communicate via newline-delimited JSON-RPC 2.0 over stdin/stdout. Never print logs to stdout (use stderr).
 - Implement `initialize`, `tools/list`, `tools/call`, and `ping`. Notifications (messages without `id`) must not produce a reply.
-- Tool names and descriptions must describe ONLY what the tool does (avoid internal/environment jargon). Do not reuse reserved tool names `run_command` or `command_job`.
+- Tool names and descriptions must describe ONLY what the tool does (avoid internal/environment jargon). Do not reuse reserved tool names `run_command`, `command_job`, `read_local_file`, `write_local_file`, `edit_local_file`, `list_local_dir`, or `search_local_files`.
 - Tool visibility (`_meta.ui.visibility`):
   - Omit or `["model", "app"]`: available to both the assistant and the extension's sidebar view.
   - `["app"]`: only callable by the extension's sidebar view (for user-clicked actions).

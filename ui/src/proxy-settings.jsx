@@ -56,6 +56,7 @@ import {
   restoreChainRoute,
   sanitizeRelayHopAfterExitChange,
   savedHopsFromProxy,
+  appliedRouteSourceErrors,
   serializeHopsForAPI,
   singleHopFromRoute,
   singleNodeIDOfHop,
@@ -111,10 +112,10 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     [notice, setNotice] = useState(""),
     [delays, setDelays] = useState({}),
     [fastest, setFastest] = useState(""),
-    [nodeEdit, setNodeEdit] = useState({ id: "", server: "", port: "" }),
+    [nodeEdit, setNodeEdit] = useState({}),
     [connections, setConnections] = useState({ connections: [] }),
     [logs, setLogs] = useState([]),
-    [port, setPort] = useState("17896"),
+    [port, setPort] = useState(""),
     [rates, setRates] = useState({ up: 0, down: 0 });
   const [manual, setManual] = useState(emptyManual);
   const [routeDraft, setRouteDraft] = useState(null);
@@ -131,11 +132,10 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     importHubRef = useRef(null),
     applyBtnRef = useRef(null),
     mutating = useRef(false),
-    delayReasons = useRef({}),
-    delayTargets = useRef({}),
     loading = useRef(false),
     latest = useRef(null),
     appliedFailure = useRef(null),
+    failedRefreshJob = useRef(""),
     rememberedRelaysRef = useRef(null),
     measuring = useRef(false),
     portDirty = useRef(false);
@@ -144,7 +144,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     const value = await api("/proxy");
     if (alive.current) {
       setProxy(value);
-      if (!portDirty.current) setPort(String(value.port));
+      if (!portDirty.current) setPort(value.port ? String(value.port) : "");
       if (failure && appliedFailure.current === failure && value.network_open) {
         setError((current) => current === failure.message ? "" : current);
         appliedFailure.current = null;
@@ -227,6 +227,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     if (mutating.current) return false;
     mutating.current = true;
     appliedFailure.current = null;
+    failedRefreshJob.current = "";
     setError("");
     setNotice("");
     setPending(action);
@@ -246,11 +247,16 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         if (current.settings_saved) {
           appliedFailure.current = { message: current.error };
         }
+        failedRefreshJob.current = current.recovery === "proxy-route-removed" ? current.id : "";
         throw new Error(current.error);
       }
       if (alive.current) {
-        setForm(null);
-        setManual(emptyManual);
+        if (action === "edit-node") {
+          setNodeEdit({ id: input.node_id });
+        } else {
+          setForm(null);
+          setManual(emptyManual);
+        }
         if (action === "route" || action === "select") {
           setRouteDraft(null);
         }
@@ -266,7 +272,9 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         const inChainIntent =
           preferredMode === "chain" ||
           (routeDraft ?? savedHopsFromProxy(updated)).length > 1;
-        if (action === "import" && initializing && importedSource) {
+        if (input.confirm_refresh && !updated.selected && !updated.network_open) {
+          setNotice(tr("节点列表已更新，Cage 网络已断开。请选择并应用新节点以恢复联网。"));
+        } else if (action === "import" && initializing && importedSource) {
           setTab("nodes");
           if (importedSource.skipped?.length) {
             setNotice(
@@ -297,7 +305,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         }
         setDelays({});
         setRouteTest(null);
-        if (action === "import-local") {
+        if (action === "import-local" && !input.confirm_refresh) {
           setTab("nodes");
           setSearch("");
           setSource("");
@@ -318,9 +326,40 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       if (alive.current) setPending("");
     }
   };
-  const applyRoute = async (nextHops) => {
+  // A refresh or local re-import without a hop of the applied route keeps the
+  // old configuration unless the user accepts disconnecting; the retry clears
+  // the whole route (#1574).
+  const updateSource = async (action, input) => {
+    if (await mutate(action, input)) return true;
+    const jobID = failedRefreshJob.current;
+    if (!jobID || !alive.current) return false;
     if (
-      (!proxy.active && !needsMigration || Number(port) !== proxy.port) &&
+      !(await onConfirm({
+        title: tr("断开网络并更新？"),
+        body: tr("当前出口或中转节点不在更新后的节点列表中。继续更新会断开 Cage 网络；更新完成后，请选择并应用新节点以恢复联网。取消则保留当前连接和配置。"),
+        confirm: tr("断开网络并更新"),
+        danger: true,
+      }))
+    ) {
+      // The source keeps the reason next to the applied route; drop the
+      // transient copy of the same failure.
+      if (alive.current) setError("");
+      return false;
+    }
+    if (!(await mutate(action, { id: input.id, confirm_refresh: jobID }))) return false;
+    if (alive.current) {
+      setTab("nodes");
+      setSearch("");
+      setSource(action === "refresh" ? input.id : "");
+      setRegion("");
+    }
+    return true;
+  };
+  const refreshSource = (input) => updateSource("refresh", input);
+  const applyRoute = async (nextHops) => {
+    const requestedPort = portDirty.current ? Number(port) : 0;
+    if (
+      (!proxy.active && !needsMigration || (requestedPort !== 0 && requestedPort !== proxy.port)) &&
       status.vm_running &&
       !(await onConfirm({
         title: "启用内置代理并重启环境？",
@@ -329,7 +368,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       }))
     )
       return;
-    mutate("route", { ...serializeHopsForAPI(nextHops), port: Number(port) });
+    mutate("route", { ...serializeHopsForAPI(nextHops), port: requestedPort });
   };
   const measure = async (ids) => {
     if (measuring.current) return;
@@ -347,17 +386,14 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
             const id = ids[index++];
             try {
               const result = await api("/proxy/delay", { node_id: id });
-              delete delayReasons.current[id];
-              delayTargets.current[id] = result.target;
               if (result.delay > 0) timings[id] = result.delay;
               if (alive.current)
-                setDelays((old) => ({ ...old, [id]: `${result.delay} ms` }));
+                setDelays((old) => ({ ...old, [id]: result }));
             } catch (e) {
               // The server separates unloaded nodes, timeouts and upstream
               // failures; keep its reason instead of a fixed guess.
-              delayReasons.current[id] = e.message;
               if (alive.current)
-                setDelays((old) => ({ ...old, [id]: "不可用 / 未载入" }));
+                setDelays((old) => ({ ...old, [id]: { error: e.message, failure: e.delayFailure } }));
             }
           }
         }),
@@ -383,16 +419,13 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     setRouteTest(null);
     try {
       const result = await api("/proxy/delay", { node_id: targetID });
-      delete delayReasons.current[targetID];
-      delayTargets.current[targetID] = result.target;
       if (alive.current) {
-        setDelays((old) => ({ ...old, [targetID]: `${result.delay} ms` }));
+        setDelays((old) => ({ ...old, [targetID]: result }));
         setRouteTest({ key, ok: true, delay: result.delay, error: "" });
       }
     } catch (e) {
-      delayReasons.current[targetID] = e.message;
       if (alive.current) {
-        setDelays((old) => ({ ...old, [targetID]: "不可用 / 未载入" }));
+        setDelays((old) => ({ ...old, [targetID]: { error: e.message, failure: e.delayFailure } }));
         setRouteTest({ key, ok: false, delay: 0, error: e.message });
       }
     } finally {
@@ -440,17 +473,42 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       // A local source is updated in place from new YAML; node IDs, the
       // selection and exit rules follow unchanged node names (#507).
       const id = form.id, content = form.content;
-      if (await mutate("edit", value)) await mutate("refresh", { id, content });
+      if (await mutate("edit", value)) await refreshSource({ id, content });
       return;
     }
     mutate(form.id ? "edit" : "import", value);
   };
-  const editNodeAddress = () => {
-    const port = Number(nodeEdit.port);
-    if (!nodeEdit.id || !nodeEdit.server.trim() || !Number.isInteger(port) || port < 1 || port > 65535) return;
-    mutate("edit-node", { id: form.id, node_id: nodeEdit.id, server: nodeEdit.server.trim(), server_port: port });
-  };
   const sources = proxy?.sources || [];
+  const editedSource = form?.id && sources.find((s) => s.id === form.id);
+  const editableNodes = editedSource
+    ? editedSource.nodes.filter((node) => editedSource.remote ? node.reality_mlkem : !node.multiple_endpoints)
+    : [];
+  const editedNode = editableNodes.find((node) => node.id === nodeEdit.id) ?? editableNodes[0];
+  const draft = nodeEdit.id === editedNode?.id ? nodeEdit : {};
+  const server = draft.server ?? editedNode?.server ?? "";
+  const serverPort = draft.port ?? String(editedNode?.port ?? "");
+  const exchange = draft.exchange ?? editedNode?.reality_mlkem;
+  const addressChanged = editedNode && !editedSource.remote &&
+    (server.trim() !== editedNode.server || Number(serverPort) !== Number(editedNode.port));
+  const exchangeChanged = editedNode?.reality_mlkem && exchange !== editedNode.reality_mlkem;
+  const nodeChanged = Boolean(addressChanged || exchangeChanged);
+  const selectEditedNode = async (id) => {
+    if (id === editedNode.id) return;
+    if (nodeChanged && !(await onConfirm({
+      title: tr("放弃尚未保存的修改？"),
+      body: editedNode.name,
+      confirm: tr("放弃修改"),
+    }))) return;
+    setNodeEdit({ id });
+  };
+  const addressValid = !addressChanged || (server.trim() && Number.isInteger(Number(serverPort)) && Number(serverPort) > 0 && Number(serverPort) <= 65535);
+  const saveNode = () => {
+    if (!nodeChanged || !addressValid) return;
+    const input = { id: editedSource.id, node_id: editedNode.id };
+    if (addressChanged) Object.assign(input, { server: server.trim(), server_port: Number(serverPort) });
+    if (exchangeChanged) input.reality_mlkem = exchange;
+    mutate("edit-node", input);
+  };
   const savedHops = savedHopsFromProxy(proxy);
   const savedRouteMeta = Array.isArray(proxy?.route_hops) ? proxy.route_hops : [];
   const route = routeDraft ?? savedHops;
@@ -480,7 +538,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
   const activeRouteTest = visibleRouteTestResult(routeTest, routeTestKey, routeChanged);
   const routeValidation = validateRouteHops(route, sources, usableIDs);
   const routeValid = routeValidation.valid;
-  const sourceDirty = initializing && isSourceFormDirty(form, mode, manual, sources);
+  const sourceDirty = initializing && (nodeChanged || isSourceFormDirty(form, mode, manual, sources));
   const effectiveChain = route.length > 1 || (allNodes.length === 0 && preferredMode === "chain");
   const setupProgress = setupGuideProgress({
     usableNodeCount: usableNodes.length,
@@ -501,9 +559,9 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       (manual.sshAuth === "password" ? manual.password : manual.privateKey.includes("PRIVATE KEY"))),
   );
   useEffect(() => {
-    onDirty?.(routeChanged || sourceDirty);
+    onDirty?.(routeChanged || sourceDirty || nodeChanged);
     return () => onDirty?.(false);
-  }, [onDirty, routeChanged, sourceDirty]);
+  }, [onDirty, routeChanged, sourceDirty, nodeChanged]);
   useEffect(() => {
     if (!initializing || !onSetupState) return;
     onSetupState({
@@ -580,6 +638,8 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
   };
   const hopIssueMessage = (code, index) => {
     switch (code) {
+      case "relay-required":
+        return tr("请在代理链中为此节点配置中转");
       case "missing-exit":
       case "missing-relay-node":
         return tr("请先选择{0}", hopLabel(index));
@@ -678,7 +738,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
   const measurable = nodes.filter((node) => !node.blocked_reason);
   const firstMissingHop = routeValidation.firstInvalidHop;
   const hop0EligibleVisible = isChainMode
-    ? nodes.filter((n) => !n.blocked_reason && !hop0Claimed.has(n.id))
+    ? nodes.filter((n) => !n.blocked_reason && !n.relay_required && !hop0Claimed.has(n.id))
     : [];
   const hop0AllVisibleSelected =
     isChainMode &&
@@ -686,16 +746,20 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     hop0EligibleVisible.every((n) => transitCandidateSets[0].has(n.id));
   const renderDelayButton = (n) => {
     if (n.blocked_reason) return null;
-    const delayRaw = delays[n.id] || "";
-    const delayIsError = delayRaw === "不可用 / 未载入";
-    const delayLabel = delayRaw ? (delayIsError ? tr("不可用") : tr(delayRaw)) : tr("未测速");
-    const delayTitle = delayReasons.current[n.id]
-      ? localizeBackendMessage(delayReasons.current[n.id], tr)
-      : delayTargets.current[n.id] || tr("检测此节点到 www.gstatic.com 的 HTTP 往返延迟，通常不含建连开销，不代表网页首开耗时");
+    const delay = delays[n.id];
+    const delayLabel = !delay ? tr("未测速")
+      : !delay.error ? tr(`${delay.delay} ms`)
+      : delay.failure === "unloaded" ? tr("未加载")
+      : delay.failure === "upstream" ? tr("连接失败")
+      : delay.failure === "timeout" ? tr("连接超时")
+      : tr("不可用");
+    const delayTitle = delay?.error
+      ? localizeBackendMessage(delay.error, tr)
+      : delay?.target || tr("检测此节点到 www.gstatic.com 的 HTTP 往返延迟，通常不含建连开销，不代表网页首开耗时");
     return (
       <button
         type="button"
-        className={`proxy-delay-btn${delayRaw ? (delayIsError ? " is-error" : " is-measured") : ""}`}
+        className={`proxy-delay-btn${delay ? (delay.error ? " is-error" : " is-measured") : ""}`}
         aria-label={tr("测速 {0}", n.name)}
         title={proxy.running ? delayTitle : tr("环境启动并连接代理后检测网络延迟")}
         disabled={busy || !proxy.running}
@@ -724,7 +788,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
             : null;
       const disabledTitle = n.blocked_reason
         ? localizeBackendMessage(n.blocked_reason, tr)
-        : tr("选为最终出口，点击应用代理后生效");
+        : n.relay_required ? tr("请在代理链中为此节点配置中转") : tr("选为最终出口，点击应用代理后生效");
       return (
         <div
           className={`proxy-node ${isDraftExit ? "selected" : ""}`}
@@ -732,7 +796,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         >
           <button
             className="proxy-node-choice"
-            disabled={busy || Boolean(n.blocked_reason) || !proxy.core_available}
+            disabled={busy || Boolean(n.blocked_reason || n.relay_required) || !proxy.core_available}
             title={disabledTitle}
             onClick={() => updateExitHop(n.id)}
             aria-pressed={isDraftExit}
@@ -744,7 +808,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
             <span>
               <strong>{n.blocked_reason ? tr("{0}（需迁移）", n.name) : n.name}</strong>
               <small>
-                {n.source} · {n.type.toUpperCase()}
+                {n.source} · {n.type.toUpperCase()}{n.relay_required && ` · ${tr("请在代理链中为此节点配置中转")}`}
               </small>
             </span>
           </button>
@@ -774,7 +838,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
             )}
           </div>
           <small>
-            {n.source} · {n.type.toUpperCase()}
+            {n.source} · {n.type.toUpperCase()}{n.relay_required && ` · ${tr("请在代理链中为此节点配置中转")}`}
           </small>
         </div>
         <div className="proxy-node-push-actions">
@@ -783,7 +847,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
             const inOtherTransit = transitCandidateSets.some((other, j) => j !== hopIdx && other.has(n.id));
             const atCap = !inThisHop && candSet.size >= MAX_RELAY_NODES;
             const disabledPush =
-              busy || Boolean(n.blocked_reason) || !proxy.core_available || isDraftExit || inOtherTransit || atCap;
+              busy || Boolean(n.blocked_reason || (hopIdx === 0 && n.relay_required)) || !proxy.core_available || isDraftExit || inOtherTransit || atCap;
             const pushTitle = blockedReason
               || (isDraftExit ? tr("此节点已用作最终出口")
                 : inOtherTransit ? tr("此节点已用作其他中转")
@@ -1048,7 +1112,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       </p>
       <div className="proxy-diagnostics" role="log">
         {logs.map((line, i) => (
-          <div key={i}>{line}</div>
+          <div key={i}>{localizeBackendMessage(line, tr)}</div>
         ))}
       </div>
       <label>
@@ -1057,6 +1121,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
           type="number"
           min="1024"
           max="65535"
+          placeholder={tr("系统默认")}
           value={port}
           onChange={(e) => {
             portDirty.current = true;
@@ -1068,8 +1133,9 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         <button
           disabled={busy || !selected || needsMigration}
           onClick={async () => {
+            const requestedPort = portDirty.current ? Number(port) : 0;
             if (
-              Number(port) !== proxy.port &&
+              requestedPort !== 0 && requestedPort !== proxy.port &&
               status.vm_running &&
               !(await onConfirm({
                 title: "更换代理端口并重启环境？",
@@ -1078,7 +1144,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
               }))
             )
               return;
-            mutate("restart", { port: Number(port) });
+            mutate("restart", { port: requestedPort });
           }}
         >
           <RefreshCw size={14} />
@@ -1122,7 +1188,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         </div>
       )}
       {setupStepsStrip}
-      {!initializing && getClientContext().mode === "local" && <LocalConfigImport busy={busy} onImport={id => mutate("import-local", { id })} />}
+      {!initializing && getClientContext().mode === "local" && <LocalConfigImport busy={busy} onImport={id => updateSource("import-local", { id })} />}
       {!initializing && helpSection}
       {(!initializing || needsMigration) && (
         <div className="proxy-summary">
@@ -1221,7 +1287,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
               busy={busy}
               initializing
               hasNodes={allNodes.length > 0}
-              onImport={id => mutate("import-local", { id })}
+              onImport={id => updateSource("import-local", { id })}
             />
           )}
           {allNodes.length > 0 && (
@@ -1372,7 +1438,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                                     <option
                                       key={n.id}
                                       value={n.id}
-                                      disabled={Boolean(n.blocked_reason) || hopClaimed.has(n.id)}
+                                      disabled={Boolean(n.blocked_reason || (index === 0 && n.relay_required)) || hopClaimed.has(n.id)}
                                     >
                                       {n.blocked_reason ? tr("{0}（需迁移）", n.name) : n.name}
                                     </option>
@@ -1556,7 +1622,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                             )
                             : tr("链路测速失败")
                           : active
-                            ? tr("当前配置已应用")
+                            ? tr(proxy.state === "stopped" ? "代理已停止" : "当前配置已应用")
                             : tr("选择完成后应用代理")}
                 </span>
                 <div>
@@ -1609,11 +1675,16 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                   <SafetyMessage message={activeRouteTest.error} />
                 </p>
               )}
-              {proxy.route_error && !needsMigration && (
+              {proxy.route_error && proxy.route_error !== error && !needsMigration && (
                 <p role="alert" className="proxy-source-error">
                   <SafetyMessage message={proxy.route_error} />
                 </p>
               )}
+              {appliedRouteSourceErrors(proxy).map((s) => (
+                <p key={s.id} role="alert" className="proxy-source-error">
+                  {s.name} · {localizeBackendMessage(s.error, tr)}
+                </p>
+              ))}
               {error && (
                 <div role="alert" className="error-message">
                   <SafetyMessage message={error} />
@@ -1820,7 +1891,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                 regionGroups.map((group) => {
                   const collapsed = Boolean(collapsedRegions[group.code]);
                   const regionEligible = isChainMode
-                    ? group.nodes.filter((n) => !n.blocked_reason && !hop0Claimed.has(n.id))
+                    ? group.nodes.filter((n) => !n.blocked_reason && !n.relay_required && !hop0Claimed.has(n.id))
                     : [];
                   const regionAllSelected =
                     isChainMode &&
@@ -1886,21 +1957,6 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       )}
       {tab === "sources" && (
         <>
-          {(!initializing || proxy.sources.length > 0) && (
-            <>
-              <label className="check-line">
-                <input
-                  type="checkbox"
-                  checked={hostRefresh}
-                  onChange={(e) => setHostRefresh(e.target.checked)}
-                />
-                {tr("手动更新订阅时通过主机网络下载")}
-              </label>
-              <p className="field-help">
-                {tr("自动更新始终使用当前配置的代理，不会切换到主机下载。")}
-              </p>
-            </>
-          )}
           <div className="proxy-toolbar">
             <span>
               {tr("{0} 个来源 · {1} 个节点", proxy.sources.length, allNodes.length)}
@@ -1956,7 +2012,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                     disabled={busy}
                     aria-label={tr("更新 {0}", (s.name))}
                     onClick={() =>
-                      mutate("refresh", {
+                      refreshSource({
                         id: s.id,
                         host_download: hostRefresh,
                       })
@@ -1976,8 +2032,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                       interval_hours: s.interval_hours,
                       remote: s.remote,
                     });
-                    const first = !s.remote && s.nodes[0];
-                    setNodeEdit(first ? { id: first.id, server: String(first.server ?? ""), port: String(first.port ?? "") } : { id: "", server: "", port: "" });
+                    setNodeEdit({});
                     setMode("url");
                   }}
                 >
@@ -2004,6 +2059,22 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
               </div>
             </div>
           ))}
+          {/* Only the update button of a remote subscription uses it. */}
+          {proxy.sources.some((s) => s.remote) && (
+            <>
+              <label className="check-line proxy-host-refresh">
+                <input
+                  type="checkbox"
+                  checked={hostRefresh}
+                  onChange={(e) => setHostRefresh(e.target.checked)}
+                />
+                {tr("手动更新订阅时通过主机网络下载")}
+              </label>
+              <p className="field-help">
+                {tr("自动更新始终使用当前配置的代理，不会切换到主机下载。")}
+              </p>
+            </>
+          )}
           {form && (
             <div className="proxy-import">
               <h4>{form.id ? tr("编辑来源") : tr("添加节点来源")}</h4>
@@ -2102,54 +2173,71 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                   </p>
                 </>
               )}
-              {form.id && !form.remote && (() => {
-                const source = proxy.sources.find((src) => src.id === form.id);
-                const nodesOfSource = source?.nodes ?? [];
-                return (
-                  <>
-                    <div className="proxy-node-edit">
-                      <strong>{tr("修改节点地址")}</strong>
-                      <div className="field-row">
-                        <label>
-                          {tr("节点")}
-                          <select
-                            value={nodeEdit.id}
-                            disabled={busy}
-                            onChange={(e) => {
-                              const n = nodesOfSource.find((x) => x.id === e.target.value);
-                              setNodeEdit({ id: e.target.value, server: String(n?.server ?? ""), port: String(n?.port ?? "") });
-                            }}
-                          >
-                            {nodesOfSource.map((n) => (
-                              <option key={n.id} value={n.id}>{n.name}</option>
-                            ))}
-                          </select>
-                        </label>
-                        <label>
-                          {tr("服务器")}
-                          <input value={nodeEdit.server} disabled={busy} onChange={(e) => setNodeEdit({ ...nodeEdit, server: e.target.value })} />
-                        </label>
-                        <label>
-                          {tr("端口")}
-                          <input inputMode="numeric" value={nodeEdit.port} disabled={busy} onChange={(e) => setNodeEdit({ ...nodeEdit, port: e.target.value })} />
-                        </label>
-                      </div>
-                      <p className="field-help">{tr("只修改服务器和端口，认证信息与协议参数保持不变；修改后需重新通过出口检查。")}</p>
-                      <button type="button" disabled={busy || !nodeEdit.id || !nodeEdit.server.trim() || !nodeEdit.port} onClick={editNodeAddress}>
-                        {tr("保存地址")}
-                      </button>
+              {editedNode && (
+                <div className="proxy-node-edit">
+                  <strong>{editedNode.reality_mlkem ? tr("节点配置") : tr("修改节点地址")}</strong>
+                  <div className="field-row">
+                    <label>
+                      {tr("节点")}
+                      <InlineSelect
+                        aria-label={tr("节点")}
+                        value={editedNode.id}
+                        disabled={busy}
+                        onValueChange={selectEditedNode}
+                      >
+                        {editableNodes.map((n) => (
+                          <option key={n.id} value={n.id}>{n.name}</option>
+                        ))}
+                      </InlineSelect>
+                    </label>
+                    {editedNode.reality_mlkem && (
+                      <label>
+                        X25519-MLKEM768
+                        <InlineSelect
+                          aria-label="X25519-MLKEM768"
+                          value={exchange}
+                          disabled={busy}
+                          onValueChange={(value) => setNodeEdit({ ...draft, id: editedNode.id, exchange: value })}
+                        >
+                          <option value="source">{tr("跟随来源")}</option>
+                          <option value="on">{tr("始终开启")}</option>
+                          <option value="off">{tr("始终关闭")}</option>
+                        </InlineSelect>
+                      </label>
+                    )}
+                  </div>
+                  {!editedSource.remote && (
+                    <div className="field-row">
+                      <label>
+                        {tr("服务器")}
+                        <input value={server} disabled={busy} onChange={(e) => setNodeEdit({ ...draft, id: editedNode.id, server: e.target.value })} />
+                      </label>
+                      <label>
+                        {tr("端口")}
+                        <input inputMode="numeric" value={serverPort} disabled={busy} onChange={(e) => setNodeEdit({ ...draft, id: editedNode.id, port: e.target.value })} />
+                      </label>
                     </div>
-                    <p className="field-help">{tr("可粘贴或选择新的 YAML 更新此来源；名称不变的节点保留选择与出口规则。留空则只修改名称。")}</p>
-                    <ProxyYAMLInput
-                      content={form.content}
-                      disabled={busy}
-                      onReadingChange={setReadingFile}
-                      onContentChange={(content) => setForm((old) => ({ ...old, content }))}
-                      onFileRead={(_, content) => setForm((old) => ({ ...old, content }))}
-                    />
-                  </>
-                );
-              })()}
+                  )}
+                  {editedNode.reality_mlkem ?
+                    <p className="field-help">{tr("手动选择会在来源刷新后保留。")}</p> :
+                    <p className="field-help">{tr("只修改服务器和端口，认证信息与协议参数保持不变；修改后需重新通过出口检查。")}</p>}
+                  <button type="button" disabled={busy || !nodeChanged || !addressValid} onClick={saveNode}>
+                    {editedNode.reality_mlkem ? tr("保存节点设置") : tr("保存地址")}
+                  </button>
+                </div>
+              )}
+              {form.id && !form.remote && (
+                <>
+                  <p className="field-help">{tr("可粘贴或选择新的 YAML 更新此来源；名称不变的节点保留选择与出口规则。留空则只修改名称。")}</p>
+                  <ProxyYAMLInput
+                    content={form.content}
+                    disabled={busy}
+                    onReadingChange={setReadingFile}
+                    onContentChange={(content) => setForm((old) => ({ ...old, content }))}
+                    onFileRead={(_, content) => setForm((old) => ({ ...old, content }))}
+                  />
+                </>
+              )}
               {mode === "file" && !form.id && (
                 <ProxyYAMLInput
                   content={form.content}
@@ -2327,6 +2415,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                   disabled={
                     busy ||
                     readingFile ||
+                    nodeChanged ||
                     (!form.id &&
                       (mode === "url"
                         ? !form.url || !form.name

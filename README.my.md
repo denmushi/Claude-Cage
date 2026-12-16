@@ -72,7 +72,7 @@ Claude Cage သည် terminal၊ browser၊ editor၊ တရားဝင် Cla
 ဤတောင်းဆိုချက်ကို သင်၏ AI အေးဂျင့် (codex၊ dsh၊ workbuddy — Claude Code ဖြစ်နိုင်သည် 😁) ။
 
 ```markdown
-https://github.com/Lee-xeo/Claude-Cage ၏ နောက်ဆုံး source code ကို ရယူပြီး build လုပ်၊ package ပြုလုပ်ကာ install လုပ်ပေးပါ။ ကျွန်ုပ် export လုပ်ထားသော node configuration ကို [ဖိုင်လမ်းကြောင်း] မှ Cage သို့ import လုပ်ပေးပါ။ Proxy chain သုံးပါက relay node နှင့် exit node ကို အစဉ်လိုက် သတ်မှတ်ပေးပါ။ အပြင်သို့ထွက်သည့် public IP သည် [မျှော်မှန်းထားသော IP] နှင့် ကိုက်ညီကြောင်း စစ်ဆေးပေးပါ။ လုပ်ငန်းစဉ်တစ်လျှောက် စောင့်ကြည့်ပြီး ပြဿနာများကို တိုက်ရိုက်ပြင်ဆင်ပါ။ လိုအပ်ပါက compatibility ပိုကောင်းစေရန် project တွင် issue တင်ပေးပါ။
+https://claude-cage.com/agent.md အတိုင်း Cage ကို install လုပ်ပြီး configure လုပ်ပေးပါ။ ပထမဦးစွာ ဤ platform ၏ default တည်နေရာတွင် ထည့်သွင်းပြီးသား Cage CLI ကို ရှာပြီး `agent capabilities` ကို run ကာ ပြန်လာသော JSON ထဲရှိ protocol နှင့် operations ကို စစ်ဆေးပါ။ အသုံးပြုနိုင်သော CLI မရှိပါက တရားဝင် Release package (SHA256SUMS စစ်ဆေးပြီး) ဖြင့် install သို့မဟုတ် upgrade လုပ်ပြီး ထပ်မံစစ်ဆေးပါ။ source code မှ build မလုပ်မီ ကျွန်ုပ်၏ ခွင့်ပြုချက်ကို အရင်တောင်းပါ။ ကျွန်ုပ် export လုပ်ထားသော node configuration ကို [ဖိုင်လမ်းကြောင်း] မှ Cage သို့ import လုပ်ပေးပါ။ Proxy chain သုံးပါက relay node နှင့် exit node ကို အစဉ်လိုက် သတ်မှတ်ပေးပါ။ အပြင်သို့ထွက်သည့် public IP သည် [မျှော်မှန်းထားသော IP] နှင့် ကိုက်ညီကြောင်း စစ်ဆေးပေးပါ။ ရှိပြီးသား account များ၊ project များနှင့် virtual machine data များကို ထိန်းသိမ်းထားပါ။ system ခွင့်ပြုချက် လိုအပ်သည့် အဆင့်မလုပ်မီ သို့မဟုတ် project တွင် issue မတင်မီ ကျွန်ုပ်ကို အရင်မေးပါ။ ပြဿနာရှိပါက အကြောင်းရင်းနှင့် အကြံပြုဖြေရှင်းနည်းကို ပြောပြပါ။
 ```
 
 Clash/Mihomo သို့မဟုတ် sing-box ၏ local listener လိပ်စာ (ဥပမာ `127.0.0.1:7890`) ကို upstream node အဖြစ် အသုံးမပြုနိုင်ပါ။ [Proxy chain ကို Cage သို့ ပြောင်းရွှေ့နည်း](docs/guide/network.md#把原客户端的代理链迁到-cage)
@@ -81,7 +81,7 @@ Clash/Mihomo သို့မဟုတ် sing-box ၏ local listener လိပ�
 
 ## ဒေါင်းလုဒ်လုပ်ပြီး တပ်ဆင်ပါ။
 
-Cage သည် macOS၊ Windows နှင့် Linux ကို ပံ့ပိုးသည်။ macOS 14+ ရှိ Apple Silicon Mac နှင့် Intel Mac၊ Windows 10 22H2 / 11 x64 နှင့် Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Windows ARM64 နှင့် Linux ARM64 ကို မပံ့ပိုးသေးပါ။ [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
+Cage သည် macOS၊ Windows နှင့် Linux ကို ပံ့ပိုးသည်။ macOS 14+ ရှိ Apple Silicon Mac နှင့် Intel Mac၊ Windows 10 22H2 / 11 x64 နှင့် Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Ubuntu 24.04 ARM64 တွင် Linux လမ်းညွှန်အတိုင်း desktop ပက်ကေ့ချ်ကို မူရင်းကုဒ်မှ တည်ဆောက်နိုင်သည်။ Windows ARM64 ကို မပံ့ပိုးသေးပါ။ [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
 
 1. အက်ပ်ကို ဒေါင်းလုဒ်လုပ်ရန်: [macOS / Windows / Linux](https://claude-cage.com/my/#download).
 2. macOS: တပ်ဆင်မှုပက်ကေ့ချ်ကိုဖွင့်ပြီး ဆွဲယူပါ။ **Cage** ထဲသို့ **အသုံးချမှု**; ထို့နောက် ၎င်းကို Applications မှ စတင်လိုက်ပါ။ Windows: [တပ်ဆင်နည်း](docs/windows.md#安装并开始工作) · Linux: [တပ်ဆင်နည်း](docs/linux.md#安装并开始工作).
@@ -133,9 +133,9 @@ macOS နှင့် လက်မှတ်ထိုးထားသော Window
 
 ပရောဂျက်က အရှိန်အဟုန်နဲ့ တိုးတက်နေတယ်။ တုံ့ပြန်ချက်မျှဝေရန် ကွန်မြူနတီအဖွဲ့သို့ ဝင်ရောက်ပါ။ ရပ်ရွာထိန်းသိမ်းသူ များကို ကြိုဆိုပါတယ်။
 
-| QQ group · 782087179 | WeChat |
+| QQ group · 273237690 | WeChat |
 | :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
 
 [Telegram](https://t.me/claude_cage)
 

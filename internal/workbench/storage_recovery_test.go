@@ -59,7 +59,9 @@ func TestStorageRecoveryKeepsHostAccessAndBlocksEnvironmentMutations(t *testing.
 	s.ready = true
 	s.networkIntentError = "synthetic independent network failure"
 	s.failStorageRecovery(errors.New("synthetic system manager unavailable"))
-	for _, endpoint := range []string{"/api/account", "/api/status", "/api/settings", "/api/environment/storage", "/api/environment/initialization", "/api/diagnostics", "/api/diagnostics/export"} {
+	const receiptID = "aa11bb22"
+	s.jobs.state = Job{ID: receiptID, Kind: "storage", Message: "已完成"}
+	for _, endpoint := range []string{"/api/account", "/api/status", "/api/agent/jobs/" + receiptID, "/api/settings", "/api/environment/storage", "/api/environment/initialization", "/api/diagnostics", "/api/diagnostics/export"} {
 		response := desktopRequestForTest(s, http.MethodGet, endpoint, nil)
 		if response.Code != http.StatusOK {
 			t.Fatalf("host access %s returned %d %s", endpoint, response.Code, response.Body.String())
@@ -109,8 +111,8 @@ func TestStorageRecoveryKeepsHostAccessAndBlocksEnvironmentMutations(t *testing.
 	}
 	var skipped int
 	s.runNetworkMonitorTick(context.Background(), &skipped)
-	if s.jobs.snapshot().ID != "" {
-		t.Fatal("recovery gate created an environment job")
+	if s.jobs.snapshot().ID != receiptID {
+		t.Fatal("recovery gate replaced the previous job")
 	}
 }
 

@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/Lee-xeo/Claude-Cage/internal/cliconversation"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/cliconversation"
 )
 
 //go:embed mobile_cli_supervisor.py
@@ -52,7 +52,7 @@ func claudeProfileArgs(mode string, account claudeSelection) ([]string, error) {
 	if (!boundDefault && !validClaudeID(account.ID)) || !validClaudeGuestID(account.GuestID) || len(account.Subject) != 64 {
 		return nil, errors.New("Claude 账号身份无效")
 	}
-	return []string{"env", "CAGE_CLAUDE_SUBJECT=" + account.Subject, "/usr/local/bin/cage-claude-account", mode, account.GuestID}, nil
+	return []string{"env", "ACCOUNT_SUBJECT=" + account.Subject, "/usr/local/libexec/claude-account", mode, account.GuestID}, nil
 }
 
 func sharedCLILauncher(launcher string) bool {

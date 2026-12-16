@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func intp(v int) *int { return &v }
@@ -20,6 +20,7 @@ func TestLinuxGuestSettingsRequireEffectiveTimezone(t *testing.T) {
 	cfg := cage.DefaultConfig()
 	cfg.Timezone = "Asia/Shanghai"
 	good := guestObservation{TZ: cfg.Timezone, SystemTimezone: cfg.Timezone, Lang: cfg.Locale, LCAll: cfg.Locale, LocaleValid: true,
+		LocaleExpected: cfg.Locale, LocaleGenerated: boolp(true), LocaleLoadable: boolp(true),
 		LocaltimeTarget: "/usr/share/zoneinfo/" + cfg.Timezone, UTCOffsetExpected: intp(28800), UTCOffsetActual: intp(28800), UTCOffsetSystem: intp(28800)}
 	if !guestSettingsMatch(good, cfg) {
 		t.Fatalf("matching observation rejected: %s", linuxGuestSettingsMismatch(good, cfg))
@@ -34,6 +35,12 @@ func TestLinuxGuestSettingsRequireEffectiveTimezone(t *testing.T) {
 		"system timezone":      func(v *guestObservation) { v.SystemTimezone = "" },
 		"locale invalid":       func(v *guestObservation) { v.LocaleValid = false },
 		"lang":                 func(v *guestObservation) { v.Lang = "C.UTF-8" },
+		"locale not generated": func(v *guestObservation) { v.LocaleGenerated = boolp(false) },
+		"locale list unread":   func(v *guestObservation) { v.LocaleGenerated = nil },
+		"locale not loadable":  func(v *guestObservation) { v.LocaleLoadable = boolp(false) },
+		"locale load unread":   func(v *guestObservation) { v.LocaleLoadable = nil },
+		"locale other target":  func(v *guestObservation) { v.LocaleExpected = "de_DE.UTF-8" },
+		"lang case changed":    func(v *guestObservation) { v.Lang = "en_us.UTF-8" },
 	}
 	for name, mutate := range cases {
 		v := good

@@ -1,5 +1,13 @@
 import { useLayoutEffect, useState } from "react";
 
+// A select's list can be mounted on document.body, outside its parent menu.
+export function inSelectPopup(root, target) {
+  const list = target.closest?.('[role="listbox"]');
+  if (!list?.id || !root) return false;
+  return Array.from(root.querySelectorAll('[role="combobox"][aria-controls]'))
+    .some(control => control.getAttribute("aria-controls") === list.id);
+}
+
 // Both desktop and mobile mount the list outside scroll/overflow containers.
 export function useSelectPopup(visible, control, list, count) {
   const [position, setPosition] = useState(null);

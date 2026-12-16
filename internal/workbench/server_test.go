@@ -3,7 +3,7 @@ package workbench
 import (
 	"context"
 	"encoding/json"
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/exitpolicy"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/exitpolicy"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 // settledTempDir is t.TempDir for directories that fixture processes or server
@@ -68,7 +68,7 @@ func testServer(t *testing.T) *Server {
 	account.setKey(make([]byte, 32))
 	s := &Server{account: account, profile: profile, configPath: path, origin: "http://localhost:17777", token: strings.Repeat("a", 64), session: strings.Repeat("b", 64), preferences: Preferences{Keyboard: "mac"}}
 	t.Cleanup(func() {
-		s.controlSession.close()
+		s.link().session.close()
 		account.lock()
 	})
 	return s

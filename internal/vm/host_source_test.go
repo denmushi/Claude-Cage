@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/hostimage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
 )
 
 func TestHostLinuxImageHasNoFallbackOrHostMounts(t *testing.T) {

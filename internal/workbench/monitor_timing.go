@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
 // Keep stage measurements in memory until the round ends so log writes do not
@@ -17,6 +17,8 @@ type monitorTiming struct {
 	gateRun             string
 	gateEpoch           uint64
 	stages              []string
+	// detail is space-separated key=value evidence with no free text.
+	detail string
 }
 
 func (s *Server) startMonitorTiming() *monitorTiming {
@@ -87,8 +89,12 @@ func (s *Server) recordMonitorTiming(kind string, timing *monitorTiming) {
 	suppressed := last.suppressed
 	s.monitorTimingLogs[kind] = monitorTimingLog{result: timing.result, gateRun: timing.gateRun, gateEpoch: timing.gateEpoch, recorded: finished}
 	s.monitorTimingMu.Unlock()
-	_ = diagnostics.New(s.profile).Record("info", "network-monitor", fmt.Sprintf(
+	message := fmt.Sprintf(
 		"monitor=%s started=%s duration_ms=%d result=%s verified_age_ms=%d lease_known=%t lease_remaining_start_ms=%d lease_remaining_end_ms=%d unrecorded_steady_rounds=%d %s",
 		kind, timing.started.UTC().Format(time.RFC3339Nano), duration.Milliseconds(),
-		timing.result, age, !timing.until.IsZero(), remainingStart, remainingEnd, suppressed, strings.Join(timing.stages, " ")))
+		timing.result, age, !timing.until.IsZero(), remainingStart, remainingEnd, suppressed, strings.Join(timing.stages, " "))
+	if timing.detail != "" {
+		message += " " + timing.detail
+	}
+	_ = diagnostics.New(s.profile).Record("info", "network-monitor", message)
 }

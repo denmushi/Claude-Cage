@@ -72,7 +72,7 @@ Claude Cage 在一個小型的 Debian 13 環境裡執行官方 Claude Code 和 C
 把這句話發給你的 agent（codex，dsh，workbuddy，反正不會是 claude code😁）
 
 ```markdown
-幫我拉取 https://github.com/Lee-xeo/Claude-Cage 的最新原始碼，打包安裝，將我匯出的上游節點設定 [檔案路徑] 匯入 Cage。若使用代理鏈，請依序設定中繼節點和出口節點。確認對外的公用 IP 為 [預期 IP]。全程盯著，有問題直接修復，必要時順手向專案提交 issue，幫助改善相容性。
+請依照 https://claude-cage.com/agent.md 幫我安裝並設定 Cage。先在本平台預設位置尋找已安裝的 Cage CLI，執行 `agent capabilities` 並核對回傳 JSON 中的 protocol 和 operations；沒有可用的 CLI 時，以官方 Release 安裝檔（校驗 SHA256SUMS）安裝或升級，再重新探測。從原始碼建置前先徵得我的同意。將我匯出的上游節點設定 [檔案路徑] 匯入 Cage。若使用代理鏈，請依序設定中繼節點和出口節點。確認對外的公用 IP 為 [預期 IP]。保留現有帳戶、專案和虛擬機資料。需要系統授權或想向專案提交 issue 時先問我；遇到問題時告訴我原因和建議的處理方式。
 ```
 
 Clash/Mihomo 或 sing-box 在本機監聽的位址（如 `127.0.0.1:7890`）不能作為上游節點。 [遷移現有代理鏈](docs/guide/network.md#把原客户端的代理链迁到-cage)
@@ -81,7 +81,7 @@ Clash/Mihomo 或 sing-box 在本機監聽的位址（如 `127.0.0.1:7890`）不�
 
 ## 下載與安裝
 
-Cage 支援 macOS、Windows 和 Linux：macOS 14+ 的 Apple Silicon Mac 與 Intel Mac、Windows 10 22H2 / 11 x64，以及 Debian 12 / Ubuntu 22.04 / 24.04 x86_64。Windows ARM64 和 Linux ARM64 尚不受支援。 [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md)。
+Cage 支援 macOS、Windows 和 Linux：macOS 14+ 的 Apple Silicon Mac 與 Intel Mac、Windows 10 22H2 / 11 x64，以及 Debian 12 / Ubuntu 22.04 / 24.04 x86_64。Ubuntu 24.04 ARM64 可依 Linux 指南從原始碼建置桌面套件。Windows ARM64 尚不受支援。 [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md)。
 
 1. 開啟[專案主頁](https://claude-cage.com/zh-TW/#download)，點選「下載應用程式」並選擇平台。
 2. macOS：開啟安裝包，將 **Cage** 拖入 **Applications（應用程式）**，再從“應用程式”啟動。Windows：[安裝說明](docs/windows.md#安装并开始工作) · Linux：[安裝說明](docs/linux.md#安装并开始工作)。
@@ -133,9 +133,9 @@ macOS 和已簽章 Windows 版本支援透過所選代理更新；Windows 未簽
 
 本專案仍在快速迭代中，歡迎加入交流群提意見，歡迎社群大佬一起維護
 
-| QQ 群 · 782087179 | 微信 |
+| QQ 群 · 273237690 | 微信 |
 | :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ 群 · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="微信" width="240" /></a> |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ 群 · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="微信" width="240" /></a> |
 
 [Telegram](https://t.me/claude_cage)
 

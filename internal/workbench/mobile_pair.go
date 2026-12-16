@@ -20,11 +20,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/keepawake"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
 	qrcode "github.com/skip2/go-qrcode"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/keepawake"
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
-	"github.com/sylvinus/agent-vm/internal/remotelink"
 )
 
 const maxPairedPhones = 8
@@ -70,16 +70,17 @@ func (slot *phoneSlot) peer() string {
 }
 
 type mobilePairing struct {
-	mu          sync.Mutex
-	desktop     phoneSurfaceState
-	pending     context.CancelFunc
-	slots       []*phoneSlot
-	status      string
-	closed      bool
-	powerCtx    context.Context
-	powerCancel context.CancelFunc
-	powerDone   <-chan struct{}
-	power       keepawake.State
+	mu           sync.Mutex
+	desktop      phoneSurfaceState
+	pending      context.CancelFunc
+	slots        []*phoneSlot
+	status       string
+	closed       bool
+	activityOnly bool
+	powerCtx     context.Context
+	powerCancel  context.CancelFunc
+	powerDone    <-chan struct{}
+	power        keepawake.State
 }
 
 func newPhoneID() string {
@@ -223,7 +224,7 @@ func (s *Server) restorePhone() error {
 
 func (s *Server) ensurePowerLocked() {
 	p := &s.phones
-	if p.closed || p.powerCtx != nil || len(p.slots) == 0 {
+	if p.activityOnly || p.closed || p.powerCtx != nil || len(p.slots) == 0 {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -381,15 +382,20 @@ func (s *Server) phoneStatus(w http.ResponseWriter, r *http.Request) {
 	if len(devices) > 0 {
 		firstDevice = devices[0].Device
 	}
+	mode := "always"
+	if p.activityOnly {
+		mode = "activity"
+	}
 	paired, status, power := len(p.slots) > 0, p.status, p.power
 	p.mu.Unlock()
 	reply := map[string]any{
-		"paired":      paired,
-		"status":      status,
-		"device":      firstDevice,
-		"devices":     devices,
-		"max_devices": maxPairedPhones,
-		"keep_awake":  power,
+		"paired":          paired,
+		"status":          status,
+		"device":          firstDevice,
+		"devices":         devices,
+		"max_devices":     maxPairedPhones,
+		"keep_awake":      power,
+		"keep_awake_mode": mode,
 	}
 	if _, access := s.account.accessStateFor(false, true); access == accountAccessDesktopOnly {
 		reply["mobile_access_blocked"] = true

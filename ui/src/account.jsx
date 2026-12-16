@@ -26,6 +26,7 @@ import { TokenUsagePanel } from "./token-usage.jsx";
 import { translate, useTranslation } from "./interface-language.mjs";
 import { localizeBackendMessage } from "./backend-message.mjs";
 import { LanguageSettings } from "./language-settings";
+import { createSessionBootstrapper } from "./workbench-dialog-state.mjs";
 
 const AccountContext = createContext(null);
 export const useAccount = () => useContext(AccountContext);
@@ -44,6 +45,7 @@ export function AccountProvider({ children }) {
   const [deviceNotice, setDeviceNotice] = useState("");
   const [recovery, setRecovery] = useState(null);
   const sequence = useRef(0);
+  const reconnectRef = useRef(null);
   const refresh = async () => {
     const current = ++sequence.current;
     try {
@@ -105,18 +107,16 @@ export function AccountProvider({ children }) {
       }
       if (live) timer = setTimeout(poll, document.hidden ? 10000 : 2500);
     };
-    const start = async () => {
-      try {
-        if (location.hash) {
-          await api("/session", { token: location.hash.slice(1) });
-          history.replaceState(null, "", location.pathname);
-        }
-        window.dispatchEvent(new Event("cage-session-ready"));
-        if (live) await poll();
-      } catch (e) {
-        if (live) setError(e.message);
-      }
-    };
+    const bootstrap = createSessionBootstrapper({
+      initialToken: location.hash.slice(1),
+      postSession: (token) => api("/session", { token }),
+      clearHash: () => history.replaceState(null, "", location.pathname),
+      onReady: () => window.dispatchEvent(new Event("cage-session-ready")),
+      startPolling: async () => { if (live) await poll(); },
+      refresh,
+      onError: (message) => { if (live) setError(message); },
+    });
+    reconnectRef.current = () => bootstrap().catch(() => {});
     const locked = () => {
       // A 423 can follow a controller restart or directory change. Do not
       // auto-unlock using the previous account's cached Keychain status.
@@ -126,17 +126,25 @@ export function AccountProvider({ children }) {
       );
       refresh().catch(() => {});
     };
-    start();
+    void bootstrap().catch(() => {});
     window.addEventListener("cage-account-locked", locked);
     return () => {
       live = false;
       sequence.current++;
       clearTimeout(timer);
+      reconnectRef.current = null;
       window.removeEventListener("cage-account-locked", locked);
     };
   }, []);
+  const reconnect = () => {
+    if (nativeAvailable()) {
+      void native("reconnect").catch(() => reconnectRef.current?.());
+      return;
+    }
+    void reconnectRef.current?.();
+  };
   return (
-    <AccountContext.Provider value={{ account, error, refresh, act, deviceSupport, deviceAction, deviceNotice, setDeviceNotice, recovery: recovery?.binding === account?.device_binding ? recovery : null, dismissRecovery: () => setRecovery(null), recheckDevices: () => setDeviceCheck(null) }}>
+    <AccountContext.Provider value={{ account, error, refresh, reconnect, act, deviceSupport, deviceAction, deviceNotice, setDeviceNotice, recovery: recovery?.binding === account?.device_binding ? recovery : null, dismissRecovery: () => setRecovery(null), recheckDevices: () => setDeviceCheck(null) }}>
       {children}
     </AccountContext.Provider>
   );
@@ -193,7 +201,7 @@ function PasswordField({
 
 export function AccountGate({ children }) {
   const tr = useTranslation();
-  const { account, error: connectionError, refresh, act, deviceSupport, deviceAction, setDeviceNotice, recovery } = useAccount();
+  const { account, error: connectionError, refresh, reconnect, act, deviceSupport, deviceAction, setDeviceNotice, recovery } = useAccount();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
@@ -392,7 +400,7 @@ export function AccountGate({ children }) {
             <p role="alert" className="account-error">
               {tr(connectionError)}
             </p>
-            <button onClick={() => refresh().catch(() => {})}>{tr("重新连接")}</button>
+            <button onClick={() => reconnect()}>{tr("重新连接")}</button>
           </>
         )}
         <p className="account-local-note">

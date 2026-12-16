@@ -15,9 +15,8 @@ import (
 	"al.essio.dev/pkg/shellescape"
 )
 
-func TestProjectRemovalRefreshesExternalSessions(t *testing.T) {
-	s, id, project := metadataFixture(t)
-	s.terminals.sessions = nil
+func startTestAgentRegistry(t *testing.T, s *Server) string {
+	t.Helper()
 	home, _ := filepath.EvalSymlinks(t.TempDir())
 	bin := filepath.Join(home, "bin")
 	if err := os.Mkdir(bin, 0700); err != nil {
@@ -31,6 +30,16 @@ func TestProjectRemovalRefreshesExternalSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	mobileTestSSH(t, s, home, []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin", "CLAUDE_CONFIG_DIR=" + filepath.Join(home, ".claude")})
+	if err := writePrivate(filepath.Join(home, "agents.json"), []any{}); err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
+func TestProjectRemovalRefreshesExternalSessions(t *testing.T) {
+	s, id, project := metadataFixture(t)
+	s.terminals.sessions = nil
+	home := startTestAgentRegistry(t, s)
 	record, err := s.mobileCLI.record(s.profile, id)
 	if err != nil {
 		t.Fatal(err)

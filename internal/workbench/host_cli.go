@@ -35,6 +35,11 @@ type hostCLIRequest struct {
 	Directory  string
 	TTY        bool
 	Cols, Rows uint16
+	TrueColor  bool `json:",omitempty"`
+	// CloseOnDisconnect ends this request's own interactive PTY when its host
+	// client goes away. Without it the session stays reconnectable from the
+	// workbench. Omitted when false so default requests are unchanged.
+	CloseOnDisconnect bool `json:",omitempty"`
 }
 
 type hostCLIEvent struct {
@@ -168,7 +173,7 @@ func (s *Server) hostCLIHistoryAccount(ctx context.Context, args []string, proje
 	value, resume := cliOption(args, "--resume", "-r")
 	_, cont := cliOption(args, "--continue", "-c")
 	if !resume && !cont {
-		return s.cliDefaultAccount(project)
+		return s.cliDefaultAccount(ctx, project)
 	}
 	s.claudeAccounts.mu.Lock()
 	list, err := s.loadClaudeAccounts()
@@ -176,14 +181,19 @@ func (s *Server) hostCLIHistoryAccount(ctx context.Context, args []string, proje
 	if err != nil {
 		return claudeSelection{}, err
 	}
-	if len(list.Accounts) == 0 {
-		return claudeSelection{}, nil
-	}
 	accounts := []string{"default"}
+	registered := 0
 	for _, a := range list.Accounts {
+		if a.browserDraft() {
+			continue
+		}
+		registered++
 		if a.guestID() != "default" {
 			accounts = append(accounts, a.guestID())
 		}
+	}
+	if registered == 0 {
+		return claudeSelection{}, nil
 	}
 	roots := map[string]string{cwd: project}
 	explicit := resume && value != ""
@@ -229,10 +239,10 @@ func (s *Server) hostCLIHistoryAccount(ctx context.Context, args []string, proje
 		}
 		return claudeSelection{}, errors.New("原会话的 Claude 账号不可用，请在工作台检查")
 	}
-	if resume && validCLIUUID(value) && len(list.Accounts) > 1 {
+	if resume && validCLIUUID(value) && registered > 1 {
 		return claudeSelection{}, errors.New("未能确认原会话的账号，请使用 cage account run 指定原账号")
 	}
-	return s.cliDefaultAccount(project)
+	return s.cliDefaultAccount(ctx, project)
 }
 
 type hostCLIProcess struct {
@@ -376,6 +386,9 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 		return nil, err
 	}
 	script := "exec " + shellescape.QuoteCommand(append(prefix, args...))
+	if in.TrueColor {
+		script = "COLORTERM=truecolor " + script
+	}
 	if cwd == "" {
 		script = "cd \"$HOME\" && " + script
 	} else {
@@ -414,8 +427,8 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 		if !hostCLISize(cols, rows) {
 			cols, rows = 100, 30
 		}
-		p.session, err = s.terminals.startReplacing(terminalRequest{hostInput: true}, p.cmd, project, "claude", account,
-			func() { s.releaseCLIProcess(use) }, func() (terminalPTY, error) { return startTerminal(p.cmd, cols, rows) })
+		p.session, err = s.terminals.startReplacing(terminalRequest{hostInput: true, dismissOnExit: s.autoDismissHostTerminals}, p.cmd, project, "claude", account,
+			func(*terminalSession) { s.releaseCLIProcess(use) }, func() (terminalPTY, error) { return startTerminal(p.cmd, cols, rows) })
 	} else {
 		p.cmd.Stdout = &hostCLIPipeOutput{conn: c}
 		p.cmd.Stderr = hostCLIOutput{c, 'e'}
@@ -442,6 +455,14 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 	return p, nil
 }
 
+// autoDismissHostTerminals is read when the process exits, so the current
+// preference applies to terminals that were already running.
+func (s *Server) autoDismissHostTerminals() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.preferences.AutoDismissHostTerminals
+}
+
 func hostCLISize(cols, rows uint16) bool { return cols > 1 && cols < 600 && rows > 1 && rows < 400 }
 
 func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIRequest) error {
@@ -452,7 +473,7 @@ func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIReque
 		return err
 	}
 	if p.session != nil {
-		return serveHostCLITerminal(ctx, c, p.session)
+		return serveHostCLITerminal(ctx, c, p.session, in.CloseOnDisconnect)
 	}
 	cmd, stdin, use := p.cmd, p.stdin, p.use
 	defer s.releaseCLIProcess(use)
@@ -517,19 +538,37 @@ func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIReque
 	return result
 }
 
-func serveHostCLITerminal(ctx context.Context, c *hostCLIConn, t *terminalSession) error {
+func serveHostCLITerminal(ctx context.Context, c *hostCLIConn, t *terminalSession, closeOnDisconnect bool) error {
 	defer func() { t.mu.Lock(); t.hostInput = false; t.mu.Unlock() }()
+	// keep marks a detach the server chose while the client was still there;
+	// its session stays available to the workbench as the error message says.
+	keep := false
+	if closeOnDisconnect {
+		// This client owns the PTY it started. Stopping it leaves the session
+		// listed with its output history, and touches no other terminal. After
+		// the guest has exited this is a no-op.
+		defer func() {
+			if !keep {
+				t.stopPTY()
+			}
+		}()
+	}
 	sub := t.subscribe()
 	defer sub.Close()
 	if err := c.event(hostCLIEvent{Type: "terminal"}); err != nil {
 		return err
 	}
 	if len(sub.History) > 0 {
-		if _, err := (hostCLIOutput{c, 'h'}).Write(sub.History); err != nil {
+		// hostCLIRun created this PTY for this connection. Bytes read before
+		// subscribe are the start of its live stream, including status reports.
+		if _, err := (hostCLIOutput{c, 'o'}).Write(sub.History); err != nil {
 			return err
 		}
 	}
 	inputClosed := make(chan struct{})
+	// Written before inputClosed closes: the PTY, not the client, stopped
+	// taking input. A client read error or its eof event leaves this false.
+	inputStalled := false
 	ctx, cancel := context.WithCancel(ctx)
 	defer func() {
 		cancel()
@@ -545,6 +584,7 @@ func serveHostCLITerminal(ctx context.Context, c *hostCLIConn, t *terminalSessio
 			}
 			if kind == websocket.BinaryMessage {
 				if err = t.enqueueInputWait(ctx, string(data), terminalInputWait); err != nil {
+					inputStalled = true
 					return
 				}
 			} else {
@@ -554,6 +594,7 @@ func serveHostCLITerminal(ctx context.Context, c *hostCLIConn, t *terminalSessio
 				}
 				if e.Type == "resize" && hostCLISize(e.Cols, e.Rows) {
 					if t.file.Resize(e.Cols, e.Rows) != nil {
+						inputStalled = true
 						return
 					}
 				}
@@ -568,6 +609,7 @@ func serveHostCLITerminal(ctx context.Context, c *hostCLIConn, t *terminalSessio
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-inputClosed:
+			keep = inputStalled
 			return nil
 		case data, ok := <-sub.Output:
 			if !ok {
@@ -575,6 +617,7 @@ func serveHostCLITerminal(ctx context.Context, c *hostCLIConn, t *terminalSessio
 				closed := t.closed
 				t.mu.Unlock()
 				if !closed {
+					keep = true
 					return errors.New("终端输出未能及时接收，可从工作台接回会话")
 				}
 				select {

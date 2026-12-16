@@ -278,12 +278,9 @@ func parseVLESSLink(line string) (map[string]any, error) {
 		p["tls"] = true
 	case "reality":
 		p["tls"] = true
-		if q.Get("pbk") == "" {
-			return nil, errors.New("VLESS Reality 分享链接缺少公钥")
+		if err := SetRealityOptions(p, q.Get("pbk"), q.Get("sid"), q[RealityMLKEMOption]); err != nil {
+			return nil, err
 		}
-		opts := map[string]any{"public-key": q.Get("pbk")}
-		setString(opts, "short-id", q.Get("sid"))
-		p["reality-opts"] = opts
 	default:
 		return nil, errors.New("VLESS 分享链接的安全层暂不支持；请改用 Clash/Mihomo YAML")
 	}
@@ -299,6 +296,27 @@ func parseVLESSLink(line string) (map[string]any, error) {
 		return nil, err
 	}
 	return p, nil
+}
+
+const RealityMLKEMOption = "support-x25519mlkem768"
+
+// SetRealityOptions keeps an explicit key-exchange choice from a link or
+// local profile. Absence leaves the decision to the core.
+func SetRealityOptions(p map[string]any, publicKey, shortID string, mlkem []string) error {
+	if publicKey == "" {
+		return errors.New("VLESS REALITY 节点缺少公钥")
+	}
+	opts := map[string]any{"public-key": publicKey}
+	setString(opts, "short-id", shortID)
+	if len(mlkem) > 0 {
+		enabled, ok := linkBool(mlkem[0])
+		if !ok || len(mlkem) != 1 || mlkem[0] == "" {
+			return errors.New("support-x25519mlkem768 只能填写一次，取值为 true、false、1 或 0")
+		}
+		opts[RealityMLKEMOption] = enabled
+	}
+	p["reality-opts"] = opts
+	return nil
 }
 
 var errVMessFormat = errors.New("VMess 分享链接不是 v2rayN 格式；请改用 Clash/Mihomo YAML")
@@ -374,7 +392,7 @@ var errShadowrocketParam = errors.New("Shadowrocket 分享链接含有暂不支�
 // may change how the node connects.
 var shadowrocketParams = map[string]bool{
 	"remarks": true, "obfs": true, "obfsParam": true, "path": true, "tls": true, "peer": true,
-	"allowInsecure": true, "alpn": true, "fp": true, "udp": true, "tfo": true, "mux": true, "xtls": true,
+	"allowInsecure": true, "alpn": true, "fp": true, "fingerprint": true, "udp": true, "tfo": true, "mux": true, "xtls": true,
 }
 
 // shadowrocketLink is the scheme://Base64(method:id@server:port)?params form
@@ -433,7 +451,7 @@ func parseShadowrocketLink(line, typ string, extra ...string) (*shadowrocketLink
 	return &shadowrocketLink{method: method, id: id, p: p, q: q}, true, nil
 }
 
-func shadowrocketBool(v string) (bool, bool) {
+func linkBool(v string) (bool, bool) {
 	switch strings.ToLower(v) {
 	case "", "0", "false":
 		return false, true
@@ -447,18 +465,41 @@ func shadowrocketBool(v string) (bool, bool) {
 // HTTP/1.1 header camouflage over TCP, which Cage maps only for VMess.
 func (l *shadowrocketLink) apply(allowHTTP bool) error {
 	flags := map[string]bool{}
-	for _, k := range []string{"tls", "allowInsecure", "udp", "tfo", "mux", "xtls"} {
-		v, ok := shadowrocketBool(l.q.Get(k))
+	for _, k := range []string{"tls", "allowInsecure", "udp", "tfo", "mux"} {
+		v, ok := linkBool(l.q.Get(k))
 		if !ok {
 			return errShadowrocketParam
 		}
 		flags[k] = v
 	}
-	// Shadowrocket's mux and XTLS modes have no exact Mihomo equivalent.
-	if flags["mux"] || flags["xtls"] {
+	// Shadowrocket's mux has no exact Mihomo equivalent.
+	if flags["mux"] {
 		return errShadowrocketParam
 	}
 	p, q := l.p, l.q
+	fp := strings.TrimSpace(q.Get("fp"))
+	if alias := strings.TrimSpace(q.Get("fingerprint")); alias != "" {
+		if fp != "" && fp != alias {
+			return errors.New("节点字段 fp/fingerprint 存在重复写法，请仅保留一种")
+		}
+		fp = alias
+	}
+	// xtls=2 is Shadowrocket's XTLS Vision; its other XTLS modes have no
+	// Mihomo equivalent. pbk and sid are accepted for VLESS alone.
+	switch q.Get("xtls") {
+	case "", "0", "false":
+	case "2":
+		if p["type"] != "vless" || !flags["tls"] {
+			return errShadowrocketParam
+		}
+		p["flow"] = "xtls-rprx-vision"
+	default:
+		return errShadowrocketParam
+	}
+	reality := q.Has("pbk") || q.Has("sid") || q.Has(RealityMLKEMOption)
+	if reality && !flags["tls"] {
+		return errShadowrocketParam
+	}
 	if flags["tls"] {
 		p["tls"] = true
 		setString(p, "servername", q.Get("peer"))
@@ -468,7 +509,12 @@ func (l *shadowrocketLink) apply(allowHTTP bool) error {
 		if alpn := commaList(q.Get("alpn")); len(alpn) > 0 {
 			p["alpn"] = alpn
 		}
-		setString(p, "client-fingerprint", q.Get("fp"))
+		setString(p, "client-fingerprint", fp)
+		if reality {
+			if err := SetRealityOptions(p, q.Get("pbk"), q.Get("sid"), q[RealityMLKEMOption]); err != nil {
+				return err
+			}
+		}
 	}
 	// udp is only validated: import turns UDP off for every node.
 	if flags["tfo"] {
@@ -507,7 +553,7 @@ func (l *shadowrocketLink) apply(allowHTTP bool) error {
 }
 
 func parseShadowrocketVLESS(line string) (map[string]any, error) {
-	l, ok, err := parseShadowrocketLink(line, "vless")
+	l, ok, err := parseShadowrocketLink(line, "vless", "pbk", "sid", RealityMLKEMOption)
 	if err != nil {
 		return nil, err
 	}

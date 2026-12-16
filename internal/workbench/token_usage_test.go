@@ -30,7 +30,7 @@ func TestTokenUsagePrivacyPersistenceAndControls(t *testing.T) {
 	s := testServer(t)
 	s.ready = true
 	calls := 0
-	s.tokenUsage.probe = func(ctx context.Context, cutoff float64, scan bool) (tokenUsageSnapshot, error) {
+	s.usage().probe = func(ctx context.Context, cutoff float64, scan bool) (tokenUsageSnapshot, error) {
 		calls++
 		if ctx.Err() != nil {
 			return tokenUsageSnapshot{}, ctx.Err()
@@ -49,7 +49,7 @@ func TestTokenUsagePrivacyPersistenceAndControls(t *testing.T) {
 	if refresh.Code != 200 || calls != 1 || !strings.Contains(refresh.Body.String(), `"cache_read_input_tokens":30`) {
 		t.Fatal(refresh.Code, refresh.Body)
 	}
-	state, err := s.loadTokenUsage()
+	state, err := s.usage().load()
 	if err != nil || state.Snapshot.Days[0].Write != 40 {
 		t.Fatal("snapshot not persisted", state, err)
 	}
@@ -68,7 +68,7 @@ func TestTokenUsagePrivacyPersistenceAndControls(t *testing.T) {
 	if clear.Code != 200 || calls != 2 {
 		t.Fatal(clear.Code, clear.Body)
 	}
-	state, _ = s.loadTokenUsage()
+	state, _ = s.usage().load()
 	if state.Enabled || state.Cutoff <= 0 || len(state.Snapshot.Days) != 0 {
 		t.Fatal("clear did not preserve disabled state and cutoff", state)
 	}
@@ -88,14 +88,14 @@ func TestTokenUsageFailureRetainsSnapshotAndClearCutoff(t *testing.T) {
 	if err := writePrivate(filepath.Join(s.profile, "token-usage.json"), before); err != nil {
 		t.Fatal(err)
 	}
-	s.tokenUsage.probe = func(context.Context, float64, bool) (tokenUsageSnapshot, error) {
+	s.usage().probe = func(context.Context, float64, bool) (tokenUsageSnapshot, error) {
 		return tokenUsageSnapshot{}, errors.New("private secret raw log")
 	}
 	response := request(s, "POST", "/api/token-usage", s.origin, `{"action":"refresh"}`, true)
 	if response.Code == 200 || strings.Contains(response.Body.String(), "private secret") {
 		t.Fatal("raw failure leaked", response.Body)
 	}
-	after, _ := s.loadTokenUsage()
+	after, _ := s.usage().load()
 	if len(after.Snapshot.Days) != 1 {
 		t.Fatal("failure lost snapshot")
 	}
@@ -103,7 +103,7 @@ func TestTokenUsageFailureRetainsSnapshotAndClearCutoff(t *testing.T) {
 	if response.Code == 200 {
 		t.Fatal("failed guest clear reported success")
 	}
-	after, _ = s.loadTokenUsage()
+	after, _ = s.usage().load()
 	if after.Cutoff <= 0 || len(after.Snapshot.Days) != 0 {
 		t.Fatal("failed clear lost durable cutoff")
 	}
@@ -116,7 +116,7 @@ func TestTokenUsageFailureRetainsSnapshotAndClearCutoff(t *testing.T) {
 func TestTokenUsageRejectsInvalidSnapshotAndFitsWindowsCommand(t *testing.T) {
 	s := testServer(t)
 	s.ready = true
-	s.tokenUsage.probe = func(context.Context, float64, bool) (tokenUsageSnapshot, error) {
+	s.usage().probe = func(context.Context, float64, bool) (tokenUsageSnapshot, error) {
 		return tokenUsageSnapshot{Version: 1, Days: []tokenUsageDay{{Date: "not-a-date", Source: "../secret", Input: -1}}}, nil
 	}
 	response := request(s, "POST", "/api/token-usage", s.origin, `{"action":"refresh"}`, true)

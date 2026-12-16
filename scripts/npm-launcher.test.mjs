@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { nativeCommand } from '../packaging/npm/launcher.mjs';
 import { installRelease as installDebianRelease } from '../packaging/npm/linux.mjs';
 
@@ -91,7 +91,7 @@ test('npm handles read-only commands and forwards private arguments only to nati
   const invoke = async (version, args) => {
     await writeFile(join(dir, 'requests'), '');
     await writeFile(join(dir, 'native-calls'), '');
-    const result = spawnSync(process.execPath, ['--import', preload, join(moduleDir, 'cage.mjs'), ...args], {
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, join(moduleDir, 'cage.mjs'), ...args], {
       cwd: dir, encoding: 'utf8', env: {
         ...process.env, HOME: join(dir, 'home'), USERPROFILE: join(dir, 'home'), TMPDIR: join(dir, 'temp'),
         TMP: join(dir, 'temp'), TEMP: join(dir, 'temp'), TEST_NATIVE_VERSION: version,
@@ -207,7 +207,9 @@ test('native handoff preserves arguments, cwd, binary stdin, stdout and exit sta
   const result = spawnSync(process.execPath, [runner, '-e', program, '--', ...args], { cwd: dir, input });
   assert.equal(result.status, 23);
   assert.deepEqual(result.stdout, input);
-  assert.deepEqual(JSON.parse(result.stderr.toString()), [await realpath(dir), ...args]);
+  const [nativeCwd, ...nativeArgs] = JSON.parse(result.stderr.toString());
+  assert.equal(await realpath(nativeCwd), await realpath(dir));
+  assert.deepEqual(nativeArgs, args);
 });
 
 test('npm tarball contains both aliases, all platform adapters and no installation lifecycle', async () => {

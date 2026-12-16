@@ -18,10 +18,10 @@ import (
 
 	"al.essio.dev/pkg/shellescape"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/usererror"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
 
 // Only distribution/tool origins are reachable through this temporary channel.
@@ -123,7 +123,7 @@ func (p *maintenanceProxy) close() {
 	p.transport.CloseIdleConnections()
 }
 func (p *maintenanceProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	expected := "Basic " + base64.StdEncoding.EncodeToString([]byte("cage-install:"+p.token))
+	expected := "Basic " + base64.StdEncoding.EncodeToString([]byte("install:"+p.token))
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Proxy-Authorization")), []byte(expected)) != 1 {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="Cage maintenance"`)
 		http.Error(w, "Maintenance authentication required", 407)
@@ -219,10 +219,8 @@ func maintenanceScript(script, token string, container bool) string {
 	return maintenanceScriptWithAPTScope(script, token, container, "")
 }
 
-// maintenanceScriptWithAPTScope scopes APT's sources.list.d during maintenance
-// so vendor repositories registered by other desktop-app plugins (whose origins
-// are not opened for this operation) do not cause 403 warnings or update
-// failures. The helper stays shell-local and is never exported to user apps.
+// Restrict APT to the sources needed by this operation. Keep the helper
+// shell-local so it is never exported to user apps.
 func maintenanceScriptWithAPTScope(script, token string, container bool, allowedAPTAppID string) string {
 	if container {
 		// Debian container images clean the default archive cache on apt update
@@ -238,8 +236,10 @@ printf '%s\n' 'Dir::Cache::archives "/var/cache/apt/install-archives";' >> "$CAG
 umask 077
 cage_maintenance_dir=$(mktemp -d)
 trap 'rm -rf "$cage_maintenance_dir"' EXIT
-export CAGE_INSTALL_PROXY='http://cage-install:%s@127.0.0.1:%d'
-export CAGE_APT_CONFIG="$cage_maintenance_dir/apt.conf"
+# Plain shell variables: the installers started below, the official ones
+# among them, inherit only the standard proxy variables.
+CAGE_INSTALL_PROXY='http://install:%s@127.0.0.1:%d'
+CAGE_APT_CONFIG="$cage_maintenance_dir/apt.conf"
 printf 'Acquire::http::Proxy "%%s";\nAcquire::https::Proxy "%%s";\nAcquire::Retries "1";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' "$CAGE_INSTALL_PROXY" "$CAGE_INSTALL_PROXY" > "$CAGE_APT_CONFIG"
 cage_apt_allowed_app_id=%s
 cage_refresh_apt_sources() {
@@ -248,7 +248,13 @@ cage_refresh_apt_sources() {
   local allowed="${cage_apt_allowed_app_id:-}"
   local filtered="$cage_maintenance_dir/sources.list.d"
   [ -d "$src_dir" ] || return 0
-  local exclude=""
+  # The managed Debian image has all base suites in debian.sources.
+  # User-installed repositories are unrelated to component maintenance.
+  # Leave nonstandard Debian layouts and app-owned repositories intact.
+  local exclude="" base_only=false
+  if [ -z "$allowed" ] && [ -s "$src_dir/debian.sources" ]; then
+    base_only=true
+  fi
   local entry base id vendor_excluded
   for entry in "$src_dir"/desktop-app-*.list; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
@@ -260,7 +266,7 @@ cage_refresh_apt_sources() {
     fi
     exclude="$exclude$base"$'\n'
   done
-  if [ -d "$apps_dir" ] && command -v python3 >/dev/null 2>&1; then
+  if ! "$base_only" && [ -d "$apps_dir" ] && command -v python3 >/dev/null 2>&1; then
     vendor_excluded=$(python3 -I - "$apps_dir" "$src_dir" "$allowed" <<'CAGE_APT_FILTER' 2>/dev/null || :
 import json, sys
 from pathlib import Path
@@ -284,31 +290,30 @@ CAGE_APT_FILTER
       exclude="$exclude$vendor_excluded"$'\n'
     fi
   fi
-  if [ -z "$exclude" ]; then
-    rm -rf "$filtered"
-    if [ -f "$CAGE_APT_CONFIG" ]; then
-      (
-        umask 077
-        grep -v '^Dir::Etc::sourceparts ' "$CAGE_APT_CONFIG" > "$CAGE_APT_CONFIG.new" || :
-        mv -f "$CAGE_APT_CONFIG.new" "$CAGE_APT_CONFIG"
-      )
-    fi
-    return 0
-  fi
   rm -rf "$filtered"
-  mkdir -m 0755 "$filtered"
-  for entry in "$src_dir"/*; do
-    [ -f "$entry" ] || continue
-    base=$(basename "$entry")
-    if grep -qxF -- "$base" <<<"$exclude"; then
-      continue
-    fi
-    ln -s "$entry" "$filtered/$base"
-  done
+  if "$base_only" || [ -n "$exclude" ]; then
+    mkdir -m 0755 "$filtered"
+    for entry in "$src_dir"/*; do
+      [ -f "$entry" ] || continue
+      base=${entry##*/}
+      if "$base_only" && [ "$base" != debian.sources ] && [ "$base" != "${1:-}" ]; then
+        continue
+      fi
+      if grep -qxF -- "$base" <<<"$exclude"; then
+        continue
+      fi
+      ln -s "$entry" "$filtered/$base"
+    done
+  fi
   (
     umask 077
-    grep -v '^Dir::Etc::sourceparts ' "$CAGE_APT_CONFIG" > "$CAGE_APT_CONFIG.new" || :
-    printf 'Dir::Etc::sourceparts "%%s";\n' "$filtered" >> "$CAGE_APT_CONFIG.new"
+    sed '/^Dir::Etc::sourceparts /d; /^Dir::Etc::sourcelist /d; /^APT::Get::List-Cleanup /d' "$CAGE_APT_CONFIG" > "$CAGE_APT_CONFIG.new"
+    if [ -d "$filtered" ]; then
+      printf 'Dir::Etc::sourceparts "%%s";\n' "$filtered" >> "$CAGE_APT_CONFIG.new"
+      # Preserve cached indexes for repositories outside this operation.
+      printf 'APT::Get::List-Cleanup "false";\n' >> "$CAGE_APT_CONFIG.new"
+      if "$base_only"; then printf 'Dir::Etc::sourcelist "-";\n' >> "$CAGE_APT_CONFIG.new"; fi
+    fi
     mv -f "$CAGE_APT_CONFIG.new" "$CAGE_APT_CONFIG"
   )
 }
@@ -321,6 +326,9 @@ umask 022
 )
 `, token, maintenancePort, shellescape.Quote(allowedAPTAppID), script)
 }
+
+const maintenanceBlockedCode = "package.source.blocked"
+const maintenanceBlockedReason = "安装代理已拦截未放行的下载源"
 
 func maintenanceProxyFailure(action string, cause error, blocked []string, unreviewedPlugin, log string) error {
 	if len(blocked) == 0 {
@@ -336,37 +344,42 @@ func maintenanceProxyFailure(action string, cause error, blocked []string, unrev
 		detail := fmt.Sprintf("安装代理已拒绝未放行的下载源（%s）。插件 %s 的当前版本或文件与本版 Cage 已审核内容不一致。请在插件市场更新或重新安装该插件，或升级 Cage 后重试。", hosts, unreviewedPlugin)
 		return usererror.New(action, reason, detail, cause)
 	}
-	reason := "安装代理已拦截未放行的下载源"
-	detail := fmt.Sprintf("安装代理已拒绝访问 %s（这是 Cage 的安装代理策略限制，而非上游网络故障）。请升级 Cage 或确认插件的官方下载源是否已变更。", hosts)
-	return usererror.New(action, reason, detail, cause)
+	detail := fmt.Sprintf("安装代理已拒绝访问 %s。请检查软件源或插件的下载地址是否变更。", hosts)
+	return usererror.Coded(maintenanceBlockedCode, action, maintenanceBlockedReason, detail, cause)
+}
+
+func guestDisplayScale(profile string) (string, error) {
+	var prefs Preferences
+	data, err := os.ReadFile(filepath.Join(profile, "workbench.json"))
+	if err == nil {
+		if err = json.Unmarshal(data, &prefs); err != nil {
+			return "", fmt.Errorf("读取工作台画质设置失败: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if prefs.BalancedDisplay {
+		return "1.5", nil
+	}
+	return "2", nil
 }
 
 // Read the workbench preference at service startup so CLI and desktop launches
 // use the same setting without modifying the network configuration.
 func StartGuestServices(ctx context.Context, configPath string, stdout, stderr io.Writer) error {
-	prefs := Preferences{BalancedDisplay: true}
-	data, err := os.ReadFile(filepath.Join(filepath.Dir(configPath), "workbench.json"))
-	if err == nil {
-		prefs.BalancedDisplay = false
-		if err = json.Unmarshal(data, &prefs); err != nil {
-			return fmt.Errorf("读取工作台画质设置失败: %w", err)
-		}
-	} else if !os.IsNotExist(err) {
+	scale, err := guestDisplayScale(filepath.Dir(configPath))
+	if err != nil {
 		return err
-	}
-	scale := "2"
-	if prefs.BalancedDisplay {
-		scale = "1.5"
 	}
 	themePrefix := ""
 	if v := resolvedGuestTheme(filepath.Dir(configPath)); v != "" {
-		themePrefix = "export " + cage.GuestThemeEnv + "=" + v + "\n"
+		themePrefix = "GUEST_THEME=" + v + "\n"
 	}
 	cfg, err := cage.Load(configPath)
 	if err != nil {
 		return err
 	}
-	return runMaintenanceScript(ctx, configPath, cfg, "export CAGE_DISPLAY_SCALE="+scale+"\n"+themePrefix+cfg.StartScript(), maintenanceOptions{}, stdout, stderr)
+	return runMaintenanceScript(ctx, configPath, cfg, "CAGE_DISPLAY_SCALE="+scale+"\n"+themePrefix+cfg.StartScript(), maintenanceOptions{}, stdout, stderr)
 }
 
 func RunMaintenanceScript(ctx context.Context, configPath, script string, stdout, stderr io.Writer) error {
@@ -424,7 +437,7 @@ func runMaintenanceScript(ctx context.Context, configPath string, cfg cage.Confi
 	defer stop()
 	s := &Server{profile: profile}
 	forward := fmt.Sprintf("127.0.0.1:%d:%s", maintenancePort, listener.Addr().String())
-	command := "sudo systemd-run --quiet --pipe --wait --collect --unit=cage-maintenance-operation --property=User=cage --property=RuntimeMaxSec=infinity --property=KillMode=control-group --setenv=HOME=/home/cage "
+	command := "sudo systemd-run --quiet --pipe --wait --collect --unit=maintenance-operation --property=User=cage --property=RuntimeMaxSec=infinity --property=KillMode=control-group --setenv=HOME=/home/cage "
 	command = cfg.GuestProfile.Linux(command) + "--working-directory=" + shellescape.Quote(guestPath(s.environmentDir())) + " /bin/bash -se"
 	cmd := s.sshCommandWithForwarding(ctx, "-o", "ExitOnForwardFailure=yes", "-R", forward, "-T", s.sshTarget(), "--", command)
 	cmd.Stdin = strings.NewReader(maintenanceScriptWithAPTScope(cage.DebianPrepareScript+"\n"+script, proxy.token, containerenv.Configured(profile), opts.allowedAPTAppID))
@@ -435,7 +448,7 @@ func runMaintenanceScript(ctx context.Context, configPath string, cfg cage.Confi
 		if ctx.Err() != nil {
 			cleanup, finish := context.WithTimeout(context.Background(), 5*time.Second)
 			defer finish()
-			_, _ = s.guest(cleanup, "sudo systemctl stop cage-maintenance-operation.service")
+			_, _ = s.guest(cleanup, "sudo systemctl stop maintenance-operation.service")
 			return ctx.Err()
 		}
 		diagnostics.Log("error", "maintenance", fmt.Sprintf("software installation error=%v", err))

@@ -72,7 +72,7 @@ Claude Cage는 터미널, 브라우저, 편집기, 공식 Claude Desktop과 플�
 이 요청을 AI 에이전트(codex, dsh, workbuddy — Claude Code는 아닐 수도 있음 😁) 에 보냅니다.
 
 ```markdown
-https://github.com/Lee-xeo/Claude-Cage의 최신 소스 코드를 받아 빌드하고 패키징해 설치해 줘. 내가 내보낸 노드 설정 파일 [파일 경로]를 Cage로 가져와 줘. 프록시 체인을 쓰면 중계 노드와 출구 노드를 순서대로 설정하고, 외부에 표시되는 공인 IP가 [예상 IP]와 일치하는지 확인해 줘. 전체 과정을 지켜보며 문제가 생기면 직접 수정하고, 필요하면 호환성 개선을 위해 프로젝트에 issue도 제출해 줘.
+https://claude-cage.com/agent.md 를 따라 Cage를 설치하고 설정해 줘. 먼저 이 플랫폼의 기본 위치에서 이미 설치된 Cage CLI를 찾아 `agent capabilities`를 실행하고, 반환된 JSON의 protocol과 operations를 확인해 줘. 쓸 수 있는 CLI가 없으면 공식 Release 설치 패키지(SHA256SUMS 검증)로 설치하거나 업그레이드한 뒤 다시 확인해 줘. 소스에서 빌드하기 전에는 먼저 내 동의를 받아 줘. 내가 내보낸 노드 설정 파일 [파일 경로]를 Cage로 가져와 줘. 프록시 체인을 쓰면 중계 노드와 출구 노드를 순서대로 설정하고, 외부에 표시되는 공인 IP가 [예상 IP]와 일치하는지 확인해 줘. 기존 계정, 프로젝트, 가상 머신 데이터는 그대로 보존해 줘. 시스템 권한이 필요하거나 프로젝트에 issue를 제출하려면 먼저 물어봐 줘. 문제가 생기면 원인과 권장 해결 방법을 알려 줘.
 ```
 
 Clash/Mihomo 또는 sing-box가 로컬에서 연결을 받는 주소(예: `127.0.0.1:7890`)는 업스트림 노드로 사용할 수 없습니다. [기존 프록시 체인 이전하기](docs/guide/network.md#把原客户端的代理链迁到-cage)
@@ -81,7 +81,7 @@ Clash/Mihomo 또는 sing-box가 로컬에서 연결을 받는 주소(예: `127.0
 
 ## 다운로드 및 설치
 
-Cage는 macOS, Windows, Linux를 지원합니다. 대상은 macOS 14+의 Apple Silicon Mac과 Intel Mac, Windows 10 22H2 / 11 x64, Debian 12 / Ubuntu 22.04 / 24.04 x86_64입니다. Windows ARM64, Linux ARM64는 아직 지원하지 않습니다. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
+Cage는 macOS, Windows, Linux를 지원합니다. 대상은 macOS 14+의 Apple Silicon Mac과 Intel Mac, Windows 10 22H2 / 11 x64, Debian 12 / Ubuntu 22.04 / 24.04 x86_64입니다. Ubuntu 24.04 ARM64에서는 Linux 가이드에 따라 소스에서 데스크톱 패키지를 빌드할 수 있습니다. Windows ARM64는 아직 지원하지 않습니다. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
 
 1. 앱 다운로드: [macOS / Windows / Linux](https://claude-cage.com/ko/#download).
 2. macOS: 설치 패키지를 열고 드래그하세요. **Cage** 으로 **응용**; 그런 다음 응용 프로그램에서 실행하십시오. Windows: [설치 안내](docs/windows.md#安装并开始工作) · Linux: [설치 안내](docs/linux.md#安装并开始工作).
@@ -133,9 +133,9 @@ macOS와 서명된 Windows 버전은 선택한 프록시를 통해 업데이트�
 
 이 프로젝트는 빠르게 발전하고 있습니다. 피드백을 공유하려면 커뮤니티 그룹에 가입하세요. 커뮤니티 관리자를 환영합니다.
 
-| QQ group · 782087179 | WeChat |
+| QQ group · 273237690 | WeChat |
 | :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
 
 [Telegram](https://t.me/claude_cage)
 

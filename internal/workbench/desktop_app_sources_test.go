@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 )
 
 func TestDesktopInstallHostsRequireReviewedPluginContents(t *testing.T) {
@@ -93,7 +93,7 @@ func TestDesktopMaintenanceProxyReportsBlockedDestinations(t *testing.T) {
 	}
 	for _, target := range []string{"persistent.oaistatic.com:443", "persistent.oaistatic.com:443", "storage.googleapis.com:443"} {
 		req := httptest.NewRequest(http.MethodConnect, target, nil)
-		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("cage-install:fixture")))
+		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("install:fixture")))
 		w := httptest.NewRecorder()
 		p.ServeHTTP(w, req)
 		if w.Code != http.StatusForbidden {
@@ -147,7 +147,7 @@ func TestDesktopMaintenanceProxyChecksOriginPerRequest(t *testing.T) {
 				return nil, errors.New("offline fixture")
 			}}
 			req := httptest.NewRequest(tc.method, tc.address, nil)
-			req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("cage-install:fixture")))
+			req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("install:fixture")))
 			w := httptest.NewRecorder()
 			p.ServeHTTP(w, req)
 			if dialed != tc.allow || (!dialed && w.Code != http.StatusForbidden) {

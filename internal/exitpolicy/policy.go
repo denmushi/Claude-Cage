@@ -23,6 +23,7 @@ type Location struct {
 	IP, CountryCode, Region, City string
 	Country, RegionCode, Timezone string
 	CheckedAt                     time.Time
+	Network                       *NetworkDetails
 }
 
 type State string
@@ -109,7 +110,18 @@ func (p Policy) Evaluate(ip string, location *Location) (State, string) {
 	if err := p.Validate(); err != nil {
 		return Unknown, err.Error()
 	}
-	if state, message := CheckExitCountry(ip, location); state != Passed {
+	state, message := CheckExitCountry(ip, location)
+	if state == Failed {
+		return state, message
+	}
+	// A different valid IPv4 already violates a bound static rule even if
+	// the country lookup is unavailable. A match still needs country evidence.
+	if p.Mode == "static" && p.IP != "" && p.IP != ip {
+		if address, err := netip.ParseAddr(ip); err == nil && address.Is4() && address.IsGlobalUnicast() && !address.IsPrivate() {
+			return Failed, "检测出口已偏离绑定的静态 IP"
+		}
+	}
+	if state != Passed {
 		return state, message
 	}
 	if p.NeedsBinding() {
@@ -119,9 +131,6 @@ func (p Policy) Evaluate(ip string, location *Location) (State, string) {
 		return Unknown, "尚未绑定出口规则，请在设置中确认检测到的 IP 或地区"
 	}
 	if p.Mode == "static" {
-		if p.IP != ip {
-			return Failed, "检测出口已偏离绑定的静态 IP"
-		}
 		return Passed, "检测出口与绑定的静态 IP 一致"
 	}
 	if p.Scope == "any" {

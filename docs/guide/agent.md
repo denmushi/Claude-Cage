@@ -8,9 +8,16 @@ keywords: Agent CLI JSON 自动化 配置 接口 安装 诊断 修复 capabiliti
 
 你可以把下面这段话交给自己的 Agent，让它根据你的目标准备 Cage。你只需提供自己的代理来源、选择工作环境，并在操作系统要求时完成授权。Cage 账户密码、Claude 登录、许可证确认和项目共享范围由你决定。
 
-> 请阅读 https://claude-cage.com/agent.md ，协助我安装、配置并验证 Cage。先检查本机安装和接口能力，再按实际状态操作；完成后告诉我环境是否就绪、网络是否通过检查，以及还需要我完成什么。保留所有现有账户、项目和虚拟机数据。
+> 请阅读 https://claude-cage.com/agent.md ，协助我安装、配置并验证 Cage。先在本平台默认位置查找已安装的 Cage CLI 并运行 `agent capabilities`；没有可用 CLI 时，再使用官方 Release 安装包，安装后重新探测。从源码构建前先征得我的同意。完成后告诉我环境是否就绪、网络是否通过检查，以及还需要我完成什么。保留所有现有账户、项目和虚拟机数据。
 
-本页是当前源码与开发构建的接口说明。公开 Release 可能尚未包含 `cage agent`。安装后必须先运行能力探测；遇到未知命令时，使用该版本的界面和发行说明，或安装用户授权的较新构建。不要仅凭版本字符串推断接口已存在。
+`cage agent` 在 v0.1.7 系列（自 v0.1.7-rc.1 起）引入；其中 Windows 官方安装包 0.2.5 已单独验证过，`cage agent capabilities` 会返回 `protocol: 1` 和 `status: completed`。本页按当前源码编写，所以较早的构建可能缺少后文提到的操作或字段。所装 CLI 的 `agent capabilities` 返回的 `protocol` 和 `data.operations` 在各平台和各版本上都是判断依据，不要只看版本字符串就推断某项接口存在或不存在。
+
+## 启动顺序
+
+1. **探测已有安装。** 按下表找到本平台的默认 CLI，Windows 以注册表记录的安装目录为准，然后运行 `agent capabilities`。满足以下条件时直接使用这个安装，不用重新下载或构建：stdout 是单个 JSON 对象，`status` 为 `completed`，`protocol` 是本页描述的版本（当前为 `1`），并且 `data.operations` 包含后续要用的操作。
+2. **必要时安装官方版本。** 找不到 CLI、命令未知、协议不符或缺少所需操作时，按[下载、校验与安装](#下载校验与安装)用下载助手获取官方 Release 安装包，核对 `SHA256SUMS` 和签名状态后，在用户授权的上下文中安装或升级。升级前先保存并停止任务，保留所有数据。
+3. **重新探测。** 安装后对实际安装路径再运行一次 `agent capabilities`。仍不满足时，向用户报告版本、路径和错误摘要，由用户决定下一步。
+4. **按需从源码构建。** 当用户要求从源码构建，或所需功能还没进入已发布版本且用户同意时，按[构建说明](https://github.com/Lee-xeo/Claude-Cage/blob/main/.github/CONTRIBUTING.md#工作台构建)操作。构建完成后同样先运行 `agent capabilities`。
 
 ## Agent 从哪里开始
 
@@ -19,7 +26,7 @@ keywords: Agent CLI JSON 自动化 配置 接口 安装 诊断 修复 capabiliti
 | 平台 | 默认 CLI 位置 | 调用示例 |
 | --- | --- | --- |
 | macOS | `/Applications/Cage.app/Contents/Resources/cage` | `"/Applications/Cage.app/Contents/Resources/cage" agent capabilities` |
-| Windows | 安装目录下的 `resources\cage.exe`。首次安装时存在本地固定盘 D: 则默认 `D:\Cage`，否则 `%LOCALAPPDATA%\Programs\Cage`；升级沿用原目录，以注册表记录为准 | `& (Join-Path (Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCage' InstallLocation) 'resources\cage.exe') agent capabilities` |
+| Windows | 安装目录下的 `resources\cage.exe`。首次安装时若固定盘 D: 的根目录可创建暂存目录，则默认 `D:\Cage`，否则 `%LOCALAPPDATA%\Programs\Cage`；升级沿用原目录，以注册表记录为准 | `& (Join-Path (Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCage' InstallLocation) 'resources\cage.exe') agent capabilities` |
 | Linux | `/usr/bin/claude-cage` | `claude-cage agent capabilities` |
 
 `agent capabilities` 输出本构建的协议版本、操作清单、输入字段和退出码，不启动后台或创建配置。首次配置与每次升级后都先读取一次。机器阅读入口为 `/agent.md`、`/llms.txt`、`/llms-full.txt`，使用 Cage 的外部 Agent 从本页开始。
@@ -69,11 +76,15 @@ cage agent call account.status
 cage agent host.inspect
 ```
 
+在 Linux x86_64 主机上，`host.inspect` 检查 QEMU、`/dev/kvm` 的读写权限，以及本机 Debian 环境 UEFI 启动所需的可读取 OVMF 固件，任一项缺失时 `hostCheckPassed` 为 `false`。[Linux 指南](https://github.com/Lee-xeo/Claude-Cage/blob/main/docs/linux.md#安装前准备)
+
+`cage agent doctor` 在安装环境之前也会复用同一探测，给出 `host_virtualization_*` 检查：`ok` 表示本机可以运行 Debian 环境；`blocked` 附带 `host.inspect` 的原因与处理方法（Cage 不会修改系统功能或启动设置）；`unknown` 表示当前上下文无法观测主机（如受限沙箱），不是不支持的结论；轻量客户端与容器运行时为 `not_applicable`。`--scope desktop|selected` 读取所选目标的快照，不以本机探测代替目标主机的检查。`host.inspect` 在无法观测主机时返回 `undetermined: true`。
+
 `init` 仅创建缺失的默认配置，已有有效配置会保留，损坏配置会报错。`cage agent service.start` 启动缺失的本机控制服务，复用同一构建的现有服务，遇到不匹配的构建会报错。此时虚拟机保持原来的状态，Agent 完成配置后可调用 `environment.start`。用户在主机终端运行 `cage start` 则会一并启动本机虚拟机，等待环境就绪。`doctor` 只读取当前状态。[主机终端命令](workbench.md#后台服务与运行环境)
 
 `service.start` 继承调用者进程所在的权限与沙箱上下文，无法脱离调用者沙箱运行；在受限的 Agent 沙箱中仅放开 Cage 配置目录的写入权限不足以调用系统虚拟化接口或运行虚拟机。若 Agent 运行在受限沙箱内，请在宿主普通环境中启动原生 Cage 桌面应用，让后台服务在沙箱外运行后再由 Agent 连接操作。`host.inspect` 是在当前 CLI 进程内执行的本地探测：在 macOS 受限沙箱中读取 `kern.hv_support` 可能返回权限错误（如 `Operation not permitted`），这只说明当前调用上下文无权检测，不代表主机缺乏虚拟化或已运行的原生桌面后台不可用；不要据此触发重建、重装或误判主机不兼容，应在普通终端运行 `sysctl kern.hv_support` 核对，或结合已运行原生后台的 `status`、`guest.options` 判断状态（`guest.options` 返回 `available: false` 也反映当前环境就绪状态，而非硬件虚拟化检测结果）。
 
-账户存在且已解锁时继续下一步。否则让用户在 Cage 中创建或解锁；用户选择通过 Agent 提供密码时，可用下面的私有输入格式调用 `account.create` 或 `account.unlock`。命令行参数不接受密码。账户创建只适用于真正空白的 profile。
+账户存在且已解锁时继续下一步。否则让用户在 Cage 中创建或解锁；用户选择通过 Agent 提供密码时，可用下面的私有输入格式调用 `account.create` 或 `account.unlock`。命令行参数不接受密码。账户创建只适用于真正空白的 profile。密码由用户保管：用户让 Agent 代为生成时，Agent 须在创建前把密码私下交给用户，并在配置结束前保留在访问受限的位置。退出 Cage 窗口等操作会锁定本机账户，之后的配置需要用同一密码调用 `account.unlock`。
 
 ```json
 {"username":"用户选择的名称","password":"用户提供的密码","confirm_password":"同一个密码"}
@@ -88,7 +99,7 @@ cage agent call account.unlock --input -
 
 ### 导入代理并确认出口
 
-先读 `proxy.status`。有 `blocked_reason` 的旧节点须迁移：导入真实中转与最终出口，显式调用 `proxy.route` 应用新链，并核对出口和检查结果。其他已保存的可用来源可以复用。首次导入支持含 `proxies` 或 `payload` 的 Clash/Mihomo 配置，以及受支持的 v2rayN 明文节点分享链接。Cage 的节点地址必须指向具体代理服务器。迁移步骤见[把原客户端的代理链迁到 Cage](network.md#把原客户端的代理链迁到-cage)。
+先读 `proxy.status`。有 `blocked_reason` 的旧节点须迁移：导入真实中转与最终出口，显式调用 `proxy.route` 应用新链，并核对出口和检查结果。节点带有 `relay_required: true` 时，出口已导入，需通过 `proxy.route` 在该节点前指定中转。其他已保存的可用来源可以复用。首次导入支持含 `proxies` 或 `payload` 的 Clash/Mihomo 配置，以及受支持的 v2rayN 明文节点分享链接。Cage 的节点地址必须指向具体代理服务器。迁移步骤见[把原客户端的代理链迁到 Cage](network.md#把原客户端的代理链迁到-cage)。
 
 ```json
 {"name":"我的代理","url":"https://用户自己的订阅地址","interval_hours":0,"host_download":true}
@@ -130,13 +141,19 @@ cage agent call proxy.select --input /private/path/selection.json --wait 2m
 cage agent call proxy.status
 ```
 
-`proxy.select` 只接受 `node_id`（可选 `port`）；请求体可以带与路径相同的 `"action":"select"`，其他取值会被拒绝。链式代理使用 `proxy.route`，输入 `{"node_ids":["入口ID","最终出口ID"]}`（固定单节点链）或 `{"hops":[{"relay":{"strategy":"fallback"|"url-test","source_id":"来源ID"|"node_ids":["中转1","中转2"]}},{"node_id":"最终出口ID"}]}`（支持非出口中转跳使用自动切换组；`node_ids` 与 `hops` 不可同传，最终出口必须为单个固定节点），顺序为入口到出口。只传一个节点时与 `proxy.select` 相同，保留该节点在订阅中自带的 `dialer-proxy` 中转。`proxy.status` 的 `route_hops` 会返回结构化路由、候选数量及当前实时生效的中转节点 `active_node_id`。`proxy.select` 总是把路由替换为所选的单个节点：已有链会被清除，所选节点即使原本在链中也可以。节点无效、配置验证或核心启动失败时保留原路由；路由保存后的网络检查仍可能失败，应以 `proxy.status` 返回的当前路由为准。要保留或重建多跳链，请重新调用 `proxy.route`。更新订阅使用 `proxy.refresh` 和已有来源 `id`；本地来源没有订阅链接，`proxy.refresh` 需同时提供新的 `content`，按节点名称保留节点 ID、选择和出口规则。`proxy.edit-node` 输入来源 `id`、`node_id`、`server`、`server_port`，只修改本地节点的地址与端口；`proxy.import` 每次创建来源，不能盲目重试。
+`cage agent call proxy.select` 只传 `node_id` 和可选的 `port`，命令名已指定操作。直接向 `POST /api/proxy/select` 发请求时，也可以带 `"action":"select"`，其他 `action` 值会被拒绝。链式代理使用 `proxy.route`，输入 `{"node_ids":["入口ID","最终出口ID"]}`（固定单节点链）或 `{"hops":[{"relay":{"strategy":"fallback"|"url-test","source_id":"来源ID"|"node_ids":["中转1","中转2"]}},{"node_id":"最终出口ID"}]}`（支持非出口中转跳使用自动切换组；`node_ids` 与 `hops` 不可同传，最终出口必须为单个固定节点），顺序为入口到出口。只传一个节点时与 `proxy.select` 相同，保留该节点在订阅中自带的 `dialer-proxy` 中转。`proxy.status` 的 `route_hops` 会返回结构化路由、候选数量及当前实时生效的中转节点 `active_node_id`。`proxy.select` 总是把路由替换为所选的单个节点：已有链会被清除，所选节点即使原本在链中也可以。节点无效、配置验证或核心启动失败时保留原路由；路由保存后的网络检查仍可能失败，应以 `proxy.status` 返回的当前路由为准。要保留或重建多跳链，请重新调用 `proxy.route`。更新订阅使用 `proxy.refresh` 和已有来源 `id`；本地来源没有订阅链接，`proxy.refresh` 需同时提供新的 `content`，按节点名称保留节点 ID、选择和出口规则。`proxy.import` 每次创建来源，不能盲目重试。
+
+`proxy.edit-node` 需要来源 `id` 和 `node_id`。修改地址时一起传入 `server` 和 `server_port`，仅限本地节点。对于 `proxy.status` 返回了 `reality_mlkem` 的本地或订阅节点，可以单独传入 `reality_mlkem`。值为 `source` 时跟随最新来源，`on` 强制开启 X25519-MLKEM768，`off` 强制关闭。省略该字段会保留当前选择。手动设置在同一来源的同名 VLESS REALITY 节点刷新后继续生效。
 
 仅切换节点或代理链（包括跨国家切换）会保留运行中的环境和终端。旧网络连接和检查授权会被撤销，完整检查通过后才恢复联网。首次启用内置代理、修改代理端口或环境设置仍可能需要重启环境。
 
 若操作提示“代理节点已保存，外网尚未恢复”，先用 `proxy.status` 确认当前节点，再运行 `network.check`。检查会同步已保存且允许热切换的代理配置，不需要重开 App 或手动结束后台进程。若明确提示环境设置变化需要重启，先保存终端中的工作，执行 `environment.stop`，完成后再执行 `environment.start --wait 8m`；只退出重开 App 或重启工作台服务不能代替停止并启动环境。
 
+导入或刷新完成后，查看作业的 `data.proxy_import`。其中 `imported` 和 `skipped` 分别是导入和跳过的节点数。跳过部分节点时，按 `source_id` 在 `proxy.status` 的 `sources` 中找到对应来源，读取 `skipped` 数组里的节点序号和原因。代理已应用但环境尚未启动时，`proxy_check_pending: true` 表示联网检查仍待完成。无需为此再次重启代理。
+
 `proxy.import` 成功表示节点格式和核心配置通过校验。应用节点后，用 `settings.get` 读取完整设置，再将设置对象作为 `settings.probe` 的输入，通过所选代理发起真实 HTTPS 请求，核对返回的出口 IP 和位置。报告时分别说明导入校验、实际连通性与出口验证结果；主机上其他代理客户端可用或核心进程正在运行，都不能代替实际出口验证。环境启动后，仍需按下文核对 `network.check` 和当前网络授权，确认终端与浏览器等路径通过检查。
+
+如果 `settings.probe` 已测得公网 IPv4，但位置服务全部失败，命令仍以错误退出。`error.measured_ip` 只证明本次连接测得的出口地址，不能证明位置符合要求或网络已放行。所有服务均限流时，`error.code` 为 `location_rate_limited`，请稍后重试。所有服务均在 TLS 握手时失败则为 `location_tls_failed`，请检查节点连通性。多种原因并存或其他查询错误使用 `location_unavailable`，可查看 `error.message` 中的各项结果。
 
 VLESS + TCP + REALITY 节点若在语法校验通过后报 `REALITY authentication failed`，先对照原客户端与服务端参数，再按[网络指南的 REALITY 排查步骤](network.md#vless-reality-握手失败)检查 `reality-opts.support-x25519mlkem768`。按节点要求只调整这一项，重新导入、应用并重复相同的 HTTPS 与出口验证；不要批量改写所有 REALITY 节点、关闭证书校验或绕过出口规则。节点地址、UUID、公钥、short-id 和原始日志仍应留在私有排查材料中。
 
@@ -151,7 +168,7 @@ cage agent call settings.get
 
 本机环境固定为 Debian 13。`guest.options` 返回可用系统和可续装的安装状态；下载量、磁盘和主机条件见[Debian 环境](guest-systems.md)。Cage 不复制主机账户和个人文件。已有环境应继续原安装。
 
-首次需要换存储位置时，在安装前用 `storage.set`，输入 `directory`、`previous`、`migrate`；后两项分别来自 `storage.get` 的 `directory` 和 `has_environment`。已有环境的迁移会停止任务并保留备份，应先保存工作。资源配置用 `resources.set` 的 `allocation` 对象；修改保存后再以 `{}` 调用应用资源，会重启环境。容器资源由服务器部署管理。
+首次需要换存储位置时，在安装前用 `storage.set`，输入 `directory`、`previous`、`migrate`；后两项分别来自 `storage.get` 的 `directory` 和 `has_environment`。如果返回 `missing: true`，确认原目录已经删除后，选择新的本地文件夹，并在 `storage.set` 中传入 `missing: true`。已有环境的迁移会停止任务并保留备份，应先保存工作。资源配置用 `resources.set` 的 `allocation` 对象；修改保存后再以 `{}` 调用应用资源，会重启环境。容器资源由服务器部署管理。
 
 只发送需要修改的设置，先预检再应用；browser_home_url 单独通过 browser.preferences.set 保存，环境设置分开提交；未指定字段会保留，包括出口规则对象中未指定的 IP、国家和城市基准。`null` 不用于清空字段。修改静态 IP 基准遇到实时出口采样超时或代理连接失败时，默认不会保存并明确提示“静态 IP 基准未保存”（作业 `recovery` 为 `static-ip-draft-available`）；若需离线保存待验证的非大陆静态 IP 基准，可显式传入 `save_static_draft: true`，后台仅保存草稿并保持外网关闭，实时出口、国家与隔离检查全部通过前不会放行外网。
 
@@ -210,6 +227,8 @@ cage agent job 012345abcdef --wait 30m
 
 `--wait` 为有限等待，范围为 0 到 24 小时；不指定时立即返回。等待或客户端断开不会自动取消作业。每个作业会通过 `initiator` 记录发起方（`agent`、`desktop` 或 `setup`）。后台只保留最近一个作业和被它替换的上一个作业，更早的记录会丢失，重启也可能失去记录。仍在运行的作业被停止或取消时，原作业返回 `job_canceled`，`canceled_by` 给出取消来源（`agent`、`desktop` 或 `setup`），`superseded_by` 给出替换它的作业 id，可据此查询停止作业的结果并决定是否重试。`job_not_found`、`outcome_unknown` 或连接中断后，先读 `status` 和相应配置，核对副作用；不要把其他任务成功当成原任务成功。`job_canceled` 单独表示取消，不能视为完成。
 
+账户锁定（例如用户退出了 Cage 窗口）不会取消已在运行的作业。锁定期间 `cage agent job ID`、`call status` 与 `call diagnostics.status` 仍可读取：作业保留 `id`、`kind`、`initiator`、`running`、`message`、`setup_progress` 与取消信息，并带 `account_locked: true`。`message` 显示进行中、已完成、已取消或操作失败；安装时的 `setup_progress` 返回阶段和可用的字节计数。失败作业提供通用 `error`，解锁后可查看具体原因、作业详情和日志。`status` 只返回 `account_locked`、`ready`、`vm_running`、`network_open`、`network_paused` 和当前 `job`。其他读取与所有修改仍返回 `account_locked`；解锁后再查询原作业获取完整结果。
+
 `call` 只接受能力清单 `operations` 中的名称；`capabilities`、`doctor`、`init`、`service.start`、`host.inspect`、`routes`、`diagnostics` 是顶层命令，直接以 `cage agent 命令` 运行，传给 `call` 会返回 `unknown_operation`，`next_action` 给出对应的顶层命令。命名 call 的输入必须是单个 JSON 对象，最大 12 MiB；request 支持原始二进制文件流。未知命令和字段会被拒绝。能力清单的 `input_schema` 描述允许字段；当前平台、系统状态和字段组合仍由后台验证。错误说明经过脱敏，正常业务结果保持接口原值。用户可以查看的密码、Cookie、配对码等，在同样的再次验证和权限检查通过后也可由 Agent 读取，应通过私有管道处理，避免默认记录或回显。
 
 ## 定位问题与恢复
@@ -225,12 +244,13 @@ cage agent job 012345abcdef --wait 30m
 | `controller_mismatch` | 使用与运行后台同一应用内的 CLI；更新需要保存并停止已有任务，Agent 不会自动接管。 |
 | `config_path_mismatch` | 同一目录的后台使用了另一个配置文件名；改用原后台的绝对配置路径，保留所有现有文件。 |
 | `account_missing` | 这份配置还没有账户：由用户在 Cage 创建，或通过私有输入调用 `account.create`；不要调用 `account.unlock`。 |
-| `account_locked` | 用户在 Cage 解锁，或通过私有输入调用 `account.unlock`。 |
+| `account_locked` | 用户在 Cage 解锁，或通过私有输入调用 `account.unlock`。在途作业继续用 `job` 和 `status` 跟踪。 |
 | `proxy_core_missing` | 随附代理核心缺失，`proxy.status` 的 `core_error` 说明期望位置；代理导入、选择和重启会直接返回 `state_conflict`。重新安装完整应用；源码构建在 macOS 和 Linux 运行 `make cage-core`，Windows 使用 `scripts/build-windows.ps1`。 |
 | `request_rejected`、`invalid_input` | 读取本构建能力与错误说明，修正字段或节点/来源 ID；不要重复原请求。 |
 | `state_conflict`、`service_busy` | 读取当前任务和系统状态；有在途任务时等待原任务完成。 |
 | `unsupported_operation` | 检查当前平台的能力，使用对应版本指南。 |
 | `job_failed` | 保留 `data.error` 与脱敏的任务日志，检查当前配置、来源可用性、空间与主机条件。 |
+| `package_manager_busy` | 客机中另一个 apt/dpkg 进程（如首次开机的自动更新）在限定等待后仍持有 APT 索引锁或 dpkg 锁，作业 `recovery` 为 `package-manager-busy`，`retryable: true`。等待几分钟后执行 `next_action`（通常是 `environment.start`）；不要删除锁文件或结束该进程。中断的安装、依赖损坏和权限错误仍报 `job_failed`，不可重试。 |
 | `outcome_unknown`、`job_not_found` | 读取实际副作用；代理导入、安装和迁移都不能盲目重新提交。 |
 | 外网未放行或检查失败 | 检查所选代理、链路、出口规则、时间和位置；保持失败时关闭外网。用户授权后可切换节点或重检，不自动改为直连或降低规则。 |
 | `user_action_required` | 使用同一原生桥继续；系统要求生物认证、管理员确认时，完成验证后查询原状态。 |

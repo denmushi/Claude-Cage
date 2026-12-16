@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 )
 
 func TestMoveOld(t *testing.T) {
@@ -14,8 +16,9 @@ func TestMoveOld(t *testing.T) {
 	l := newTestLima(t)
 	old := os.Getenv("LIMA_HOME")
 	off := false
-	proj := t.TempDir()
-	mounts := []Mount{{Location: proj, MountPoint: proj, Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin", Cache: &off, ReadonlyNames: []string{".git", ".hg"}}}}
+	// Spelled as agent-vm spells a share: C:/x on Windows, /c/x in the guest.
+	proj := paths.Host(t.TempDir())
+	mounts := []Mount{{Location: proj, MountPoint: paths.Guest(proj), Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin", Cache: &off, ReadonlyNames: []string{".git", ".hg"}}}}
 	rev := ReverseSSHFS
 	if err := l.Create(ctx, "agent-vm-p-12345678", "template:debian-13", Settings{CPUs: 1, Mounts: &mounts, MountType: &rev}, io.Discard); err != nil {
 		t.Fatal(err)

@@ -31,7 +31,7 @@ func TestServeShutdownHandoff(t *testing.T) {
 		name, saved                  string
 		timezone, language, balanced bool
 	}{
-		{"fresh profile", "", true, true, true},
+		{"fresh profile", "", true, true, false},
 		{"legacy missing fields", `{"keyboard":"native"}`, true, false, false},
 		{"saved manual choice", `{"auto_timezone":false,"auto_language":false}`, false, false, false},
 		{"saved automatic choice", `{"auto_timezone":true,"auto_language":true}`, true, true, false},

@@ -124,6 +124,14 @@ def measure_path(path: Path, root: Path):
     return total_bytes, total_files, True
 
 
+def _data_root(work_home: Path) -> Path:
+    current = work_home / ".local" / "share" / "workbench"
+    former = work_home / ".local" / "share" / "cage"
+    if not os.path.lexists(current) and former.is_dir() and not former.is_symlink():
+        return former
+    return current
+
+
 def target_paths(work_home: Path, browser_home: Path):
     return {
         "browser_profile": [
@@ -137,7 +145,7 @@ def target_paths(work_home: Path, browser_home: Path):
             (work_home, work_home / ".claude"),
             (work_home, work_home / ".claude.json"),
             (work_home, work_home / ".claude-accounts"),
-            (work_home, work_home / ".local" / "share" / "cage" / "claude-accounts"),
+            (work_home, _data_root(work_home) / "claude-accounts"),
             (work_home, work_home / ".cache" / "claude-cli-nodejs"),
             (work_home, work_home / ".cache" / "claude"),
         ],
@@ -299,8 +307,20 @@ class DeviceResetter:
         if not self.live_system:
             return
         services = [
-            "cage-claude-desktop",
+            "desktop-session",
             *self._list_account_desktop_services(),
+            "browser-session",
+            "browser-window-manager",
+            "browser-display",
+            "display-governor",
+            "browser-web-viewer.socket",
+            "browser-web-viewer",
+            "code-editor.socket",
+            "code-editor-forward",
+            "code-editor",
+            "audio-output.socket",
+            "audio-output",
+            "cage-claude-desktop",
             "cage-browser",
             "cage-window-manager",
             "cage-display",

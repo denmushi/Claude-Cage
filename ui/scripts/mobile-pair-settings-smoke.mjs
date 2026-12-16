@@ -31,15 +31,15 @@ const { browser, page, errors } = await createWorkbench({
 async function open() {
   await page.getByRole("button", { name: "设置", exact: true }).click();
   await page.getByRole("navigation", { name: "设置分组" }).getByRole("button", { name: "远程连接", exact: true }).click();
-  await page.getByRole("heading", { name: "手机已配对", exact: true }).waitFor();
+  await page.getByRole("heading", { name: /已配对设备/ }).waitFor();
 }
 async function confirmRemoval() {
-  await page.getByRole("button", { name: "移除配对手机", exact: true }).click();
+  await page.getByRole("button", { name: "移除", exact: true }).click();
   await page.getByRole("heading", { name: "移除配对手机？", exact: true }).waitFor();
 }
 try {
   await open();
-  await page.getByText("远程待机已请求主机保持运行，屏幕可正常熄灭。移除配对或结束后台服务后恢复原系统休眠策略。",{exact:true}).waitFor();
+  await page.getByText("已配对手机正在让主机保持唤醒，屏幕可正常熄灭。",{exact:true}).waitFor();
   power = {active:false,error:"测试：系统未允许防休眠"};
   await page.getByRole("alert").filter({hasText:"主机防休眠未生效：测试：系统未允许防休眠"}).waitFor();
   power = {active:true};

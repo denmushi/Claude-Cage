@@ -43,8 +43,8 @@ func TestGuestClientMountActivationAndRevocation(t *testing.T) {
 	if err != nil || cwd != path {
 		t.Fatalf("default terminal workspace = %q, %v", cwd, err)
 	}
-	if !strings.HasPrefix(terminalScript(cwd, "claude", "claude"), "cd "+path+" &&") ||
-		!strings.HasPrefix(managedClaudeTerminalScript(cwd, "claude", "default", "sub", false), "cd "+path+" &&") {
+	if !strings.HasPrefix(terminalScript(cwd, "claude", "claude", ""), "cd "+path+" &&") ||
+		!strings.HasPrefix(managedClaudeTerminalScript(cwd, "claude", "default", "sub", false, ""), "cd "+path+" &&") {
 		t.Fatal("CLI would launch outside the mounted workspace")
 	}
 	after, err := os.ReadFile(prefsFile)

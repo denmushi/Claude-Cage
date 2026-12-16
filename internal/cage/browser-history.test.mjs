@@ -3,8 +3,21 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BrowserHistory, PhoneHistoryStore, isHistoryURL, normalizeHistoryInput } from "./browser-history.mjs";
+import { BrowserHistory, PhoneHistoryStore, isHistoryURL, navigationEntry, normalizeHistoryInput } from "./browser-history.mjs";
 import { webAddress } from "./browser-phone-network.mjs";
+
+test("back stops on the first site but leaves page history and explicit blank pages intact", () => {
+  const blank = { url: "about:blank", transitionType: "auto_toplevel" };
+  const first = { url: "https://example.com/" };
+  const next = { url: "https://example.com/#step" };
+  const entries = [blank, first, next];
+  assert.equal(navigationEntry({ entries, currentIndex: 1 }, -1), undefined);
+  assert.equal(navigationEntry({ entries, currentIndex: 1 }, 1), next);
+  assert.equal(navigationEntry({ entries, currentIndex: 2 }, -1), first);
+  const explicit = { ...blank, transitionType: "typed" };
+  assert.equal(navigationEntry({ entries: [explicit, first], currentIndex: 1 }, -1), explicit);
+  assert.equal(navigationEntry({ entries: [first, blank, next], currentIndex: 2 }, -1), blank);
+});
 
 test("isHistoryURL keeps ordinary HTTP(S) URLs and excludes credentials or editor loopback", () => {
   assert.equal(isHistoryURL("https://www.youtube.com/watch?v=1"), true);

@@ -31,3 +31,26 @@ export function formatMarketAuthor(author, translateFn) {
   if (!name) return translateFn("作者未注明");
   return name;
 }
+
+export function formatDownloadCount(count, language = "") {
+  if (typeof count !== "number" || !Number.isFinite(count) || count <= 0) return "";
+  const whole = Math.floor(count);
+  if (whole <= 0) return "";
+  const locale = typeof language === "string" && language.trim() ? language.trim() : undefined;
+  try {
+    return new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }).format(whole);
+  } catch {
+    return whole < 1000 ? String(whole) : `${(whole / 1000).toFixed(1)}K`;
+  }
+}
+
+export function entryDownloadCount(name, inlineDownloads, marketStats) {
+  const asyncCount = marketStats && Object.hasOwn(marketStats, name) ? marketStats[name] : 0;
+  if (typeof asyncCount === "number" && Number.isFinite(asyncCount) && asyncCount > 0) {
+    return Math.floor(asyncCount);
+  }
+  if (typeof inlineDownloads === "number" && Number.isFinite(inlineDownloads) && inlineDownloads > 0) {
+    return Math.floor(inlineDownloads);
+  }
+  return 0;
+}

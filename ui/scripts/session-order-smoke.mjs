@@ -105,6 +105,14 @@ try {
   await drawer.getByRole("img",{name:"会话正在运行"}).waitFor();
   assert.equal(await drawer.locator(".session-select").first().getAttribute("aria-label"),sessions[1].title);
   await phoneContext.close();
+  // History rows use the same session rename as their pencil.
+  await saved.focus(); await saved.press("F2");
+  const sessionTitle = page.getByLabel("标签名称");
+  assert.equal(await sessionTitle.inputValue(), sessions[2].title);
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({state:"hidden"});
+  assert.equal(await saved.evaluate(node => node === document.activeElement),true,"Escape did not return focus to the history row");
+  assert.equal(opens,0,"F2 opened a conversation");
   const target = project.getByRole("button",{name:sessions[1].title,exact:true});
   await startDrag(saved, target);
   await target.locator("..").and(page.locator("[data-drop-position='before']")).waitFor();

@@ -100,6 +100,7 @@ func TestCoreSourceNodeDNSIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, _ = Load(profile)
+	prepareCoreSocket(t, profile)
 	raw, err := s.Runtime(profile)
 	if err != nil {
 		t.Fatal(err)
@@ -121,10 +122,6 @@ func TestCoreSourceNodeDNSIsolation(t *testing.T) {
 	if err = Write(config, raw); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.MkdirAll(filepath.Dir(Socket(profile)), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(Socket(profile))) })
 	core, err := CorePath()
 	if err != nil {
 		t.Fatal(err)
@@ -143,9 +140,10 @@ func TestCoreSourceNodeDNSIsolation(t *testing.T) {
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	// The core answers on its socket before it has applied the configuration:
+	// wait for the nodes, which arrive together with the main group.
 	for {
-		var version map[string]any
-		if err = API(ctx, profile, "GET", "/version", nil, &version); err == nil {
+		if err = API(ctx, profile, "GET", "/proxies/"+Group, nil, nil); err == nil {
 			break
 		}
 		select {

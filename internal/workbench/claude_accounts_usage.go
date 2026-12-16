@@ -26,11 +26,21 @@ type claudeUsageTarget struct {
 	id, guest, subject string
 }
 
+// A rate-limit handoff has its own debounce. Only a user click can bypass
+// the manual-only preference, even if the preference changed mid-batch.
+type claudeUsageTrigger uint8
+
+const (
+	usagePanelOpen claudeUsageTrigger = iota
+	usageHandoff
+	usageManual
+)
+
 // Only opening a visible account panel starts a batch. It uses one worker,
 // leaving one slot available for an explicit refresh. Reading panel snapshots
 // can keep an existing batch alive but never starts another one.
 func (s *Server) startClaudePanelUsage(list claudeAccountList) {
-	if s.usageAvailability() != nil {
+	if list.Scheduling.ManualUsageOnly || s.usageAvailability() != nil {
 		return
 	}
 	epoch, unlocked := s.account.access()
@@ -78,7 +88,7 @@ func (s *Server) startClaudePanelUsage(list claudeAccountList) {
 			if !visible || ctx.Err() != nil || s.usageAvailability() != nil {
 				return
 			}
-			if err := s.checkClaudeUsage(ctx, targets[i], true); !errors.Is(err, errClaudeUsageBusy) {
+			if err := s.checkClaudeUsage(ctx, targets[i], usagePanelOpen); !errors.Is(err, errClaudeUsageBusy) {
 				i++
 				continue
 			}
@@ -127,7 +137,7 @@ func (s *Server) refreshClaudeUsage(ctx context.Context, input claudeAccountInpu
 		if input.Identity == "" || current.subject() != input.Identity {
 			return errors.New("默认登录身份已经变化，请刷新账号面板")
 		}
-		return s.checkClaudeUsage(ctx, claudeUsageTarget{guest: "default", subject: input.Identity}, false)
+		return s.checkClaudeUsage(ctx, claudeUsageTarget{guest: "default", subject: input.Identity}, usageManual)
 	}
 	m := &s.claudeAccounts
 	m.mu.Lock()
@@ -158,10 +168,10 @@ func (s *Server) refreshClaudeUsage(ctx context.Context, input claudeAccountInpu
 			return errors.New("尚未检测到此账号的有效订阅登录")
 		}
 	}
-	return s.checkClaudeUsage(ctx, claudeUsageTarget{a.ID, a.guestID(), claudeIdentityHash(a.Email, a.Organization)}, false)
+	return s.checkClaudeUsage(ctx, claudeUsageTarget{a.ID, a.guestID(), claudeIdentityHash(a.Email, a.Organization)}, usageManual)
 }
 
-func (s *Server) checkClaudeUsage(parent context.Context, target claudeUsageTarget, automatic bool) error {
+func (s *Server) checkClaudeUsage(parent context.Context, target claudeUsageTarget, trigger claudeUsageTrigger) error {
 	if err := s.usageAvailability(); err != nil {
 		return err
 	}
@@ -193,7 +203,11 @@ func (s *Server) checkClaudeUsage(parent context.Context, target claudeUsageTarg
 		m.mu.Unlock()
 		return errors.New("账号来源或身份已变化，请刷新面板")
 	}
-	if automatic && !claudeUsageDue(owner.UsageCheckedAt) {
+	if trigger != usageManual && list.Scheduling.ManualUsageOnly {
+		m.mu.Unlock()
+		return nil
+	}
+	if trigger == usagePanelOpen && !claudeUsageDue(owner.UsageCheckedAt) {
 		m.mu.Unlock()
 		return nil
 	}

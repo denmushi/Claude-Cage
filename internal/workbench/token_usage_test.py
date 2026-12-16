@@ -116,6 +116,29 @@ class UsageTests(unittest.TestCase):
         database.symlink_to(outside)
         with self.assertRaises(ValueError): self.collect()
 
+    @unittest.skipUnless(os.name == "posix", "guest relocation runs on POSIX")
+    def test_recovered_transcript_counts_appends_without_counting_other_links(self):
+        share = self.home / ".local/share"
+        share.mkdir(parents=True)
+        self.accounts = share / "workbench/claude-accounts"
+        account = "a" * 24
+        relative = Path("claude-accounts", account, "config/projects/project/session.jsonl")
+        recovery = share / "workbench.recovered-fixture"
+        recovery.mkdir(mode=0o700)
+        backing = self.write([self.row("first")], recovery / "cage" / relative)
+        normal = share / "workbench" / relative
+        normal.parent.mkdir(parents=True)
+        normal.symlink_to(backing)
+        different = self.write([self.row("other")], backing.with_name("elsewhere.jsonl"))
+        normal.with_name("mismatched.jsonl").symlink_to(different)
+
+        self.assertEqual(self.collect()["days"][0]["requests"], 1)
+        with backing.open("a", encoding="utf-8") as writer:
+            writer.write(json.dumps(self.row("next")) + "\n")
+        result = self.collect()
+        self.assertEqual(result["days"][0]["requests"], 2)
+        self.assertEqual(self.collect()["days"], result["days"])
+
     def test_read_only_snapshot_and_local_calendar_boundary(self):
         if not hasattr(time,"tzset"):
             self.skipTest("runtime timezone override unavailable")

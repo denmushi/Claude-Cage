@@ -4,7 +4,8 @@ param(
     [string]$DependencyCache,
     [string]$OutputDirectory,
     [switch]$UseFingerprintCache,
-    [string]$MsysDirectory = $env:CAGE_MSYS2_ROOT
+    [string]$MsysDirectory = $env:CAGE_MSYS2_ROOT,
+    [switch]$TestPythonBootstrap
 )
 . (Join-Path $PSScriptRoot 'windows-common.ps1')
 if (-not $IsWindows) { throw 'Build the Windows QEMU runtime in an MSYS2 UCRT64 environment on Windows.' }
@@ -97,6 +98,10 @@ function Build-WindowsQemuRuntime {
         $wheels = Join-Path $DependencyCache 'qemu-python-wheels'
         foreach ($wheel in $dependencies.qemuPythonWheels) { [void](Get-VerifiedDependency $wheel $wheels) }
         Invoke-BuildTool $bash ($shell + @('configure', $stage, $archive, $keymapArchive, $patchDirectory, $wheels)) | Out-Host
+        if ($TestPythonBootstrap) {
+            Invoke-BuildTool (Join-Path $uclib 'python.exe') @('-I', (Join-Path $PSScriptRoot 'qemu-mkvenv-path.test.py'),
+                (Join-Path $stage 'source/python/scripts/mkvenv.py')) | Out-Host
+        }
         # Start native Ninja directly. Its child MSYS tools can initialize their
         # own runtime rather than inheriting Bash's MSYS process namespace.
         $env:TEMP = $env:TMP = $env:TMPDIR = Join-Path $stage 'tmp'

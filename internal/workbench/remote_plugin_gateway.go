@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/desktop"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
-	"github.com/sylvinus/agent-vm/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 )
 
 type remotePluginSessionServices struct {
@@ -25,12 +25,14 @@ type remotePluginSessionServices struct {
 	bridge         *clientPluginBridgeManager
 }
 
-func newRemotePluginSessionServices(session *remotehost.Session, hostName, profileDir string, ask func(context.Context, string, string) (desktop.Scope, bool)) *remotePluginSessionServices {
+func newRemotePluginSessionServices(session *remotehost.Session, hostName, profileDir string, ask func(context.Context, string, string) (desktop.Scope, bool), uiAsk func(context.Context, uiApprovalRequest) (desktop.Scope, bool)) *remotePluginSessionServices {
+	bridge := newClientPluginBridgeManager(session, hostName, profileDir, ask)
+	bridge.uiAsk = uiAsk
 	svc := &remotePluginSessionServices{
 		session:  session,
 		hostName: hostName,
 		syncer:   newClientPluginSyncRunner(session, filepath.Join(profileDir, "plugins")),
-		bridge:   newClientPluginBridgeManager(session, hostName, profileDir, ask),
+		bridge:   bridge,
 	}
 	if session.Manifest.Capabilities["remote_approvals"] {
 		ctx, cancel := context.WithCancel(session.Context)
@@ -39,7 +41,7 @@ func newRemotePluginSessionServices(session *remotehost.Session, hostName, profi
 		svc.approvalDone = done
 		go func() {
 			defer close(done)
-			runRemoteApprovalClient(ctx, session, hostName, ask)
+			runRemoteApprovalClientWithUI(ctx, session, hostName, ask, uiAsk)
 		}()
 	}
 	return svc
@@ -75,7 +77,8 @@ func (g *remoteGateway) ensureRemotePluginServices(session *remotehost.Session, 
 	}
 	old := g.pluginServices
 	ask := g.approvalAsk
-	svc := newRemotePluginSessionServices(session, hostName, profileDir, ask)
+	uiAsk := g.uiApprovalAsk
+	svc := newRemotePluginSessionServices(session, hostName, profileDir, ask, uiAsk)
 	g.pluginServices = svc
 	g.mu.Unlock()
 	if old != nil {

@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
 )
 
 func pairedHostRequest(s *Server, method, path, body string) *httptest.ResponseRecorder {

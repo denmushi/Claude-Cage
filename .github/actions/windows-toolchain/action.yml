@@ -77,7 +77,7 @@ runs:
       env:
         CAGE_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
       run: |
-        $runtime = ./scripts/build-qemu-windows.ps1 -UseFingerprintCache
+        $runtime = ./scripts/build-qemu-windows.ps1 -UseFingerprintCache -TestPythonBootstrap
         $manifest = Join-Path $runtime 'cage-build.json'
         $identity = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
         "fingerprint=$($identity.fingerprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8

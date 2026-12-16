@@ -4,14 +4,19 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
 
 const proxyFailure = `time="2026-11-14T10:20:30+08:00" level=warning msg="[TCP] dial CAGE (match Match/) 192.0.2.8:63839 --> api.github.com:443 error: static.example-provider.io:1337 connect error: dns resolve failed: context deadline exceeded"`
@@ -65,6 +70,19 @@ func TestRedactProxyAddresses(t *testing.T) {
 		{"Login browser open failed (stage=create-target): Browser command timed out: Target/createTarget", "Login browser open failed (stage=create-target): Browser command timed out: Target/createTarget"},
 		{"Login browser open failed (stage=navigate): Browser command timed out: Page/navigate at api.example.com", "Login browser open failed (stage=navigate): Browser command timed out: Page/navigate at [host]"},
 		{"2026-11-14T10:20:30+08:00 v0.1.7 HTTP 502 dns resolve failed: context deadline exceeded", "2026-11-14T10:20:30+08:00 v0.1.7 HTTP 502 dns resolve failed: context deadline exceeded"},
+		{"外网保持关闭。（代码 node.handshake.timeout）", "外网保持关闭。（代码 node.handshake.timeout）"},
+		{"node.handshake.timeout", "[host]"},
+		{"dial node.handshake.timeout:443", "dial [host]"},
+		{"（代码 node.example.com）", "（代码 [host]）"},
+		{"（代码 node.connect.com）", "（代码 [host]）"},
+		{"（代码 node.handshake.example）", "（代码 [host]）"},
+		{"（代码 node.handshake.timeout.example.com）", "（代码 [host]）"},
+		{"（代码 node.handshake.timeout:443）", "（代码 [host]）"},
+		{"（代码 NODE.HANDSHAKE.TIMEOUT）", "（代码 [host]）"},
+		{"（代码 environment.control.attach）", "（代码 [host]）"},
+		{"https://node.handshake.timeout/secret", "[url]"},
+		{"call settings.probe 外网保持关闭。（代码 node.handshake.timeout） static.example-provider.io:1337", "call settings.probe 外网保持关闭。（代码 node.handshake.timeout） [host]"},
+		{"（代码 node.handshake.timeout）api.example.com", "（代码 node.handshake.timeout）[host]"},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
 			got := Redact(tc.input)
@@ -75,6 +93,56 @@ func TestRedactProxyAddresses(t *testing.T) {
 				t.Fatal("repeated redaction changed the output")
 			}
 		})
+	}
+}
+
+// documentedDialFailureCodes reads the table under “节点连不上时提示里的代码”.
+// The redactor has to keep every code that guide tells a user to report.
+func documentedDialFailureCodes(t *testing.T) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "guide", "network.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	const heading = "### 节点连不上时提示里的代码"
+	start := strings.Index(text, heading)
+	if start < 0 {
+		t.Fatal("network guide is missing the dial-failure code section")
+	}
+	rest := text[start+len(heading):]
+	if next := strings.Index(rest, "\n### "); next >= 0 {
+		rest = rest[:next]
+	}
+	found := regexp.MustCompile("(?m)^\\| `(node\\.[a-z0-9.-]+)` \\|").FindAllStringSubmatch(rest, -1)
+	if len(found) != 21 {
+		t.Fatalf("docs/guide/network.md lists %d dial-failure codes, want 21", len(found))
+	}
+	codes := make([]string, len(found))
+	for i, match := range found {
+		codes[i] = match[1]
+	}
+	return codes
+}
+
+func TestDialFailureCodesRemainAfterRedaction(t *testing.T) {
+	for _, code := range documentedDialFailureCodes(t) {
+		t.Run(code, func(t *testing.T) {
+			err := usererror.Coded(code, "与代理节点握手", "已向 api.example.com 发出握手，但没有等到应答", "外网保持关闭。", errors.New("dial tcp api.example.com:443: i/o timeout"))
+			line := fmt.Sprintf("%v; cause=%v", err, errors.Unwrap(err))
+			got := Redact(line)
+			want := "与代理节点握手失败：已向 [host] 发出握手，但没有等到应答。外网保持关闭。（代码 " + code + "）; cause=dial tcp [host]: i/o timeout"
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+			if Redact(got) != got {
+				t.Fatal("repeated redaction changed the output")
+			}
+		})
+	}
+	mixed := RedactWithPublicNames("请调用 proxy.edit-node。（代码 node.connect.refused） dial secret.example", map[string]bool{"proxy.edit-node": true})
+	if mixed != "请调用 proxy.edit-node。（代码 node.connect.refused） dial [host]" {
+		t.Fatalf("got %q", mixed)
 	}
 }
 
@@ -140,6 +208,33 @@ func TestStreamConsumerKeepsStoredRecordsRedacted(t *testing.T) {
 	assertProxyFailureRedacted(t, events[0].Message)
 }
 
+func TestWindowsPathsOnOneLine(t *testing.T) {
+	for _, input := range []string{
+		`open C:\Users\First Name\one,logfile=D:\Users\Second Name\two: access is denied`,
+		`open C:\\Users\\First\\one -drive file=D:\\Users\\Second\\two E:/Private/Third/report: access is denied`,
+		`open [home path]:\Users\Second Name\two: access is denied`,
+		`open \Users\Second Name\two: access is denied`,
+		`open \\Users\\Second Name\\two: access is denied`,
+		`open C:\Users\O'Connor Name\disk: access is denied`,
+		`open [home path]'Connor Name\disk: access is denied`,
+		`open C:\Users\First Name\one: access is denied`,
+	} {
+		got := Redact(input)
+		if got != "open [home path]: access is denied" || Redact(got) != got {
+			t.Errorf("unexpected redaction: %q", got)
+		}
+	}
+}
+
+func TestQuotedHomePathsRetainErrors(t *testing.T) {
+	for _, path := range []string{`C:\Users\D'Angelo\disk`, `/Users/D'Angelo/disk`, `/home/a'b'c/disk`} {
+		got := Redact("open '" + path + "' failed: permission denied")
+		if got != "open '[home path]' failed: permission denied" || Redact(got) != got {
+			t.Errorf("unexpected redaction: %q", got)
+		}
+	}
+}
+
 func TestExportRedactsLegacyProxyMessages(t *testing.T) {
 	store := New(t.TempDir())
 	// A fixed clock keeps the legacy timestamp within the retention window and
@@ -156,17 +251,16 @@ func TestExportRedactsLegacyProxyMessages(t *testing.T) {
 	}
 	var legacy bytes.Buffer
 	for _, source := range []string{"proxy", "proxy-validation"} {
-		message := strings.Replace(proxyFailure, "192.0.2.8", "[ip]", 1)
+		message := strings.Replace(proxyFailure, "192.0.2.8", "[ip]", 1) + ` [home path]:\Users\PreviousUser\tmp`
+		message += "\n" + `old [home path]'PreviousUser\tmp`
 		if err := json.NewEncoder(&legacy).Encode(Event{Time: legacyTime, Level: "warn", Source: source, Message: message}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// Simulate a log retained from a version with incomplete redaction.
-	if err := os.WriteFile(filepath.Join(store.dir, "events.jsonl"), legacy.Bytes(), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeRecord(t, filepath.Join(store.dir, "events.jsonl"), legacy.Bytes())
 	var bundle bytes.Buffer
-	if err := store.Export(&bundle, "test", []byte(proxyFailure), "collected"); err != nil {
+	if err := store.Export(&bundle, "test", []byte(proxyFailure+"\n"+`file=\\Users\\PreviousUser\\disk`), "collected"); err != nil {
 		t.Fatal(err)
 	}
 	archive, err := zip.NewReader(bytes.NewReader(bundle.Bytes()), int64(bundle.Len()))
@@ -188,6 +282,9 @@ func TestExportRedactsLegacyProxyMessages(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertProxyFailureRedacted(t, string(data))
+		if bytes.Contains(data, []byte("PreviousUser")) {
+			t.Fatal("export included a partially masked legacy user path")
+		}
 		checked++
 	}
 	if checked != 2 {
@@ -207,8 +304,10 @@ func TestGuestRunnerRedactsProxyAddresses(t *testing.T) {
 	if err := os.WriteFile(script, []byte(GuestRunner()), 0600); err != nil {
 		t.Fatal(err)
 	}
-	input := setupHint + "\nLANG=C.UTF-8 LC_ALL=C.UTF-8.example\n" + proxyFailure + "\n[::ffff:192.0.2.8]:443 fe80::1%en0 0123456789abcdef01234567 token=private-token" +
-		"\nError: socket path `/Users/alice/deep folder/state/ssh.sock.1234` is too long: >= UNIX_PATH_MAX=104"
+	input := `file=C:\Users\First\disk,logfile=D:\Users\Second\log` + "\n" + setupHint + "\nLANG=C.UTF-8 LC_ALL=C.UTF-8.example\n" + proxyFailure + "\n[::ffff:192.0.2.8]:443 fe80::1%en0 0123456789abcdef01234567 token=private-token" +
+		"\nError: socket path `/Users/alice/deep folder/state/ssh.sock.1234` is too long: >= UNIX_PATH_MAX=104" +
+		"\n外网保持关闭。（代码 node.handshake.timeout） api.example.com\n（代码 node.example.com）"
+	input += "\n" + `file=\Users\O'Connor\disk` + "\n" + `old [home path]'Connor\disk`
 	cmd := exec.Command("uv", "run", "--no-project", "python", script, "/bin/sh", "-c", `printf '%s\n' "$1"`, "sh", input)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -217,6 +316,9 @@ func TestGuestRunnerRedactsProxyAddresses(t *testing.T) {
 		t.Fatalf("guest runner failed: %s: %v", stderr.String(), err)
 	}
 	assertProxyFailureRedacted(t, string(out))
+	if bytes.Contains(out, []byte("Connor")) {
+		t.Fatal("guest runner leaked a home path")
+	}
 	if want := Redact(input) + "\n"; string(out) != want {
 		t.Fatalf("host and guest redaction differ: got %q, want %q", out, want)
 	}

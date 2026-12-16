@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/guestprofile"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 func interfaceMonitorServer(t *testing.T) (*Server, *cage.EgressGate) {
@@ -438,7 +438,7 @@ func TestSettingsProbeRebindsActiveCoreOnlyWithoutBootstrapPreflight(t *testing.
 		restarts++
 		return os.WriteFile(filepath.Join(profile, "proxy", "config.yaml"), []byte("interface-name: wlp4s0\n"), 0600)
 	}
-	startPreflightProxy = func(context.Context, string, managedproxy.Store) (*managedproxy.PreflightProxy, error) {
+	startPreflightProxy = func(context.Context, string, managedproxy.Store, string) (*managedproxy.PreflightProxy, error) {
 		preflights++
 		return &managedproxy.PreflightProxy{Endpoint: preflightEndpoint}, nil
 	}
@@ -666,5 +666,92 @@ func TestEnsureProxyInterfaceRebindIsSharedAndDetachedFromRequest(t *testing.T) 
 	}
 	if err := s.ensureProxyInterfaceBeforeUse(context.Background()); err != nil || restarts.Load() != 1 {
 		t.Fatalf("rebound core restarted again: err=%v restarts=%d", err, restarts.Load())
+	}
+}
+
+func TestSettingsProbeHTTPReportsTimeoutWithoutClosingGrant(t *testing.T) {
+	s, gate := grantedToolUpdateServer(t)
+	s.setJobForTest(Job{})
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := gate.Status()
+	s.publishGate(before)
+	prevPhysical, prevProbe := physicalProxyInterface, probeEnvironmentLocation
+	t.Cleanup(func() { physicalProxyInterface, probeEnvironmentLocation = prevPhysical, prevProbe })
+	physicalProxyInterface = func(context.Context) (string, error) { return "en0", nil }
+	probeEnvironmentLocation = func(context.Context, cage.Config, Preferences) (Location, error) {
+		return Location{}, cage.ErrExitProbeTimeout
+	}
+	body, err := json.Marshal(settingsView(cfg, s.preferences))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(s, "POST", "/api/settings/probe", s.origin, string(body), true)
+	after := gate.Status()
+	if w.Code != 400 || !strings.Contains(w.Body.String(), transientExitProbeMessage) || after.Epoch != before.Epoch || !after.Until.Equal(before.Until) {
+		t.Fatalf("probe response %d %s, gate %s -> %s", w.Code, w.Body.String(), before.Mode, after.Mode)
+	}
+}
+
+// A successful process start is not a successful recovery. Exercise the path
+// through applyProxy and its subsequent, failing safety check (#1612).
+func TestInterfaceRecoveryBacksOffAfterCoreStartAndStops(t *testing.T) {
+	s, gate := interfaceMonitorServer(t)
+	physical, validate, start, stop := physicalProxyInterface, validateProxyCore, startProxyCore, stopProxyCore
+	t.Cleanup(func() {
+		physicalProxyInterface, validateProxyCore, startProxyCore, stopProxyCore = physical, validate, start, stop
+	})
+	nic := "en7"
+	physicalProxyInterface = func(context.Context) (string, error) { return nic, nil }
+	validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	stopProxyCore = func(string) error { return nil }
+	starts := 0
+	startProxyCore = func(context.Context, string, managedproxy.Store) error {
+		starts++
+		s.mu.Lock()
+		s.storageRecoveryError = "test: runtime unavailable"
+		s.mu.Unlock()
+		return nil
+	}
+	attempt := func() Job {
+		t.Helper()
+		s.op.Lock()
+		s.mu.Lock()
+		s.storageRecoveryError = ""
+		s.mu.Unlock()
+		s.applyProxyInterfaceObservation(s.observeProxyInterface(t.Context()))
+		s.op.Unlock()
+		job := awaitJobIdle(t, &s.jobs)
+		s.op.Lock()
+		s.op.Unlock()
+		return job
+	}
+	var last Job
+	for i, seconds := range []int{15, 30, 60, 120, 0} {
+		before := time.Now()
+		job := attempt()
+		if job.ID == last.ID || job.Error == "" || starts != i+1 || gate.Status().Mode != cage.GateClosed {
+			t.Fatalf("attempt %d: starts=%d job=%+v", i+1, starts, job)
+		}
+		last = job
+		s.mu.Lock()
+		retry, monitor := s.proxyNetworkRetry, s.safety.monitorError
+		s.proxyNetworkRetry = time.Time{} // simulate expiry without sleeping
+		s.mu.Unlock()
+		if seconds > 0 && retry.Before(before.Add(time.Duration(seconds)*time.Second)) {
+			t.Fatalf("attempt %d retried after %s, expected %ds", i+1, retry.Sub(before), seconds)
+		}
+		if seconds == 0 && (!retry.IsZero() || !strings.Contains(monitor, "自动重试已停止")) {
+			t.Fatalf("stop not visible: %s, retry %v", monitor, retry)
+		}
+	}
+	if job := attempt(); job.ID != last.ID || starts != 5 {
+		t.Fatalf("retry cap ineffective: %d starts", starts)
+	}
+	nic = "en9"
+	if job := attempt(); job.ID == last.ID || starts != 6 {
+		t.Fatal("new interface did not retry")
 	}
 }

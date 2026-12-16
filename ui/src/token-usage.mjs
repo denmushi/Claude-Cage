@@ -77,11 +77,27 @@ export function usageSeries(calendar, days, metric, mode, today) {
   }
   return buckets;
 }
-export function compactTokens(value) {
-  return new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 }).format(value);
+export function compactTokens(value, locale = "zh-CN") {
+  return new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }).format(value);
 }
 export function heatLevel(value, max) {
   if (value === null) return -1;
   if (value === 0) return 0;
   return Math.min(4, Math.max(1, Math.ceil(value / Math.max(1,max) * 4)));
+}
+export function heatmapTooltipPosition({ anchor, container, tooltip, viewport, scale = 1, gap = 8, margin = 8 }) {
+  const safeScale = scale > 0 ? scale : 1;
+  const centerX = (anchor.left - container.left + anchor.width / 2) / safeScale;
+  const minLeft = Math.max(0, (margin - container.left) / safeScale);
+  const maxContainerLeft = Math.max(0, container.width / safeScale - tooltip.width);
+  const maxViewportLeft = (viewport.width - margin - container.left) / safeScale - tooltip.width;
+  const maxLeft = Math.max(minLeft, Math.min(maxContainerLeft, maxViewportLeft));
+  const left = Math.max(minLeft, Math.min(maxLeft, centerX - tooltip.width / 2));
+  const arrowLeft = Math.max(10, Math.min(tooltip.width - 10, centerX - left));
+  const spaceAbove = anchor.top - margin;
+  const placement = spaceAbove >= (tooltip.height + gap) * safeScale ? "top" : "bottom";
+  const top = placement === "top"
+    ? (anchor.top - container.top) / safeScale - tooltip.height - gap
+    : (anchor.bottom - container.top) / safeScale + gap;
+  return { left, top, arrowLeft, placement };
 }

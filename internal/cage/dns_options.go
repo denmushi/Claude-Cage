@@ -11,7 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 // DNSOptionsFile sits beside the configuration. A separate file keeps the main
@@ -26,7 +27,8 @@ const PublicDNSFallback = "https://8.8.8.8/dns-query"
 
 // DefaultBootstrapDNS resolves proxy server names on the host network. The
 // entries are IP literals because nothing can resolve a DoH name first.
-var DefaultBootstrapDNS = []string{"https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query"}
+// Host downloads use this same list.
+var DefaultBootstrapDNS = managedproxy.BootstrapDNSURLs()
 
 const maxDNSEndpoints = 4
 

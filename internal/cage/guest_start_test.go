@@ -8,7 +8,45 @@ import (
 	"testing"
 )
 
+func TestGuestSetupInstallsDisplayGovernorInEmptyPrefix(t *testing.T) {
+	skipGuestScriptOnWindows(t)
+	const dir = "/usr/local/libexec"
+	const mkdir = "sudo install -d -m 0755 " + dir + "\n"
+	const write = "sudo tee " + dir + "/display-governor >/dev/null <<'CAGE_DISPLAY_GOVERNOR'\n"
+	const chmod = "sudo chmod 0755 " + dir + "/display-governor\n"
+	setup := DefaultConfig().SetupScript()
+	before, rest, found := strings.Cut(setup, write)
+	if !found {
+		t.Fatal("the first install script does not write the display governor")
+	}
+	body, _, found := strings.Cut(rest, chmod)
+	if !found {
+		t.Fatal("the first install script does not set the display governor permissions")
+	}
+	// Run the display governor installation from SetupScript with an empty prefix.
+	commands := "sudo() { \"$@\"; }\n"
+	if strings.Contains(before, mkdir) {
+		commands += strings.ReplaceAll(mkdir, dir, `"$TEST_LIBEXEC"`)
+	}
+	commands += strings.ReplaceAll(write, dir+"/display-governor", `"$TEST_LIBEXEC/display-governor"`)
+	commands += body + strings.ReplaceAll(chmod, dir+"/display-governor", `"$TEST_LIBEXEC/display-governor"`)
+	libexec := filepath.Join(t.TempDir(), "libexec")
+	cmd := exec.Command("bash", "-e", "-c", commands)
+	cmd.Env = append(os.Environ(), "TEST_LIBEXEC="+libexec)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("install display governor: %v\n%s", err, out)
+	}
+	path := filepath.Join(libexec, "display-governor")
+	if data, err := os.ReadFile(path); err != nil || string(data) != displayGovernor+"\n" {
+		t.Fatal("the display governor was not installed byte for byte", err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0755 {
+		t.Fatal("the display governor was not executable", err)
+	}
+}
+
 func TestGuestStartMissingToolRecovery(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, tool := range []string{"chromium", "Xtigervnc", "openbox"} {
 		t.Run(tool, func(t *testing.T) {
 			chromium := filepath.Join(t.TempDir(), "chromium")

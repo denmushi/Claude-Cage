@@ -48,7 +48,7 @@ try {
   await accountMenu().press('Enter');
   await page.screenshot({path:output+'menu.png'});
   await page.keyboard.press('Enter');
-  await page.getByRole('heading',{name:'账户',exact:true}).waitFor();
+  await page.getByRole('heading',{name:'登录与解锁',exact:true}).waitFor();
   const groups = page.getByRole('navigation',{name:'设置分组'});
   await groups.getByRole('button',{name:'通用',exact:true}).click();
   await page.getByRole('heading',{name:'键盘习惯',exact:true}).waitFor();
@@ -79,7 +79,6 @@ try {
   await page.getByRole('button',{name:'修改密码',exact:true}).click();
   const passwordDialog=page.getByRole('dialog',{name:'修改密码',exact:true});
   assert.equal(await passwordDialog.evaluate(el=>el.contains(document.activeElement)),true);
-  await page.keyboard.press('Tab');
   assert.equal(await page.getByLabel('当前密码',{exact:true}).evaluate(el=>el===document.activeElement),true);
   await page.keyboard.press('Escape');
   await passwordDialog.waitFor({state:'hidden'});

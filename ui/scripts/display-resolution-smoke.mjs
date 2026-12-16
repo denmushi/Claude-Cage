@@ -103,6 +103,19 @@ try {
   display.pauseFrames(false);
   await page.getByRole("button", { name: "收起侧栏", exact: true }).click();
   await matched();
+  // #1263: the guest's upper-left menu must receive pointer input when the
+  // Cage sidebar is collapsed. Exercise the actual canvas at Retina density.
+  const menuPoint = { x: 20, y: 20 };
+  assert.ok(await canvas.evaluate((el, point) => {
+    const box = el.getBoundingClientRect();
+    return document.elementFromPoint(box.x + point.x, box.y + point.y) === el;
+  }, menuPoint), "Cage chrome intercepts the guest menu");
+  await canvas.click({ position: menuPoint });
+  const deadline = Date.now() + 3000;
+  while (!display.stats.lastLeftPress && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+  const press = display.stats.lastLeftPress;
+  assert.ok(press && Math.abs(press.x - 40) <= 2 && Math.abs(press.y - 40) <= 2,
+    "upper-left click must reach the remote display at its Retina coordinates");
   const connections = display.stats.connections;
   failResize = true;
   await page.getByRole("button", { name: "展开侧栏", exact: true }).click();

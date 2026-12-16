@@ -9,11 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 const (
@@ -61,7 +62,7 @@ func (s *Store) withLock(fn func() error) error {
 		return err
 	}
 	path := filepath.Join(s.dir, ".lock")
-	f, err := privateFile(path, os.O_CREATE|os.O_RDWR)
+	f, err := openLogLock(path)
 	if err != nil {
 		return err
 	}
@@ -225,8 +226,14 @@ func (s *Store) EventsSince(since time.Time, source string) ([]Event, error) {
 			return err
 		}
 		for _, info := range files {
-			if info.ModTime().Before(since) {
-				continue
+			// A newly written file's mtime can lag its record timestamps
+			// by a kernel clock tick. Only our rotation timestamp provides
+			// an upper bound; the active file is filtered record by record.
+			name := strings.TrimPrefix(info.Name(), "events-")
+			if stamp, _, ok := strings.Cut(name, "-"); ok {
+				if rotation, err := strconv.ParseInt(stamp, 10, 64); err == nil && time.Unix(0, rotation).Before(since) {
+					continue
+				}
 			}
 			f, err := privateFile(filepath.Join(s.dir, info.Name()), os.O_RDONLY)
 			if err != nil {

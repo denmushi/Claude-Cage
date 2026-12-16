@@ -111,9 +111,14 @@ class ContentChoiceTests(unittest.TestCase):
     def test_a_rich_text_copy_with_a_rendered_picture_is_text(self):
         self.assertTrue(clipboard.copies_rich_text(['TARGETS', 'text/rtf', 'UTF8_STRING', 'image/png']))
         self.assertTrue(clipboard.copies_rich_text(['application/rtf', 'text/plain;charset=utf-8', 'image/bmp']))
+        self.assertTrue(clipboard.copies_rich_text(['TARGETS', 'text/csv', 'UTF8_STRING', 'image/png']))
+        self.assertTrue(clipboard.copies_rich_text(['TARGETS', 'text/tab-separated-values', 'UTF8_STRING', 'image/png']))
+        self.assertTrue(clipboard.copies_rich_text(['TARGETS', 'application/x-libreoffice-tsvc', 'UTF8_STRING', 'image/png']))
+        self.assertTrue(clipboard.copies_rich_text(['TARGETS', 'application/vnd.oasis.opendocument.spreadsheet', 'UTF8_STRING', 'image/png']))
 
     def test_pictures_and_web_images_remain_pictures(self):
         self.assertFalse(clipboard.copies_rich_text(['TARGETS', 'image/png', 'text/html', 'UTF8_STRING']))
+        self.assertFalse(clipboard.copies_rich_text(['TARGETS', 'Biff12', 'UTF8_STRING', 'image/bmp']))
         self.assertFalse(clipboard.copies_rich_text(['image/png', 'text/rtf']))
         self.assertFalse(clipboard.copies_rich_text([]))
 

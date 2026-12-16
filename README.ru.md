@@ -72,7 +72,7 @@ Claude Cage объединяет терминал, браузер, редакт�
 Отправьте этот запрос своему ИИ-агенту (codex, dsh, workbuddy — вероятно, не Claude Code 😁):
 
 ```markdown
-Получи последнюю версию исходного кода https://github.com/Lee-xeo/Claude-Cage, собери пакет и установи его. Импортируй в Cage конфигурацию узла из моего файла [путь]. Если используется цепочка, настрой промежуточный узел и выходной узел в этом порядке. Проверь, что публичный IP на выходе совпадает с [ожидаемый IP]. Следи за всем процессом, сразу исправляй проблемы и при необходимости создай issue в проекте, чтобы помочь улучшить совместимость.
+Установи и настрой Cage по инструкции https://claude-cage.com/agent.md. Сначала найди уже установленный Cage CLI в стандартном расположении для этой платформы, выполни `agent capabilities` и проверь protocol и operations в возвращённом JSON. Если рабочего CLI нет, установи или обнови Cage официальным пакетом из Release (с проверкой SHA256SUMS), затем проверь ещё раз. Перед сборкой из исходного кода спроси моего согласия. Импортируй в Cage конфигурацию узла из моего файла [путь]. Если используется цепочка, настрой промежуточный узел и выходной узел в этом порядке. Проверь, что публичный IP на выходе совпадает с [ожидаемый IP]. Сохрани существующие учётные записи, проекты и данные виртуальной машины. Если нужны системные разрешения или ты хочешь создать issue в проекте, сначала спроси меня; при проблемах сообщи причину и предлагаемое решение.
 ```
 
 Адрес локального порта Clash/Mihomo или sing-box, например `127.0.0.1:7890`, нельзя указать в качестве вышестоящего прокси. [Перенос цепочки прокси](docs/guide/network.md#把原客户端的代理链迁到-cage)
@@ -81,7 +81,7 @@ Claude Cage объединяет терминал, браузер, редакт�
 
 ## Загрузка и установка
 
-Cage поддерживает macOS, Windows и Linux: Apple Silicon и Intel Mac с macOS 14+, Windows 10 22H2 / 11 x64 и Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Windows ARM64 и Linux ARM64 пока не поддерживаются. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
+Cage поддерживает macOS, Windows и Linux: Apple Silicon и Intel Mac с macOS 14+, Windows 10 22H2 / 11 x64 и Debian 12 / Ubuntu 22.04 / 24.04 x86_64. В Ubuntu 24.04 ARM64 пакет для рабочего стола можно собрать из исходного кода по инструкции для Linux. Windows ARM64 пока не поддерживается. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
 
 1. Скачать приложение: [macOS / Windows / Linux](https://claude-cage.com/ru/#download).
 2. macOS: Откройте установочный пакет и перетащите **Cage** в **Приложения**; затем запустите его из приложений. Windows: [Инструкция по установке](docs/windows.md#安装并开始工作) · Linux: [Инструкция по установке](docs/linux.md#安装并开始工作).
@@ -118,6 +118,21 @@ macOS и подписанные версии Windows обновляются че
 
 Подробности см. [Границы сети и данных](docs/getting-started.md#网络与数据边界).
 
+### Телеметрия Claude Code
+
+Cage сохраняет настройки телеметрии Claude Code по умолчанию. В гостевой системе Debian можно независимо отключить сбор статистики использования и отправку отчётов об ошибках. Настройки применятся к запускам Claude Code из новых сеансов Bash для всех учётных записей Claude в этой среде.
+
+В терминале Debian внутри Cage откройте отдельный файл командой `sudoedit /etc/profile.d/claude-code-privacy.sh`. Добавьте только те строки, которые вам нужны, и сохраните файл.
+
+```sh
+export DISABLE_TELEMETRY=1
+export DISABLE_ERROR_REPORTING=1
+```
+
+Первая строка отключает статистику использования и получение флагов функций. Из-за этого Remote Control в Claude Code может стать недоступен. Вторая отключает отчёты об ошибках. Если вам нужен Remote Control, а отправку отчётов вы хотите отключить, достаточно второй строки. [Документация Anthropic](https://code.claude.com/docs/en/data-usage#telemetry-services)
+
+Откройте новый терминал Bash в Cage. Команда `printenv DISABLE_TELEMETRY` или `printenv DISABLE_ERROR_REPORTING` покажет `1` для включённого запрета. Чтобы вернуться к настройкам по умолчанию, удалите соответствующую строку из файла и снова откройте терминал.
+
 ## Документация и вклад
 
 Полный индекс см. [Указатель документации](docs/README.md).
@@ -128,14 +143,15 @@ macOS и подписанные версии Windows обновляются че
 | Установите, настройте сетевой прокси и откройте свой первый проект. | [Начало работы](docs/getting-started.md) |
 | Устранение неполадок при загрузке, запуске, подключении и входе в систему | [FAQ и восстановление](docs/troubleshooting.md) |
 | Изучите элементы управления клавиатурой, внешний вид, сохранение данных и поведение при выходе. | [Ежедневное использование](docs/getting-started.md#日常使用) |
+| Отключить статистику использования или отчёты об ошибках Claude Code | [Телеметрия Claude Code](README.ru.md#телеметрия-claude-code) |
 | Сообщить о воспроизводимой проблеме | [GitHub Issues](https://github.com/Lee-xeo/Claude-Cage/issues) |
 | Внести исправление, функцию или документацию: проверка Issue → приглашение соавтора → PR | [Руководство для участников (китайский)](.github/CONTRIBUTING.md) |
 
 Проект быстро развивается. Присоединяйтесь к группе сообщества, чтобы поделиться отзывами; сопровождающие сообщества приветствуются.
 
-| QQ group · 782087179 | WeChat |
+| QQ group · 273237690 | WeChat |
 | :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
 
 [Telegram](https://t.me/claude_cage)
 

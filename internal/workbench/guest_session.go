@@ -7,14 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"al.essio.dev/pkg/shellescape"
 )
 
 //go:embed guest-session.py
@@ -22,13 +21,13 @@ var guestSessionServer string
 
 const (
 	guestSessionReady   = "CAGE-GUEST-SESSION 1"
-	guestSessionIdle    = 30 * time.Second
-	guestSessionRetry   = 30 * time.Second
-	guestSessionStartup = 5 * time.Second
+	guestSessionIdle    = 120 * time.Second
+	guestSessionRetry   = 5 * time.Second
+	guestSessionStartup = 10 * time.Second
 	// guestSessionTimeouts consecutive timed-out requests, with no reply in
 	// between, mark the transport as stalled: the connection is closed and
 	// callers use connections of their own until guestSessionRetry passes.
-	guestSessionTimeouts = 2
+	guestSessionTimeouts = 3
 )
 
 // guestSessionOutputMaximum matches OUTPUT_MAXIMUM in guest-session.py.
@@ -48,23 +47,39 @@ type guestSessionReply struct {
 type guestSession struct {
 	mu      sync.Mutex
 	conn    *guestSessionConn
+	opening *guestSessionOpening
 	retryAt time.Time
 	idle    *time.Timer
 }
 
+type guestSessionOpening struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	conn   *guestSessionConn
+	err    error
+}
+
 type guestSessionConn struct {
-	cancel  context.CancelFunc
-	stdin   io.WriteCloser
-	writing sync.Mutex
-	mu      sync.Mutex
-	waiting map[uint64]chan guestSessionReply
-	next    uint64
-	ended   chan struct{}
+	cancel    context.CancelFunc
+	stdin     io.WriteCloser
+	stdout    io.Closer
+	closeOnce sync.Once
+	writing   chan struct{}
+	mu        sync.Mutex
+	waiting   map[uint64]chan guestSessionReply
+	next      uint64
+	ended     chan struct{}
 	// timeouts counts requests that timed out since the last reply.
 	timeouts atomic.Int32
 }
 
-func (c *guestSessionConn) close() { c.cancel(); _ = c.stdin.Close() }
+func (c *guestSessionConn) close() {
+	c.closeOnce.Do(func() {
+		c.cancel()
+		_ = c.stdin.Close()
+		_ = c.stdout.Close()
+	})
+}
 
 func (c *guestSessionConn) alive() bool {
 	select {
@@ -76,8 +91,8 @@ func (c *guestSessionConn) alive() bool {
 }
 
 func (c *guestSessionConn) receive(output *bufio.Reader, done func()) {
-	defer done()
 	defer close(c.ended)
+	defer done()
 	defer c.close()
 	for {
 		line, err := output.ReadString('\n')
@@ -112,27 +127,39 @@ func (c *guestSessionConn) receive(output *bufio.Reader, done func()) {
 
 // openGuestSession starts the server on the guest. The command's stdin and
 // stdout belong to the returned connection.
-func openGuestSession(parent context.Context, command func(context.Context) *exec.Cmd) (*guestSessionConn, error) {
-	ctx, cancel := context.WithCancel(parent)
+func openGuestSession(ctx context.Context, cancel context.CancelFunc, command func(context.Context) *exec.Cmd) (*guestSessionConn, error) {
 	cmd := command(ctx)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Own the read end. Cancellation must unblock the startup reader before
+	// Wait, even if another process inherited the child's copy of stdout.
+	stdout, childOut, err := os.Pipe()
 	if err != nil {
+		_ = stdin.Close()
 		cancel()
 		return nil, err
 	}
-	if err = cmd.Start(); err != nil {
+	cmd.Stdout = childOut
+	err = cmd.Start()
+	_ = childOut.Close()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		cancel()
 		return nil, err
 	}
-	conn := &guestSessionConn{cancel: cancel, stdin: stdin, waiting: map[uint64]chan guestSessionReply{}, ended: make(chan struct{})}
+	conn := &guestSessionConn{
+		cancel: cancel, stdin: stdin, stdout: stdout, writing: make(chan struct{}, 1),
+		waiting: make(map[uint64]chan guestSessionReply), ended: make(chan struct{}),
+	}
 	output := bufio.NewReaderSize(stdout, 64<<10)
 	ready := make(chan error, 1)
+	readDone := make(chan struct{})
 	go func() {
+		defer close(readDone)
 		// A login shell may print before the server starts.
 		for skipped := 0; skipped < 64; skipped++ {
 			line, err := output.ReadString('\n')
@@ -156,11 +183,45 @@ func openGuestSession(parent context.Context, command func(context.Context) *exe
 	}
 	if err != nil {
 		conn.close()
+		<-readDone
 		_ = cmd.Wait()
 		return nil, err
 	}
 	go conn.receive(output, func() { _ = cmd.Wait() })
 	return conn, nil
+}
+
+// Start a single handshake under the session lifetime. A caller can stop
+// waiting without killing the connection the other polls are waiting for.
+// The caller holds g.mu, but the process starts and becomes ready without it.
+func (g *guestSession) startLocked(lifetime context.Context, command func(context.Context) *exec.Cmd) *guestSessionOpening {
+	ctx, cancel := context.WithCancel(lifetime)
+	start := &guestSessionOpening{done: make(chan struct{}), cancel: cancel}
+	g.opening = start
+	go func() {
+		start.conn, start.err = openGuestSession(ctx, cancel, command)
+		defer close(start.done)
+		g.mu.Lock()
+		if g.opening != start {
+			g.mu.Unlock()
+			if start.conn != nil {
+				start.conn.close()
+				<-start.conn.ended
+			}
+			start.err = errGuestSessionEnded
+			return
+		}
+		defer g.mu.Unlock()
+		g.opening = nil
+		if start.err != nil {
+			g.retryAt = time.Now().Add(guestSessionRetry)
+			return
+		}
+		g.conn = start.conn
+		// A handshake may finish after every caller has left.
+		g.releaseLocked(start.conn)
+	}()
+	return start
 }
 
 // run sends one script. sent reports whether the guest may have started it:
@@ -182,6 +243,9 @@ func (g *guestSession) runInput(ctx context.Context, lifetime context.Context, c
 		}
 		header = fmt.Sprintf(" %d %d", len(input), limit)
 	}
+	if err := ctx.Err(); err != nil {
+		return reply, false, err
+	}
 	g.mu.Lock()
 	conn := g.conn
 	if conn == nil || !conn.alive() {
@@ -190,12 +254,29 @@ func (g *guestSession) runInput(ctx context.Context, lifetime context.Context, c
 			g.mu.Unlock()
 			return reply, false, errGuestSessionEnded
 		}
-		if conn, err = openGuestSession(lifetime, command); err != nil {
-			g.retryAt = time.Now().Add(guestSessionRetry)
-			g.mu.Unlock()
-			return reply, false, err
+		start := g.opening
+		if start == nil {
+			start = g.startLocked(lifetime, command)
 		}
-		g.conn = conn
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return reply, false, ctx.Err()
+		case <-start.done:
+			if start.err != nil {
+				return reply, false, start.err
+			}
+		}
+		g.mu.Lock()
+		conn = start.conn
+		if g.conn != conn {
+			g.mu.Unlock()
+			return reply, false, errGuestSessionEnded
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		g.mu.Unlock()
+		return reply, false, err
 	}
 	if g.idle != nil {
 		g.idle.Stop()
@@ -208,14 +289,10 @@ func (g *guestSession) runInput(ctx context.Context, lifetime context.Context, c
 	g.mu.Unlock()
 	defer g.release(conn)
 	forget := func() { conn.mu.Lock(); delete(conn.waiting, id); conn.mu.Unlock() }
-	conn.writing.Lock()
-	_, err = io.WriteString(conn.stdin, fmt.Sprintf("R %d %d%s\n%s%s", id, len(script), header, script, input))
-	conn.writing.Unlock()
+	sent, err = g.writeFrame(ctx, conn, fmt.Sprintf("R %d %d%s\n%s%s", id, len(script), header, script, input))
 	if err != nil {
-		// A partial request never runs: the server needs its full length.
 		forget()
-		conn.close()
-		return reply, false, err
+		return reply, sent, err
 	}
 	select {
 	case reply = <-waiter:
@@ -231,15 +308,48 @@ func (g *guestSession) runInput(ctx context.Context, lifetime context.Context, c
 		// The cancel write must not hold up the caller when the transport
 		// stops reading; closing the connection ends a blocked write.
 		go func() {
-			conn.writing.Lock()
-			defer conn.writing.Unlock()
-			_, _ = io.WriteString(conn.stdin, fmt.Sprintf("C %d\n", id))
+			// Bound a stalled cancel frame even if new polls keep the
+			// session from going idle. The original caller has already left.
+			ctx, cancel := context.WithTimeout(lifetime, guestSessionIdle)
+			defer cancel()
+			_, _ = g.writeFrame(ctx, conn, fmt.Sprintf("C %d\n", id))
 		}()
 		return reply, true, ctx.Err()
 	case <-conn.ended:
 		forget()
 		return reply, true, errGuestSessionEnded
 	}
+}
+
+// Serialize whole frames, but let a queued request leave without touching
+// the active writer. Once a write is in progress a timeout has to close the
+// pipe: appending another request to a partial frame would corrupt the stream.
+func (g *guestSession) writeFrame(ctx context.Context, c *guestSessionConn, frame string) (sent bool, err error) {
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-c.ended:
+		return false, errGuestSessionEnded
+	case c.writing <- struct{}{}:
+		defer func() { <-c.writing }()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { g.abandon(c); close(interrupted) })
+	n, err := io.WriteString(c.stdin, frame)
+	if !stop() {
+		<-interrupted
+		// The peer may have received the complete request. Never retry it.
+		return true, ctx.Err()
+	}
+	if err != nil {
+		c.close()
+		// The receiver discards frames shorter than the declared length.
+		return n == len(frame), err
+	}
+	return true, nil
 }
 
 // abandon closes a stalled connection and holds off reopening it, so the
@@ -257,6 +367,10 @@ func (g *guestSession) abandon(conn *guestSessionConn) {
 func (g *guestSession) release(conn *guestSessionConn) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.releaseLocked(conn)
+}
+
+func (g *guestSession) releaseLocked(conn *guestSessionConn) {
 	conn.mu.Lock()
 	busy := len(conn.waiting) > 0
 	conn.mu.Unlock()
@@ -282,44 +396,42 @@ func (g *guestSession) release(conn *guestSessionConn) {
 // close ends the connection; a script still running on it reports an error.
 func (g *guestSession) close() {
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	start := g.opening
+	conn := g.conn
+	g.opening = nil
+	g.conn = nil
 	if g.idle != nil {
 		g.idle.Stop()
-	}
-	if g.conn != nil {
-		g.conn.close()
-		g.conn = nil
+		g.idle = nil
 	}
 	g.retryAt = time.Time{}
-}
-
-func (s *Server) guestSessionCommand(ctx context.Context) *exec.Cmd {
-	return s.sshCommand(ctx, "-T", s.sshTarget(), "--", "exec /usr/bin/python3 -I -u -c "+shellescape.Quote(guestSessionServer))
+	g.mu.Unlock()
+	if start != nil {
+		start.cancel()
+		<-start.done
+	}
+	if conn != nil {
+		conn.close()
+		<-conn.ended
+	}
 }
 
 // guestShared runs a script on the shared connection. ok is false when the
 // script was not sent and the caller should open a connection of its own.
 func (s *Server) guestShared(ctx context.Context, script string) (reply guestSessionReply, ok bool, err error) {
-	reply, sent, err := s.controlSession.run(ctx, s.lifetimeContext(), s.guestSessionCommand, script)
-	return reply, sent, err
+	return s.link().shared(ctx, script, nil, 0)
 }
 
 // guestQuick is guest for idempotent scripts that run often or while the
 // user waits: status polls and display changes share one SSH connection.
 // The scripts must not depend on environment changed after it was opened.
 func (s *Server) guestQuick(ctx context.Context, script string) ([]byte, error) {
-	reply, ok, err := s.guestShared(ctx, script)
-	if !ok {
-		return s.guest(ctx, script)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if len(reply.stdout) > 64<<10 {
-		return nil, errors.New("guest control response exceeded its limit")
-	}
-	if reply.code != 0 {
-		return nil, fmt.Errorf("guest control script: exit status %d", reply.code)
-	}
-	return reply.stdout, nil
+	return s.link().Quick(ctx, script)
+}
+
+// guestSharedInput is guestQuick for a script that reads standard input and
+// may answer with up to limit bytes: what runs once a minute should not open
+// an SSH session each time.
+func (s *Server) guestSharedInput(ctx context.Context, script string, input []byte, limit int) (stdout []byte, stderr string, err error) {
+	return s.link().QuickInput(ctx, script, input, limit)
 }

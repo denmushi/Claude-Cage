@@ -15,7 +15,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -56,7 +58,7 @@ func (n *node) serveDial(listener net.Listener) error {
 		standardProxy := subtle.ConstantTimeCompare([]byte(r.Header.Get("Proxy-Authorization")), []byte(proxyAuth)) == 1
 		controlClient := r.Method == "CONNECT" && r.Header.Get("Origin") == "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+record.Token)) == 1
 		if !standardProxy && !controlClient {
-			w.Header().Set("Proxy-Authenticate", `Basic realm="Cage Tailscale"`)
+			w.Header().Set("Proxy-Authenticate", `Basic realm="Tailscale"`)
 			http.Error(w, "Proxy authentication required", http.StatusProxyAuthRequired)
 			return
 		}
@@ -106,18 +108,61 @@ func (n *node) serveDial(listener net.Listener) error {
 	go func() { _ = server.Serve(listener) }()
 	return nil
 }
+
+var errNodeNotRunning = errors.New("the node is not running")
+
+// dialDirs are where the running node may have left its control record.
+// Account Desktops give their programs a HOME of their own, while ssh still
+// reads the account's own ~/.ssh/config, whose Include starts this transport;
+// the node itself runs in the account's home.
+func dialDirs() []string {
+	dirs := []string{dataDir()}
+	if runtime.GOOS == "windows" {
+		return dirs
+	}
+	if account, err := user.Current(); err == nil && account.HomeDir != "" {
+		current := filepath.Join(account.HomeDir, ".config", "tailnet")
+		former := filepath.Join(account.HomeDir, ".config", "cage-tailnet")
+		dir := current
+		if _, err := os.Stat(current); os.IsNotExist(err) {
+			if _, err := os.Stat(former); err == nil {
+				dir = former
+			}
+		}
+		if dir != dirs[0] {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
+// readDialRecord returns the first control record found in dirs.
+func readDialRecord(dirs []string) (dialRecord, error) {
+	var record dialRecord
+	for _, dir := range dirs {
+		b, err := os.ReadFile(filepath.Join(dir, "control.json"))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return record, err
+		}
+		if json.Unmarshal(b, &record) != nil {
+			return record, errors.New("invalid control record")
+		}
+		address, _, err := net.SplitHostPort(record.Address)
+		if err != nil || address != "127.0.0.1" {
+			return record, errors.New("invalid control address")
+		}
+		return record, nil
+	}
+	return record, errNodeNotRunning
+}
+
 func dial(host, port string) error {
-	b, err := os.ReadFile(filepath.Join(dataDir(), "control.json"))
+	record, err := readDialRecord(dialDirs())
 	if err != nil {
 		return err
-	}
-	var record dialRecord
-	if json.Unmarshal(b, &record) != nil {
-		return errors.New("invalid control record")
-	}
-	address, _, err := net.SplitHostPort(record.Address)
-	if err != nil || address != "127.0.0.1" {
-		return errors.New("invalid control address")
 	}
 	c, err := net.DialTimeout("tcp", record.Address, 3*time.Second)
 	if err != nil {

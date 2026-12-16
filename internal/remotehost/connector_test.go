@@ -29,8 +29,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/gorilla/websocket"
-	"github.com/sylvinus/agent-vm/internal/host"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -226,7 +226,7 @@ func TestSSHSessionHTTPWebSocketSSEAndCancellation(t *testing.T) {
 		}
 	})))
 	s := connectFixture(t, f)
-	if command := <-f.commands; command != "exec 'cage' server-entry --json" {
+	if command := <-f.commands; !strings.Contains(command, "server-entry --json") || strings.Contains(command, "'cage-cloud'") {
 		t.Fatalf("command = %q", command)
 	}
 	req, _ := http.NewRequest("GET", s.Origin+"/check", nil)
@@ -381,6 +381,54 @@ func TestServerEntryCommandQuotesPaths(t *testing.T) {
 	}
 	if _, err = os.Stat(filepath.Join(dir, "injected")); !os.IsNotExist(err) {
 		t.Fatal("shell substitution executed")
+	}
+}
+
+func TestLinuxCloudEntryChecksControlBeforeRunningCage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("探测命令由远端 Linux shell 执行")
+	}
+	dir := t.TempDir()
+	profileDir := filepath.Join(dir, "existing 'profile'")
+	if err := os.Mkdir(profileDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profileDir, "control.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟旧程序的副作用，确认空配置不会产生诊断目录。
+	stub := "#!/bin/sh\nprintf '%s' \"$CLAUDE_CAGE_CONFIG\" > \"$HOME/entry-ran\"\nprintf '%s' \"$CLAUDE_CAGE_CONFIG\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "cage"), []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	envConfig := filepath.Join(profileDir, "env.json")
+	explicitConfig := dir + "/missing/../existing 'profile'/renamed.json"
+	t.Setenv("CLAUDE_CAGE_CONFIG", envConfig)
+	for _, tc := range []struct{ name, config, want string }{
+		{"empty profile", filepath.Join(dir, "fresh", "config.json"), ""},
+		{"existing with explicit path", explicitConfig, explicitConfig},
+		{"existing from login environment", "", envConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, fixtureHandler(t, http.NotFoundHandler()))
+			f.profile.ConfigPath = tc.config
+			connectFixture(t, f)
+			out, err := exec.Command("sh", "-c", <-f.commands).CombinedOutput()
+			if tc.want == "" {
+				if err == nil || len(out) != 0 {
+					t.Fatalf("空配置执行了 Cage：%q, %v", out, err)
+				}
+				if _, err = os.Stat(filepath.Join(dir, "entry-ran")); !os.IsNotExist(err) {
+					t.Fatalf("空配置探测产生了副作用：%v", err)
+				}
+				return
+			}
+			if err != nil || string(out) != tc.want {
+				t.Fatalf("已有配置无法直连：%q, %v", out, err)
+			}
+		})
 	}
 }
 

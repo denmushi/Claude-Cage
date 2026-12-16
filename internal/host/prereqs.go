@@ -1,6 +1,7 @@
 package host
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -37,6 +38,12 @@ func qemuBinaryFor(goarch, manager string) (bin, install string) {
 	case "dnf":
 		return bin, "sudo dnf install " + rpm + " qemu-img"
 	case "apt-get":
+		if goarch == "arm64" {
+			return bin, "sudo apt-get install " + deb + " qemu-utils qemu-efi-aarch64 ipxe-qemu"
+		}
+		if goarch == "amd64" {
+			return bin, "sudo apt-get install " + deb + " qemu-utils ovmf"
+		}
 		return bin, "sudo apt-get install " + deb + " qemu-utils"
 	}
 	return bin, "your distribution's QEMU package (with Nix, 'nix run github:sylvinus/agent-vm' brings its own)"
@@ -45,16 +52,43 @@ func qemuBinaryFor(goarch, manager string) (bin, install string) {
 // WSLVersion is 2 or 1 under WSL, from the kernel release, 0 elsewhere.
 func WSLVersion() int {
 	b, err := os.ReadFile("/proc/sys/kernel/osrelease")
-	rel := string(b)
-	switch {
-	case err != nil:
+	if err != nil {
 		return 0
-	case strings.Contains(rel, "WSL2"):
+	}
+	return wslVersionFromRelease(string(b))
+}
+
+// wslVersionFromRelease tells WSL2 from WSL1 by the kernel's release string.
+// WSL2 runs a "microsoft-standard" kernel; later builds append "-WSL2", but
+// early and custom WSL2 kernels do not, so the suffix alone is not enough.
+// WSL1's kernel is a Microsoft-suffixed Linux release such as
+// "4.4.0-19041-Microsoft".
+func wslVersionFromRelease(release string) int {
+	rel := strings.ToLower(strings.TrimSpace(release))
+	switch {
+	case strings.Contains(rel, "wsl2"), strings.Contains(rel, "microsoft-standard"):
 		return 2
-	case strings.Contains(strings.ToLower(rel), "microsoft"):
+	case strings.Contains(rel, "microsoft"):
 		return 1
 	}
 	return 0
+}
+
+// The workbench recognizes these diagnostics without copying process output.
+const (
+	KVMMissing   = "/dev/kvm does not exist (KVM unavailable)"
+	KVMDenied    = "/dev/kvm exists but you don't have read/write access"
+	WSL1NoVMs    = "This looks like WSL1, which cannot run VMs"
+	WSL2NoNested = "This looks like WSL2 without nested virtualization"
+)
+
+// LinuxQEMUInstallCommand returns only a command built for this host.
+func LinuxQEMUInstallCommand() string {
+	_, install := qemuBinary()
+	if strings.HasPrefix(install, "sudo ") {
+		return install
+	}
+	return ""
 }
 
 // LinuxPrereqs checks what Lima needs to run a QEMU VM on Linux, and says
@@ -77,20 +111,20 @@ func LinuxPrereqs(w io.Writer) bool {
 	_, err := os.Stat("/dev/kvm")
 	switch {
 	case err != nil:
-		fmt.Fprintln(w, "Error: /dev/kvm does not exist (KVM unavailable).")
+		fmt.Fprintln(w, "Error: "+KVMMissing+".")
 		// Inside WSL the fix is on the Windows side: WSL1 can never run VMs,
 		// and WSL2 needs the host to let KVM through.
 		switch WSLVersion() {
 		case 1:
-			fmt.Fprintln(w, "  This looks like WSL1, which cannot run VMs.\n  Upgrade the distribution to WSL2: wsl --set-version <distro> 2")
+			fmt.Fprintln(w, "  "+WSL1NoVMs+".\n  Upgrade the distribution to WSL2: wsl --set-version <distro> 2")
 		case 2:
-			fmt.Fprintln(w, "  This looks like WSL2 without nested virtualization: KVM is not\n  passed through from the Windows host. Update WSL (wsl --update),\n  enable virtualization on the host, then retry.")
+			fmt.Fprintln(w, "  "+WSL2NoNested+": KVM is not\n  passed through from the Windows host. Update WSL (wsl --update), add\n  [wsl2] nestedVirtualization=true to .wslconfig in the Windows user\n  profile, run wsl --shutdown, and ensure hardware virtualization is\n  enabled in Windows; then retry.")
 		default:
 			fmt.Fprintln(w, "  Hardware virtualization may be disabled in BIOS, or the kernel\n  lacks KVM support (nested virt in a guest VM, etc.).")
 		}
 		ok = false
 	case !canReadWrite("/dev/kvm"):
-		fmt.Fprintln(w, "Error: /dev/kvm exists but you don't have read/write access.")
+		fmt.Fprintln(w, "Error: "+KVMDenied+".")
 		if !inGroup("kvm") {
 			fmt.Fprintln(w, "  Fix: sudo usermod -aG kvm \"$USER\"\n  Then log out and back in (or run 'newgrp kvm') so the new\n  group membership takes effect.")
 		} else {
@@ -122,11 +156,68 @@ func inGroup(name string) bool {
 }
 
 // Windows hypervisor preflight failures, printed by setup. The workbench
-// recognizes them in the operation log, so keep both texts in sync there.
+// recognizes them in the operation log, so keep these texts in sync there.
 const (
 	HypervisorPlatformMissing = "请启用 Windows Hypervisor Platform（Windows 虚拟机监控程序平台）并重启后再启动环境"
 	HypervisorNotReady        = "Windows 虚拟化尚未就绪：请在固件中启用 CPU 虚拟化，启用 Windows Hypervisor Platform 并重启"
+	HypervisorLaunchOff       = "Windows 虚拟化尚未就绪：本次启动的 hypervisorlaunchtype 为 Off，Windows 虚拟机监控程序没有运行"
+	HypervisorLaunchUnchecked = "Windows 虚拟化尚未就绪：Windows 虚拟机监控程序没有运行，未能检查本次启动的 hypervisorlaunchtype"
+	HypervisorLaunchHint      = "请在管理员终端运行只读命令 bcdedit /enum 查看当前启动项的 hypervisorlaunchtype；为 Off 时由管理员运行 bcdedit /set hypervisorlaunchtype auto，重启电脑后重新检测。Cage 不会修改启动设置。"
 )
+
+// whpCapability is the raw result of
+// WHvGetCapability(WHvCapabilityCodeHypervisorPresent).
+type whpCapability struct {
+	found   bool
+	result  uintptr
+	written uint32
+	present uint32
+}
+
+// hypervisorPreflight explains why WHPX is unavailable. A Windows feature can
+// be enabled while the hypervisor still does not run, because the boot entry's
+// hypervisorlaunchtype is Off; reading that setting from the boot store needs
+// elevation, so this reads the options Windows recorded for the current boot.
+// It has no build constraint so the decision is testable on every platform.
+func hypervisorPreflight(c whpCapability, bootOptions func() (string, error)) error {
+	if !c.found {
+		return errors.New(HypervisorPlatformMissing)
+	}
+	raw := fmt.Sprintf("检测结果：WHvGetCapability HRESULT 0x%08X，written=%d，present=%d", uint32(c.result), c.written, c.present)
+	if c.result != 0 || c.written != 4 {
+		return fmt.Errorf("%s\n%s", HypervisorNotReady, raw)
+	}
+	if c.present != 0 {
+		return nil
+	}
+	options, err := bootOptions()
+	if err != nil {
+		return fmt.Errorf("%s\n%s\n%s；读取本次启动选项失败：%v", HypervisorLaunchUnchecked, HypervisorLaunchHint, raw, err)
+	}
+	switch launch := bootLaunchType(options); launch {
+	case "OFF":
+		return fmt.Errorf("%s\n%s\n%s", HypervisorLaunchOff, HypervisorLaunchHint, raw)
+	case "AUTO":
+		// The boot asked for the hypervisor and it did not start: firmware
+		// virtualization is the usual cause, not the boot setting.
+		return fmt.Errorf("%s\n%s；本次启动的 hypervisorlaunchtype 为 Auto", HypervisorNotReady, raw)
+	case "":
+		return fmt.Errorf("%s\n%s\n%s；本次启动选项未包含 hypervisorlaunchtype", HypervisorLaunchUnchecked, HypervisorLaunchHint, raw)
+	default:
+		return fmt.Errorf("%s\n%s\n%s；本次启动的 hypervisorlaunchtype 为 %s", HypervisorLaunchUnchecked, HypervisorLaunchHint, raw, launch)
+	}
+}
+
+// bootLaunchType reads HYPERVISORLAUNCHTYPE from SystemStartOptions, which
+// describes the running boot; a changed setting applies only after a reboot.
+func bootLaunchType(options string) string {
+	for _, field := range strings.Fields(options) {
+		if name, value, ok := strings.Cut(field, "="); ok && strings.EqualFold(name, "HYPERVISORLAUNCHTYPE") {
+			return strings.ToUpper(value)
+		}
+	}
+	return ""
+}
 
 // WindowsPrereqs checks for QEMU and queries the Windows Hypervisor Platform
 // capability without elevation.

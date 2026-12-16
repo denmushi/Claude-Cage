@@ -16,7 +16,9 @@ exec 9>"$base/launch.lock"
 flock -w 55 9
 if [[ $action == stop ]]; then
   if systemctl is-active --quiet "$unit.service"; then
-    sudo systemctl stop "$unit.service" 2>/dev/null || ! systemctl is-active --quiet "$unit.service"
+    # A failed stop is fine only when the unit is no longer active (set -e
+    # ignores a status inverted with `!`).
+    sudo systemctl stop "$unit.service" 2>/dev/null || if systemctl is-active --quiet "$unit.service"; then echo 'Could not stop the application.' >&2; exit 1; fi
   fi
   exit 0
 fi
@@ -69,12 +71,12 @@ print("\n".join(json.load(open(sys.argv[1])).get("schemes", [])))' "$record")
 # broker, which resolves them only within shared project folders.
 mkdir -p "$XDG_RUNTIME_DIR/bin"
 {
-  printf '#!/bin/sh\ncase "${1:-}" in\n  http://*|https://*|about:blank) exec /usr/local/bin/cage-open "$1" ;;\n'
+  printf '#!/bin/sh\ncase "${1:-}" in\n  http://*|https://*|about:blank) exec /usr/local/bin/xdg-open "$1" ;;\n'
   for scheme in "${schemes[@]}"; do
     [[ $scheme =~ ^[a-z][a-z0-9+.-]*$ ]] || continue
     printf '  %s:*) exec %q "$1" ;;\n' "$scheme" "${command[0]}"
   done
-  printf '  *) exec /usr/local/bin/cage-desktop-files --open "${1:-}" ;;\nesac\n'
+  printf '  *) exec /usr/local/libexec/desktop-files --open "${1:-}" ;;\nesac\n'
 } > "$XDG_RUNTIME_DIR/bin/xdg-open"
 chmod 0700 "$XDG_RUNTIME_DIR/bin/xdg-open"
 export PATH="$XDG_RUNTIME_DIR/bin:$PATH" BROWSER="$XDG_RUNTIME_DIR/bin/xdg-open"
@@ -87,7 +89,7 @@ tigervncpasswd -f < "$XDG_RUNTIME_DIR/password" > "$XDG_RUNTIME_DIR/vnc-password
 # The viewer sets the density of the screen showing it through the settings
 # manager; until then the configured one applies. Record both for the viewer.
 display_scale=2
-if [[ -r /etc/claude-cage/display-scale && $(< /etc/claude-cage/display-scale) == 1.5 ]]; then
+if [[ -r /etc/workbench/display-scale && $(< /etc/workbench/display-scale) == 1.5 ]]; then
   display_scale=1.5
 fi
 printf '%s\n' "$display_scale" > "$XDG_RUNTIME_DIR/display-scale"
@@ -184,8 +186,8 @@ while True:
         attempts.pop(ev.window.id, None)
 PYMAX
 # Pace this instance's display independently of the other Desktop sessions.
-if [ -x /usr/local/bin/cage-display-governor ]; then
-  /usr/local/bin/cage-display-governor &
+if [ -x /usr/local/libexec/display-governor ]; then
+  /usr/local/libexec/display-governor &
 fi
 # Settings that stay as they are when the density changes. Electron draws its
 # own GTK controls; Openbox decorations alone do not hide them.
@@ -194,8 +196,8 @@ if [ "$display_scale" = 1.5 ]; then
   printf 'Gtk/EnableAnimations 0\n' >> "$XDG_RUNTIME_DIR/xsettings.fixed"
 fi
 guest_theme=
-if [ -r "$HOME/.config/claude-cage/theme-variant" ]; then
-  read -r guest_theme < "$HOME/.config/claude-cage/theme-variant" || true
+if [ -r "$HOME/.config/workbench/theme-variant" ]; then
+  read -r guest_theme < "$HOME/.config/workbench/theme-variant" || true
   if [ "$guest_theme" = dark ]; then
     printf 'Net/ThemeName "Adwaita-dark"\nGtk/ApplicationPreferDarkTheme 1\n' >> "$XDG_RUNTIME_DIR/xsettings.fixed"
   elif [ "$guest_theme" = light ]; then
@@ -203,8 +205,8 @@ if [ -r "$HOME/.config/claude-cage/theme-variant" ]; then
   fi
 fi
 if [ -n "$guest_theme" ]; then
-  if [ -x /usr/local/bin/cage-apply-theme ]; then
-    /usr/local/bin/cage-apply-theme "$guest_theme" >/dev/null 2>&1 || true
+  if [ -x /usr/local/libexec/apply-theme ]; then
+    /usr/local/libexec/apply-theme "$guest_theme" >/dev/null 2>&1 || true
   fi
   if command -v gsettings >/dev/null 2>&1; then
     if [ "$guest_theme" = dark ]; then
@@ -216,7 +218,7 @@ if [ -n "$guest_theme" ]; then
     fi
   fi
 fi
-{ printf 'Xft/DPI %s\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI %s\n' "$dpi" "$dpi"; cat "$XDG_RUNTIME_DIR/xsettings.fixed"; } > "$XDG_RUNTIME_DIR/xsettings.conf"
+{ printf 'Xft/DPI %s\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI %s\nXft/Antialias 1\nXft/Hinting 1\nXft/HintStyle "hintslight"\nXft/RGBA "none"\n' "$dpi" "$dpi"; cat "$XDG_RUNTIME_DIR/xsettings.fixed"; } > "$XDG_RUNTIME_DIR/xsettings.conf"
 xsettingsd --config="$XDG_RUNTIME_DIR/xsettings.conf" &
 printf '%s\n' "$!" > "$XDG_RUNTIME_DIR/xsettings.pid"
 python3 -I - <<'PYSETTINGS'
@@ -244,8 +246,8 @@ for _ in {1..60}; do
 done
 gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets/aliases/default --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked | grep -q false
 touch "$XDG_RUNTIME_DIR/keyring-ready"
-if [[ -x /usr/local/bin/cage-desktop-files ]]; then
-  /usr/local/bin/cage-desktop-files &
+if [[ -x /usr/local/libexec/desktop-files ]]; then
+  /usr/local/libexec/desktop-files &
   files_pid=$!
   for _ in {1..100}; do
     kill -0 "$files_pid"
@@ -261,9 +263,9 @@ cd "$HOME"
 # The input method keeps its sockets under a home of the instance's own; the
 # application itself runs in the user's home with the user's projects.
 input_session=()
-if [[ -x /usr/local/bin/cage-input-session ]]; then
+if [[ -x /usr/local/libexec/input-session ]]; then
   mkdir -p "$base/input"
-  input_session=(/usr/bin/env HOME="$base/input" /usr/local/bin/cage-input-session /usr/bin/env HOME="$HOME")
+  input_session=(/usr/bin/env HOME="$base/input" /usr/local/libexec/input-session /usr/bin/env HOME="$HOME")
 fi
 # The neutral launcher keeps the application's own state out of the
 # environment it passes on and renames the audio and input socket paths.
@@ -272,54 +274,19 @@ if [[ -r /usr/local/bin/client_runtime.py ]]; then client_runtime=(/usr/bin/pyth
 ${input_session[@]+"${input_session[@]}"} ${client_runtime[@]+"${client_runtime[@]}"} "${command[@]}" >/dev/null 2>&1 &
 app=$!
 printf '%s\n' "$app" > "$XDG_RUNTIME_DIR/app-pid"
-for _ in {1..450}; do
-  if ! kill -0 "$app" 2>/dev/null; then
-    status=0
-    wait "$app" || status=$?
-    if [[ -f "$XDG_RUNTIME_DIR/stopping" ]]; then
-      rm -f "$XDG_RUNTIME_DIR/stopping"
-      exit 0
-    fi
-    if [[ "$status" -ne 0 ]]; then
-      exit "$status"
-    fi
-    exit 1
-  fi
-  if xprop -root _NET_CLIENT_LIST 2>/dev/null | grep -q '0x[1-9a-f]'; then
-    NOTIFY_SOCKET="$notify" systemd-notify --ready
-    status=0
-    wait "$app" || status=$?
-    if [[ -f "$XDG_RUNTIME_DIR/stopping" ]]; then
-      rm -f "$XDG_RUNTIME_DIR/stopping"
-      exit 0
-    fi
-    exit "$status"
-  fi
-  sleep .1
-done
-if [[ -f "$XDG_RUNTIME_DIR/stopping" ]]; then
-  rm -f "$XDG_RUNTIME_DIR/stopping"
-  exit 0
-fi
-exit 1
+. /usr/local/lib/desktop-start.sh
+desktop_follow "$app" "$notify"
 SESSION
 user=$(id -un)
-sudo systemd-run --quiet --no-block --collect --unit="$unit" --service-type=notify \
+ok=
+trap 'if [[ -z "$ok" ]]; then sudo systemctl stop "$unit.service" >/dev/null 2>&1 || :; fi; rm -f -- "$program"' EXIT
+# No limit of its own: waits while the unit starts or runs (see desktop_start
+# in /usr/local/lib/desktop-start.sh).
+. /usr/local/lib/desktop-start.sh
+desktop_start "$runtime" "$unit.service" sudo systemd-run --quiet --collect --unit="$unit" --service-type=notify \
   --property="User=$user" --property="RuntimeDirectory=$unit" --property=RuntimeDirectoryMode=0700 \
   --property=NotifyAccess=all --property=TimeoutStartSec=60 --property=TimeoutStopSec=8 \
   --property="ExecStop=/bin/bash /usr/local/lib/desktop-finish.sh $runtime $unit.service" \
-  --property=KillMode=control-group --property=EnvironmentFile=-/etc/claude-cage/environment \
+  --property=KillMode=control-group --property=EnvironmentFile=-/etc/workbench/environment \
   /usr/bin/dbus-run-session -- /bin/bash "$program" "$base" "$record"
-ok=
-trap 'if [[ -z "$ok" ]]; then sudo systemctl stop "$unit.service" >/dev/null 2>&1 || :; fi; rm -f -- "$program"' EXIT
-for _ in {1..160}; do test -p "$runtime/unlock" && break; sleep .1; done
-test -p "$runtime/unlock"
-# The child shell opens the FIFO so the timeout covers open as well as write.
-# shellcheck disable=SC2016
-timeout 5 sh -c 'cat >"$1/unlock"' sh "$runtime"
-for _ in {1..460}; do
-  if systemctl is-active --quiet "$unit.service"; then ok=1; exit 0; fi
-  if systemctl is-failed --quiet "$unit.service"; then exit 1; fi
-  sleep .1
-done
-exit 1
+ok=1

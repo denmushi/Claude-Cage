@@ -10,9 +10,9 @@ import (
 
 	"github.com/docker/go-units"
 
-	"github.com/sylvinus/agent-vm/internal/paths"
-	"github.com/sylvinus/agent-vm/internal/vm"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 // target is the VM `stop` and `rm` act on: the current directory's, or one
@@ -70,11 +70,11 @@ func (e *app) stopCmd(ctx context.Context, args []string) int {
 
 // startVM starts name on b. Lima's hostagent outlives the command, so a start
 // that fails (the VM never came up) would leave it running, cut off: it is
-// stopped. Not after an interrupt: that start goes on in the background, as
+// stopped. A pending or interrupted start goes on in the background, as
 // limactl's does, and the next command finds the VM up.
 func (e *app) startVM(ctx context.Context, b vm.Backend, name string, log io.Writer) error {
 	err := b.Start(ctx, name, log)
-	if err != nil && ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, vm.ErrStartPending) {
 		if stopErr := b.Stop(ctx, name); stopErr != nil {
 			err = errors.Join(err, fmt.Errorf("stopping VM '%s' failed, it may still be running: %w", name, stopErr))
 		}

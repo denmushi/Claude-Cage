@@ -1,0 +1,68 @@
+Subject: [PATCH] Compress forwarded DNS replies and request TCP for oversized UDP answers
+
+diff --git a/pkg/services/dns/cage_test.go b/pkg/services/dns/cage_test.go
+index b42f0dfe..29fb8170 100644
+--- a/pkg/services/dns/cage_test.go
++++ b/pkg/services/dns/cage_test.go
+@@ -78,6 +78,10 @@ func TestCageDNSTCPPreservesMaxMsgSizeWithEDNS(t *testing.T) {
+ 		}
+ 		return reply, nil
+ 	}}
++	h.handleUDP(w, q)
++	if w.msg == nil || !w.msg.Truncated || len(w.msg.Answer) != 0 {
++		t.Fatalf("UDP returned a partial RRset instead of requesting TCP: %+v", w.msg)
++	}
+ 	h.handleTCP(w, q)
+ 	if w.msg == nil || len(w.msg.Answer) != 40 || w.msg.Truncated {
+ 		t.Fatalf("TCP response was shrunk to EDNS UDPSize: answers=%d truncated=%v", len(w.msg.Answer), w.msg.Truncated)
+diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
+index ac7b11a4..9af626c4 100644
+--- a/pkg/services/dns/dns.go
++++ b/pkg/services/dns/dns.go
+@@ -51,19 +51,38 @@ func (h *dnsHandler) handle(w dns.ResponseWriter, r *dns.Msg, responseMessageSiz
+ 	} else {
+ 		h.addAnswers(m)
+ 	}
+-	// RFC 6891 section 6.2.3: EDNS0 UDP payload sizes below 512 must be treated
+-	// as 512, and EDNS0 UDP sizes never shrink TCP's MaxMsgSize budget.
+-	if responseMessageSize == dns.MinMsgSize {
+-		if edns0 := r.IsEdns0(); edns0 != nil && int(edns0.UDPSize()) > responseMessageSize {
+-			responseMessageSize = int(edns0.UDPSize())
+-		}
+-	}
+-	m.Truncate(responseMessageSize)
++	FitReply(r, m, responseMessageSize == dns.MinMsgSize)
+ 	if err := w.WriteMsg(m); err != nil {
+ 		log.Error(err)
+ 	}
+ }
+ 
++// FitReply fits a decoded upstream reply to the original client's
++// receive buffer. Unpacking a compressed CNAME chain loses its wire encoding.
++// If it still cannot fit after compression, request TCP without exposing
++// a partial RRset to a client that consumes records despite the TC bit.
++func FitReply(request, reply *dns.Msg, udp bool) {
++	reply.Compress = true
++	if !udp {
++		return
++	}
++	// RFC 6891: a smaller or absent EDNS payload size means 512 bytes.
++	size := dns.MinMsgSize
++	if opt := request.IsEdns0(); opt != nil {
++		size = max(size, int(opt.UDPSize()))
++	}
++	if reply.Len() <= size {
++		return
++	}
++	opt := reply.IsEdns0()
++	reply.Truncated = true
++	reply.Answer, reply.Ns, reply.Extra = nil, nil, nil
++	if opt != nil {
++		opt.Option = nil
++		reply.Extra = []dns.RR{opt}
++	}
++}
++
+ func (h *dnsHandler) handleTCP(w dns.ResponseWriter, r *dns.Msg) {
+ 	h.handle(w, r, dns.MaxMsgSize)
+ }

@@ -86,6 +86,9 @@ func Start(ctx context.Context, name string) error {
 				args = append(args, "--leases", leasesString)
 			}
 			cmd := exec.CommandContext(ctx, self, args...)
+			// A background daemon: not in the caller's directory, which it
+			// would keep in use (busy, undeletable on Windows).
+			cmd.Dir = usernetDir
 			cmd.SysProcAttr = executil.BackgroundSysProcAttr
 
 			stdoutPath := filepath.Join(usernetDir, fmt.Sprintf("%s.%s.%s.log", "usernet", name, "stdout"))

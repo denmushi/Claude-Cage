@@ -31,6 +31,9 @@ func TestTakeWorkdirOnlyReadsRunOptions(t *testing.T) {
 	if _, _, vmOptions, _, _ := SplitRun([]string{"--rm", "pwd"}); !vmOptions {
 		t.Fatal("SplitRun missed a VM option")
 	}
+	if _, _, vmOptions, command, err := SplitRun([]string{"--repair", "pwd"}); err != nil || vmOptions || !slices.Equal(command, []string{"pwd"}) {
+		t.Fatalf("SplitRun(--repair) = vmOptions %v command %q err %v", vmOptions, command, err)
+	}
 }
 
 func TestTakeRunFlagOnlyReadsRunOptions(t *testing.T) {

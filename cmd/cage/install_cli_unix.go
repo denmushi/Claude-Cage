@@ -39,8 +39,24 @@ func installTerminalCommand() int {
 	name := filepath.Join(bin, "cage")
 	if err = os.Symlink(exe, name); err != nil {
 		target, readErr := os.Readlink(name)
-		if !errors.Is(err, os.ErrExist) || readErr != nil || target != exe {
+		if !errors.Is(err, os.ErrExist) || readErr != nil {
 			return fail(fmt.Errorf("无法安装 %s：%w", name, err))
+		}
+		if target != exe {
+			// A link whose program is gone, as after the app moved, is not a
+			// command. Any other existing file or working link stays.
+			if _, statErr := os.Stat(name); !errors.Is(statErr, os.ErrNotExist) {
+				return fail(fmt.Errorf("无法安装 %s：%w", name, err))
+			}
+			replacement := name + ".new"
+			_ = os.Remove(replacement)
+			if err = os.Symlink(exe, replacement); err == nil {
+				err = os.Rename(replacement, name)
+			}
+			if err != nil {
+				_ = os.Remove(replacement)
+				return fail(fmt.Errorf("无法安装 %s：%w", name, err))
+			}
 		}
 	}
 	fmt.Println(name)

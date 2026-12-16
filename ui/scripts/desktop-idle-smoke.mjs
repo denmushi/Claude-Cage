@@ -35,7 +35,7 @@ try {
   await page.getByRole("button", { name: "Claude Desktop", exact: true }).click();
   await page.getByRole("button", { name: "下载并安装", exact: true }).waitFor();
   await waitFor(() => requests >= 3);
-  await page.getByRole("button", { name: "刷新 Claude Desktop 状态", exact: true }).click();
+  await waitFor(() => pending === 1);
   assert.equal(maximum, 1, "slow Desktop status reads must never overlap");
   await visible(false);
   await visible(true);

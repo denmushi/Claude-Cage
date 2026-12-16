@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import CageWheel, { cageWheelLimit, cageWheelMessage, cageWheelNotched, cageWheelPacket, cageWheelPending } from "../vendor/novnc/core/cage-wheel.js";
+import CageWheel, { cageStepWheelCount, cageWheelLimit, cageWheelMessage, cageWheelNotched, cageWheelPacket, cageWheelPending } from "../vendor/novnc/core/cage-wheel.js";
 
 function fixture() {
   const sent = [], frames = [];
@@ -111,4 +111,12 @@ test("a notched wheel is told from a distance", () => {
   assert.equal(cageWheelNotched({ deltaMode: 0, deltaY: 7, wheelDeltaY: -21 }), false);
   assert.equal(cageWheelNotched({ deltaMode: 0, deltaY: 4, wheelDeltaY: -12 }), false);
   assert.equal(cageWheelNotched({ deltaMode: 0, deltaY: 1.25 }), false);
+});
+
+test("stepped wheel preserves velocity and remainder while bounding burst steps", () => {
+  assert.deepEqual(cageStepWheelCount(100, 100), { steps: 1, direction: 1, remainder: 0 });
+  assert.deepEqual(cageStepWheelCount(-300, 100), { steps: 3, direction: -1, remainder: 0 });
+  assert.deepEqual(cageStepWheelCount(135, 50), { steps: 2, direction: 1, remainder: 35 });
+  assert.deepEqual(cageStepWheelCount(40, 50), { steps: 0, direction: 0, remainder: 40 });
+  assert.deepEqual(cageStepWheelCount(2000, 100, 8), { steps: 8, direction: 1, remainder: 0 });
 });

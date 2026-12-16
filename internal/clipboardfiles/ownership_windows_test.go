@@ -3,9 +3,41 @@ package clipboardfiles
 import (
 	"os"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
+
+func TestPublishWaitsForTheReceiptToBecomeReplaceable(t *testing.T) {
+	store, selection := cacheFixture(t)
+	path, err := store.recordPath(selection.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An ordinary Windows file reader shares reads and writes, but not deletes.
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	done := make(chan error, 1)
+	go func() { done <- store.Publish(selection.ID) }()
+	select {
+	case err := <-done:
+		t.Fatalf("publication returned while the receipt was open: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	listed, err := store.List()
+	if err != nil || len(listed) != 1 || listed[0].ID != selection.ID {
+		t.Fatalf("published receipt unavailable: %v %v", listed, err)
+	}
+}
 
 func TestCacheReleaseRetriesAfterExternalWindowsReaderCloses(t *testing.T) {
 	store, selection := cacheFixture(t)

@@ -17,11 +17,12 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
-	"github.com/sylvinus/agent-vm/internal/remotelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -132,7 +133,21 @@ func OpenSaved(relayOrigin, lookupToken, trustedHostPin string, device DeviceSig
 		if err != nil {
 			return nil, err
 		}
-		return mobilelink.ConnectClient(ctx, relayOrigin, room.ID, room.ClientToken, identity, trustedHostPin)
+		link, err := mobilelink.ConnectClient(ctx, relayOrigin, room.ID, room.ClientToken, identity, trustedHostPin)
+		if !errors.Is(err, mobilelink.ErrRoomGone) {
+			return link, err
+		}
+		// A sleeping phone may return just as the host rotates an idle room.
+		// Resolve one replacement within the same deadline. Never reuse the old
+		// ticket or retry a failed peer authentication.
+		next, err := lookupSaved(ctx, relayOrigin, lookupToken)
+		if err != nil {
+			return nil, err
+		}
+		if next.ID == room.ID {
+			return nil, mobilelink.ErrRoomGone
+		}
+		return mobilelink.ConnectClient(ctx, relayOrigin, next.ID, next.ClientToken, identity, trustedHostPin)
 	}
 	link, err := dial(lifetime)
 	if err != nil {
@@ -184,10 +199,30 @@ func (c *Client) reconnect(ctx context.Context, failed *mobilelink.Client) (*mob
 	if c.recoverLink == nil {
 		return nil, net.ErrClosed
 	}
-	result := c.recovery.DoChan("link", func() (any, error) {
+	result := c.startRecovery(failed)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-result:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return r.Val.(*mobilelink.Client), nil
+	}
+}
+
+// startRecovery schedules a single lookup shared by foreground activation and
+// WebView reads. A caller that only wants to start it can ignore the result.
+func (c *Client) startRecovery(failed *mobilelink.Client) <-chan singleflight.Result {
+	// Concurrent reads share a lookup, but a foreground request must not
+	// join a cancelled lookup that is still unwinding after Suspend.
+	c.mu.Lock()
+	gen := c.generation
+	c.mu.Unlock()
+	return c.recovery.DoChan(strconv.FormatUint(gen, 10), func() (any, error) {
 		c.mu.Lock()
-		current, closed, suspended, gen := c.link, c.closed, c.suspended, c.generation
-		if closed || suspended {
+		current := c.link
+		if c.closed || c.suspended || c.generation != gen {
 			c.mu.Unlock()
 			return nil, net.ErrClosed
 		}
@@ -233,15 +268,6 @@ func (c *Client) reconnect(ctx context.Context, failed *mobilelink.Client) (*mob
 		}
 		return next, nil
 	})
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case r := <-result:
-		if r.Err != nil {
-			return nil, r.Err
-		}
-		return r.Val.(*mobilelink.Client), nil
-	}
 }
 
 // Do keeps the local WebView and pending draft alive across transport loss.
@@ -385,13 +411,10 @@ func (c *Client) Resume() bool {
 		return false
 	}
 	if recoverLink != nil && (link == nil || link.Disconnected()) {
-		parent := c.lifetime
-		if parent == nil {
-			parent = context.Background()
-		}
-		ctx, cancel := context.WithTimeout(parent, 20*time.Second)
-		defer cancel()
-		_, _ = c.reconnect(ctx, link)
+		// Both apps resume all computers serially before notifying their views.
+		// Only the local listener needs to be ready here. An offline computer
+		// must not hold up another one or the next background transition.
+		c.startRecovery(link)
 	}
 	return true
 }
@@ -420,6 +443,17 @@ func (c *Client) StartUI(assetsDirectory string) (string, error) {
 	c.server, c.listener, c.listenAddr, c.browser = server, listener, addr, browser
 	go c.serveLoopback(server, listener)
 	return launchURL, nil
+}
+
+// RenewUI recovers a discarded private WebView session on the existing local
+// origin. Pass the one-use URL directly to the view, as with StartUI.
+func (c *Client) RenewUI() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.suspended || c.listener == nil || c.browser == nil {
+		return ""
+	}
+	return c.browser.IssueLaunchURL()
 }
 
 func (c *Client) Close() error {

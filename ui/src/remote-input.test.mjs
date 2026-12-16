@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { translate } from "./message-catalog.mjs";
+import { shortcutKey } from "./platform.mjs";
 import { caretPollDelay, caretPollFast, caretFreshFor } from "./caret-poll.mjs";
 const source = readFileSync(
   new URL("./remote-input.js", import.meta.url),
@@ -74,6 +75,7 @@ function fixture(native = false, browserComposition = false, options = {}) {
     caretPollFast,
     caretFreshFor,
     translate,
+    shortcutKey,
     Promise,
     Map,
     Set,
@@ -81,6 +83,9 @@ function fixture(native = false, browserComposition = false, options = {}) {
     crypto: webcrypto,
     TextEncoder,
     Blob,
+    KeyboardEvent: class extends Event {
+      constructor(type, { bubbles, cancelable, ...init }) { super(type, { bubbles, cancelable }); Object.assign(this, init); }
+    },
     Uint8Array,
     atob,
     ClipboardItem: class { constructor(values) { this.values = values; } },
@@ -103,7 +108,8 @@ function fixture(native = false, browserComposition = false, options = {}) {
     nativeAvailable: () => native,
     getKeycode: (e) => e.code,
     getKeysym: (e) =>
-      ({ Shift: e.code === "ShiftRight" ? 0xffe2 : 0xffe1, Control: 0xffe3, Alt: 0xffe9, Meta: 0xffeb, Enter: 0xff0d })[e.key] ??
+      ({ Shift: e.code === "ShiftRight" ? 0xffe2 : 0xffe1, Control: 0xffe3, Alt: 0xffe9, Meta: 0xffeb, Enter: 0xff0d,
+        ArrowLeft: 0xff51, ArrowRight: 0xff53, Backspace: 0xff08, Delete: 0xffff })[e.key] ??
       (e.key.length === 1 ? e.key.codePointAt(0) : null),
     Keysyms: {
       lookup: (codepoint) =>
@@ -297,6 +303,71 @@ test("a desktop uses its scoped clipboard and preserves held Control during past
   } finally { f.controller.dispose(); }
 });
 
+test("browser paste synchronizes the clipboard on the Russian keyboard layout", async () => {
+  let synced = 0;
+  const f = fixture(true, false, {
+    clipboardActive: () => true,
+    syncClipboard: async () => { synced++; },
+  });
+  try {
+    f.setMode("native");
+    const event = f.key("keydown", "М", "KeyV", { ctrlKey: true, shiftKey: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(synced, 1);
+    assert.equal(event.defaultPrevented, true);
+    assert.ok(f.keys.some(([sym, code, down]) => sym === 0x76 && code === "KeyV" && down));
+  } finally { f.controller.dispose(); }
+});
+
+test("web workbench reads the clipboard for non-Latin paste without a native bridge", async () => {
+  const f = fixture(false);
+  try {
+    const e = f.key("keydown", "м", "KeyV", {ctrlKey:true});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(e.defaultPrevented, true);
+    assert.equal(f.reads(), 1);
+    assert.deepEqual(f.pastes, ["中文🙂"]);
+  } finally { f.controller.dispose(); }
+});
+
+test("browser paste keeps Shift after clipboard synchronization", async () => {
+  let finishSync;
+  const sync = new Promise(resolve => { finishSync = resolve; });
+  const f = fixture(true, false, {
+    clipboardActive: () => true,
+    syncClipboard: () => sync,
+  });
+  try {
+    f.setMode("native");
+    f.key("keydown", "Shift", "ShiftLeft", { shiftKey: true });
+    f.key("keydown", "V", "KeyV", { ctrlKey: true, shiftKey: true });
+    f.key("keyup", "Shift", "ShiftLeft");
+    finishSync();
+    await new Promise(resolve => setImmediate(resolve));
+    const pasteIndex = f.keys.findIndex(([sym, code, down]) => sym === 0x76 && code === "KeyV" && down);
+    assert.ok(pasteIndex > 0);
+    const shifts = f.keys.slice(0, pasteIndex).filter(([, code]) => code === "ShiftLeft");
+    assert.deepEqual(shifts.at(-1), [0xffe1, "ShiftLeft", true]);
+    assert.ok(f.keys.slice(pasteIndex).some(([, code, down]) => code === "ShiftLeft" && !down));
+  } finally { f.controller.dispose(); }
+});
+
+test("the browser handles Ctrl+C and Ctrl+X on the Russian keyboard layout", () => {
+  const f = fixture(true, false, { clipboardActive: () => true });
+  try {
+    f.setMode("native");
+    for (const [cyrillic, code, expected] of [["с", "KeyC", 0x63], ["ч", "KeyX", 0x78]]) {
+      const event = f.key("keydown", cyrillic, code, { ctrlKey: true });
+      assert.equal(event.defaultPrevented, true);
+      assert.ok(f.keys.some(([sym, physical, down]) => sym === expected && physical === code && down));
+      f.key("keyup", cyrillic, code);
+    }
+    const beforeAltGr = f.keys.length;
+    f.key("keydown", "с", "KeyC", { ctrlKey: true, altKey: true });
+    assert.equal(f.keys.length, beforeAltGr, "AltGr must not send a guest copy chord");
+  } finally { f.controller.dispose(); }
+});
+
 test("shared clipboard input skips fallback copy setup and resumes it after disconnect", async () => {
   const nativeCalls = [];
   const f = fixture(true, false, {
@@ -485,6 +556,85 @@ test("Windows Claude Desktop keeps WebView focus across successive Pinyin compos
     }
     assert.equal(calls.some(({ name }) => name === "remoteInput"), false);
     assert.deepEqual(f.compositions.filter(e => e.mode === "commit").map(e => e.text), ["我", "今天"]);
+  } finally { f.controller.dispose(); }
+});
+
+test("Windows Claude Desktop keeps the IME anchor stable while composing", async () => {
+  const clock = fakeClock();
+  let caret = [240, 120, 0, 24];
+  const f = fixture(false, true, {
+    ...clock,
+    claudeDesktop: true,
+    surface: {
+      width: 800, height: 600,
+      getBoundingClientRect: () => ({ left: 10, top: 20, width: 800, height: 600 }),
+    },
+    caretRect: async () => ({ available: true, context: "a".repeat(32), rect: caret }),
+  });
+  const anchor = () => [f.target.style.left, f.target.style.top, f.target.style.height];
+  try {
+    f.win.chrome = { webview: {} };
+    f.rfb.focus();
+    await clock.advance(0);
+    assert.deepEqual(anchor(), ["250px", "140px", "24px"]);
+    assert.equal(f.target.style.width, "480px");
+    assert.equal(f.target.style.whiteSpace, "pre");
+
+    inputEvent(f, "compositionstart");
+    for (const [text, rect] of [["w", [249, 120, 0, 25]], ["wo", [259, 123, 0, 24]]]) {
+      caret = rect;
+      f.target.value = text;
+      inputEvent(f, "compositionupdate", { data: text });
+      inputEvent(f, "input", { data: text, inputType: "insertCompositionText", isComposing: true });
+      await clock.advance(caretPollFast);
+      assert.deepEqual(anchor(), ["250px", "140px", "24px"]);
+      assert.equal(f.target.style.width, "480px");
+    }
+
+    caret = [264, 120, 0, 24];
+    inputEvent(f, "compositionend", { data: "我" });
+    await clock.advance(caretPollFast);
+    assert.deepEqual(anchor(), ["274px", "140px", "24px"]);
+    assert.deepEqual(f.compositions.map(({ mode, text }) => [mode, text]), [
+      ["begin", undefined], ["update", "w"], ["update", "wo"], ["commit", "我"],
+    ]);
+  } finally { f.controller.dispose(); }
+});
+
+test("Win32 browser input combines a phrase without moving it to a new tab (#1552)", async () => {
+  const clock = fakeClock();
+  let owner;
+  const f = fixture(true, true, {
+    ...clock,
+    surface: {
+      width: 800, height: 600,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    },
+    native: async (name, value) => {
+      if (name === "remoteInput" && value.operation === "activate") owner = value.owner;
+      return true;
+    },
+  });
+  const send = text => f.win.dispatchEvent(new CustomEvent("cage-native-input", {
+    detail: { kind: "input", owner, text },
+  }));
+  try {
+    f.win.chrome = { webview: {} };
+    f.win.cageNativeIMEAvailable = true;
+    f.rfb.focus();
+    await clock.advance(0);
+    assert.ok(owner, "the browser must still use the native input control");
+    for (const char of "今天天气很好") send(char);
+    await clock.advance(8);
+    assert.deepEqual(f.texts, ["今天天气很好"]);
+    send("中文");
+    f.key("keydown", "Enter", "Enter");
+    assert.deepEqual(f.texts, ["今天天气很好", "中文"]);
+    send("旧标签");
+    f.setTabId("tab-2");
+    await clock.advance(8);
+    assert.deepEqual(f.texts, ["今天天气很好", "中文"]);
+    assert.ok(f.statuses.some(text => text.includes("输入位置已切换")));
   } finally { f.controller.dispose(); }
 });
 
@@ -1017,6 +1167,164 @@ test("native menu paste accepts every rapid gesture, without debouncing", async 
     f.controller.dispose();
   }
 });
+test("outside Mac mode Alt+Tab sends no Alt to the guest", () => {
+  const f = fixture();
+  try {
+    f.setMode("native");
+    assert.equal(f.key("keydown", "Alt", "AltLeft", { altKey: true }).defaultPrevented, true);
+    f.win.dispatchEvent(new Event("blur"));
+    f.key("keyup", "Alt", "AltLeft");
+    assert.deepEqual(f.keys, []);
+    f.key("keydown", "Alt", "AltLeft", { altKey: true });
+    f.win.dispatchEvent(new Event("cage-window-deactivated"));
+    f.key("keyup", "Alt", "AltLeft");
+    assert.deepEqual(f.keys, []);
+  } finally {
+    f.controller.dispose();
+  }
+});
+
+test("outside Mac mode a lone Alt still reaches the guest as a full press", () => {
+  const f = fixture();
+  try {
+    f.setMode("native");
+    f.key("keydown", "Alt", "AltLeft", { altKey: true });
+    f.key("keydown", "Alt", "AltLeft", { altKey: true, repeat: true });
+    assert.deepEqual(f.keys, []);
+    assert.equal(f.key("keyup", "Alt", "AltLeft").cancelBubble, true);
+    assert.deepEqual(f.keys, [[0xffe9, "AltLeft", true], [0xffe9, "AltLeft", false]]);
+  } finally {
+    f.controller.dispose();
+  }
+});
+
+test("outside Mac mode Alt precedes the next key or click", () => {
+  const f = fixture();
+  const transport = [];
+  f.doc.addEventListener("keydown", (event) => transport.push(["key", event.key]));
+  try {
+    f.setMode("native");
+    f.key("keydown", "Alt", "AltLeft", { altKey: true });
+    f.key("keydown", "f", "KeyF", { altKey: true });
+    assert.deepEqual(f.keys, [[0xffe9, "AltLeft", true]]);
+    assert.deepEqual(transport, [["key", "f"]], "the letter must follow the sent Alt");
+    f.key("keyup", "f", "KeyF", { altKey: true });
+    f.key("keyup", "Alt", "AltLeft");
+    assert.deepEqual(f.keys, [[0xffe9, "AltLeft", true], [0xffe9, "AltLeft", false]]);
+
+    f.keys.length = 0;
+    f.key("keydown", "Alt", "AltRight", { altKey: true });
+    f.container.dispatchEvent(new Event("pointerdown"));
+    assert.deepEqual(f.keys, [[0xffe9, "AltRight", true]]);
+    f.win.dispatchEvent(new Event("blur"));
+    assert.deepEqual(f.keys.at(-1), [0xffe9, "AltRight", false]);
+  } finally {
+    f.controller.dispose();
+  }
+});
+
+test("an interrupted native Alt release sends nothing, a real release sends the press", async () => {
+  const clock = fakeClock();
+  const calls = [];
+  const f = fixture(true, false, {
+    ...clock,
+    surface: {
+      width: 800,
+      height: 600,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    },
+    caretRect: async () => ({ available: true, context: "a".repeat(32), rect: [240, 120, 0, 24] }),
+    native: async (name, value) => {
+      if (name === "remoteInput") calls.push(value);
+      return true;
+    },
+  });
+  try {
+    f.setMode("native");
+    f.win.cageNativeIMEAvailable = true;
+    f.rfb.focus();
+    await clock.advance(0);
+    const { owner } = calls[0];
+    // The page textarea's events bubble to the document listeners.
+    f.target.dispatchEvent = event => f.doc.dispatchEvent(event);
+    const nativeKey = (kind, interrupted) => f.win.dispatchEvent(new CustomEvent("cage-native-input", {
+      detail: { owner, kind, key: "Alt", code: "AltLeft", altKey: kind === "keydown", interrupted },
+    }));
+    nativeKey("keydown");
+    nativeKey("keyup", true);
+    assert.deepEqual(f.keys, []);
+    nativeKey("keydown");
+    nativeKey("keyup");
+    assert.deepEqual(f.keys, [[0xffe9, "AltLeft", true], [0xffe9, "AltLeft", false]]);
+  } finally {
+    f.controller.dispose();
+  }
+});
+
+test("Mac mode passes Option straight through", () => {
+  const f = fixture();
+  const transport = [];
+  f.doc.addEventListener("keydown", (event) => transport.push(event.key));
+  try {
+    assert.equal(f.key("keydown", "Alt", "AltLeft", { altKey: true }).defaultPrevented, false);
+    assert.deepEqual(transport, ["Alt"]);
+    f.win.dispatchEvent(new Event("blur"));
+    assert.deepEqual(f.keys, []);
+  } finally {
+    f.controller.dispose();
+  }
+});
+
+test("Mac word editing works when Option was pressed before focus, including repeat and selection", () => {
+  const f = fixture();
+  const leaked = [];
+  f.doc.addEventListener("keyup", e => leaked.push(e.code));
+  try {
+    for (const [key, sym] of [["ArrowLeft", 0xff51], ["ArrowRight", 0xff53], ["Backspace", 0xff08], ["Delete", 0xffff]]) {
+      const selection = key.startsWith("Arrow");
+      const mods = { altKey: true, shiftKey: selection };
+      const chord = [[0xffe3, "ControlLeft", true], ...(selection ? [[0xffe1, "ShiftLeft", true]] : []),
+        [sym, key, true], [sym, key, false], ...(selection ? [[0xffe1, "ShiftLeft", false]] : []), [0xffe3, "ControlLeft", false]];
+      assert.ok(f.key("keydown", key, key, mods).defaultPrevented);
+      f.key("keydown", key, key, { ...mods, repeat: true });
+      f.key("keyup", key, key, mods);
+      assert.deepEqual(f.keys.splice(0), [...chord, ...chord]);
+    }
+    assert.deepEqual(leaked, []);
+  } finally { f.controller.dispose(); }
+});
+
+test("word editing preserves non-Mac keys, IME, Ctrl+Option and Shift+Option deletion", () => {
+  const f = fixture();
+  try {
+    for (const extra of [{ ctrlKey: true }, { isComposing: true }, { keyCode: 229 }, { shiftKey: true }])
+      f.key("keydown", "Backspace", "Backspace", { altKey: true, ...extra });
+    f.setMode("native");
+    f.key("keydown", "ArrowLeft", "ArrowLeft", { altKey: true });
+    assert.deepEqual(f.keys, []);
+  } finally { f.controller.dispose(); }
+});
+
+test("blur or release during word editing cannot reapply Option to the next session", () => {
+  for (const finish of ["blur", "keyup", "deactivate"]) {
+    const f = fixture();
+    try {
+      f.key("keydown", "Alt", "AltLeft", { metaKey: true, altKey: true });
+      f.key("keydown", "ArrowRight", "ArrowRight", { altKey: true });
+      f.key("keyup", "ArrowRight", "ArrowRight", { altKey: true });
+      assert.deepEqual(f.keys.splice(0), [
+        [0xffe9, "AltLeft", true], [0xffe3, "ControlLeft", true], [0xffe9, "AltLeft", false],
+        [0xff53, "ArrowRight", true], [0xff53, "ArrowRight", false], [0xffe3, "ControlLeft", false],
+      ]);
+      if (finish === "blur") f.win.dispatchEvent(new Event("blur"));
+      else if (finish === "keyup") f.key("keyup", "Alt", "AltLeft");
+      else f.controller.deactivate();
+      f.key("keydown", "v", "KeyV", { altKey: true });
+      assert.deepEqual(f.keys, [], finish);
+    } finally { f.controller.dispose(); }
+  }
+});
+
 test("mapped modifier is released even after focus is lost", () => {
   const f = fixture();
   try {
@@ -1301,6 +1609,77 @@ test('remote hover shape updates even without an editable focus and rejects arbi
       await f.controller.receiveCopy({ id: "tab-1", text: "windows native copy", context });
       assert.equal(nativeWrites.length, 1);
       assert.equal(nativeWrites[0].text, "windows native copy");
+    } finally {
+      f.controller.dispose();
+    }
+  });
+
+  test("first Windows composition after click shows local preedit preview and clears on commit", async () => {
+    const clock = fakeClock();
+    const f = fixture(false, true, { ...clock, claudeDesktop: true });
+    try {
+      f.win.chrome = { webview: {} };
+      f.rfb.focus();
+      await clock.advance(0);
+      f.armCopy();
+      inputEvent(f, "compositionstart");
+      f.target.value = "zhongguo";
+      inputEvent(f, "input", { data: "zhongguo", inputType: "insertCompositionText", isComposing: true });
+      assert.equal(f.previews.length, 1);
+      assert.equal(f.previews[0].hidden, false);
+      assert.equal(f.previews[0].textContent, "zhongguo");
+      inputEvent(f, "compositionend", { data: "中国" });
+      assert.equal(f.previews[0].hidden, true);
+      await clock.advance(8);
+      assert.deepEqual(f.texts, ["中国"]);
+    } finally {
+      f.controller.dispose();
+    }
+  });
+
+  test("composition backspace updates guest preedit instead of leaving stale syllables", async () => {
+    const clock = fakeClock();
+    const f = fixture(false, true, clock);
+    try {
+      f.rfb.focus();
+      await clock.advance(0);
+      inputEvent(f, "compositionstart");
+      f.target.value = "nihao";
+      inputEvent(f, "input", { data: "nihao", inputType: "insertCompositionText", isComposing: true });
+      f.target.value = "ni";
+      inputEvent(f, "input", { data: null, inputType: "deleteContentBackward", isComposing: true });
+      f.target.value = "";
+      inputEvent(f, "input", { data: null, inputType: "deleteCompositionText", isComposing: true });
+      await clock.advance(0);
+      assert.deepEqual(
+        f.compositions.filter(e => e.mode === "update").map(e => e.text),
+        ["nihao", "ni", ""],
+      );
+    } finally {
+      f.controller.dispose();
+    }
+  });
+
+  test("Windows AltGr non-ASCII symbols commit text and non-text punctuation passes through", async () => {
+    const clock = fakeClock();
+    const fallbacks = [];
+    const f = fixture(false, true, {
+      ...clock,
+      caretRect: async () => ({ available: false }),
+      onFallback: (text) => fallbacks.push(text),
+    });
+    try {
+      f.rfb.focus();
+      await clock.advance(0);
+      const euro = f.key("keydown", "€", "KeyE", { ctrlKey: true, altKey: true });
+      assert.equal(euro.defaultPrevented, true);
+      assert.deepEqual(f.texts, ["€"]);
+
+      const slash = f.key("keydown", "/", "Slash");
+      assert.equal(slash.defaultPrevented, false);
+      await clock.advance(100);
+      assert.deepEqual(f.texts, ["€"]);
+      assert.deepEqual(fallbacks, []);
     } finally {
       f.controller.dispose();
     }

@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 func TestHostToolDirsListsTheCurrentProjectFirst(t *testing.T) {
@@ -265,23 +265,30 @@ func TestMarketViewKeepsListingAttribution(t *testing.T) {
 		{Name: "community", Author: &hostbridge.MarketAuthor{Name: "Lin"}},
 		{Name: "legacy"},
 	}
+	s.hostMarketStats.fetched = time.Now()
+	s.hostMarketStats.counts = map[string]int64{"official": 42, "community": 7}
 	recorder := httptest.NewRecorder()
 	s.getHostMarket(recorder, httptest.NewRequest(http.MethodGet, "/api/host-tools/market", nil))
 	var view struct {
 		Entries []struct {
-			Author *hostbridge.MarketAuthor             `json:"author"`
-			I18n   map[string]hostbridge.LocalizedText `json:"i18n"`
+			Author    *hostbridge.MarketAuthor            `json:"author"`
+			I18n      map[string]hostbridge.LocalizedText `json:"i18n"`
+			Downloads int64                               `json:"downloads"`
 		} `json:"entries"`
 	}
 	if err := json.Unmarshal(recorder.Body.Bytes(), &view); err != nil || len(view.Entries) != len(s.hostMarket.entries) {
 		t.Fatalf("unexpected market response: %s", recorder.Body.String())
 	}
+	wantDownloads := []int64{42, 7, 0}
 	for i, entry := range view.Entries {
 		if !reflect.DeepEqual(entry.Author, s.hostMarket.entries[i].Author) {
 			t.Errorf("%s: got author %+v, want %+v", s.hostMarket.entries[i].Name, entry.Author, s.hostMarket.entries[i].Author)
 		}
 		if !reflect.DeepEqual(entry.I18n, s.hostMarket.entries[i].I18n) {
 			t.Errorf("%s: got i18n %+v, want %+v", s.hostMarket.entries[i].Name, entry.I18n, s.hostMarket.entries[i].I18n)
+		}
+		if entry.Downloads != wantDownloads[i] {
+			t.Errorf("%s: got downloads %d, want %d", s.hostMarket.entries[i].Name, entry.Downloads, wantDownloads[i])
 		}
 	}
 }
@@ -484,5 +491,169 @@ func TestMarketFloatingViewFloorRejectsUpdateBeforeDownload(t *testing.T) {
 	}
 	if m, err := hostbridge.LoadManifest(installed); err != nil || m.Version != "0.1.0" {
 		t.Fatalf("existing plugin was disturbed: %+v %v", m, err)
+	}
+}
+
+func TestMarketStatsDecoupledFromMarketList(t *testing.T) {
+	statsGate := make(chan struct{})
+	statsStarted := make(chan struct{})
+	statsStatus := http.StatusOK
+	statsBody := `{"version":1,"downloads":{"clock":77}}`
+	releaseOnce := true
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version": 1,
+				"plugins": []hostbridge.MarketEntry{{
+					Name:        "clock",
+					Version:     "0.1.4",
+					Description: "Tells time.",
+					Permissions: []string{},
+					Archive:     server.URL + "/dist/clock-0.1.4.tar.gz",
+					SHA256:      strings.Repeat("a", 64),
+					Bytes:       128,
+				}},
+			})
+		case "/stats.json":
+			if releaseOnce {
+				releaseOnce = false
+				close(statsStarted)
+				select {
+				case <-statsGate:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.WriteHeader(statsStatus)
+			_, _ = w.Write([]byte(statsBody))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	previous := hostbridge.CommunityMarket
+	hostbridge.CommunityMarket = hostbridge.Market{
+		IndexURL:      server.URL + "/index.json",
+		ArchivePrefix: server.URL + "/dist/",
+		StatsURL:      server.URL + "/stats.json",
+	}
+	defer func() { hostbridge.CommunityMarket = previous }()
+
+	s := &Server{profile: t.TempDir()}
+
+	// Start slow stats fetch in parallel while requesting the market list.
+	statsDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		s.getHostMarketStats(rec, httptest.NewRequest(http.MethodGet, "/api/host-tools/market/stats", nil))
+		statsDone <- rec
+	}()
+	select {
+	case <-statsStarted:
+	case rec := <-statsDone:
+		close(statsGate)
+		t.Fatalf("stats request finished before reaching /stats.json: status=%d body=%s", rec.Code, rec.Body.String())
+	case <-time.After(5 * time.Second):
+		close(statsGate)
+		t.Fatal("timed out waiting for /stats.json request")
+	}
+
+	// Market list must return immediately even while stats.json is still blocked.
+	start := time.Now()
+	listRec := httptest.NewRecorder()
+	s.getHostMarket(listRec, httptest.NewRequest(http.MethodGet, "/api/host-tools/market", nil))
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		close(statsGate)
+		t.Fatalf("getHostMarket waited %v for blocked stats fetch", elapsed)
+	}
+	var listView struct {
+		Error   string                `json:"error"`
+		Entries []hostMarketEntryView `json:"entries"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listView); err != nil || listView.Error != "" || len(listView.Entries) != 1 {
+		close(statsGate)
+		t.Fatalf("unexpected initial market response: %s (%v)", listRec.Body.String(), err)
+	}
+	if listView.Entries[0].Downloads != 0 {
+		close(statsGate)
+		t.Fatalf("expected 0 downloads before stats finished, got %d", listView.Entries[0].Downloads)
+	}
+
+	// Unblock stats and confirm stats response arrives cleanly.
+	close(statsGate)
+	statsRec := <-statsDone
+	if statsRec.Code != http.StatusOK {
+		t.Fatalf("stats status=%d, body=%s", statsRec.Code, statsRec.Body.String())
+	}
+	var statsView struct {
+		Downloads map[string]int64 `json:"downloads"`
+	}
+	if err := json.Unmarshal(statsRec.Body.Bytes(), &statsView); err != nil || statsView.Downloads["clock"] != 77 {
+		t.Fatalf("unexpected stats response: %s (%v)", statsRec.Body.String(), err)
+	}
+
+	// Subsequent warm list reads reuse cached stats without extra waiting.
+	warmRec := httptest.NewRecorder()
+	s.getHostMarket(warmRec, httptest.NewRequest(http.MethodGet, "/api/host-tools/market", nil))
+	if err := json.Unmarshal(warmRec.Body.Bytes(), &listView); err != nil || listView.Entries[0].Downloads != 77 {
+		t.Fatalf("expected warm cached downloads=77, got %s (%v)", warmRec.Body.String(), err)
+	}
+
+	// Stats source failure returns 200 empty/stale gracefully and leaves market error empty.
+	statsStatus = http.StatusInternalServerError
+	errRec := httptest.NewRecorder()
+	s.getHostMarketStats(errRec, httptest.NewRequest(http.MethodGet, "/api/host-tools/market/stats?refresh=1", nil))
+	if errRec.Code != http.StatusOK {
+		t.Fatalf("stats refresh failure status=%d, want 200", errRec.Code)
+	}
+}
+
+// A page that asks for the download counts and goes away must not leave the
+// shared cache holding its cancellation for the next five minutes.
+func TestHostMarketStatsSurviveACanceledRequest(t *testing.T) {
+	started, gate := make(chan struct{}), make(chan struct{})
+	first := true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if first {
+			first = false
+			close(started)
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{"version":1,"downloads":{"clock":77}}`))
+	}))
+	defer server.Close()
+	previous := hostbridge.CommunityMarket
+	hostbridge.CommunityMarket = hostbridge.Market{StatsURL: server.URL + "/stats.json"}
+	defer func() { hostbridge.CommunityMarket = previous }()
+
+	s := &Server{profile: t.TempDir()}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.getHostMarketStats(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/host-tools/market/stats", nil).WithContext(ctx))
+	}()
+	<-started
+	cancel()
+	// Give a cancellation that reaches the download time to end it.
+	time.Sleep(100 * time.Millisecond)
+	close(gate)
+	<-done
+
+	rec := httptest.NewRecorder()
+	s.getHostMarketStats(rec, httptest.NewRequest(http.MethodGet, "/api/host-tools/market/stats", nil))
+	var view struct {
+		Downloads map[string]int64 `json:"downloads"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || view.Downloads["clock"] != 77 {
+		t.Fatalf("download counts after a canceled request: %s (%v)", rec.Body.String(), err)
 	}
 }

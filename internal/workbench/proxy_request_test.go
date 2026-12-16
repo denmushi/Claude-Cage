@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 func queuedJob(s *Server) Job {
@@ -32,6 +32,8 @@ func TestProxyMutationRejectsInvalidInputBeforeQueueingJob(t *testing.T) {
 		{"/api/proxy/edit-node", `{"id":"s","server":"192.0.2.1","server_port":1080}`, "缺少 node_id"},
 		{"/api/proxy/edit-node", `{"id":"s","node_id":"n","server":"bad host!","server_port":1080}`, "服务器地址无效"},
 		{"/api/proxy/edit-node", `{"id":"s","node_id":"n","server":"192.0.2.1","server_port":0}`, "节点端口"},
+		{"/api/proxy/edit-node", `{"id":"s","node_id":"n","reality_mlkem":"bad"}`, "reality_mlkem"},
+		{"/api/proxy/edit-node", `{"id":"s","node_id":"n","reality_mlkem":"off","server":"192.0.2.1"}`, "节点端口"},
 		{"/api/proxy/select", `{"action":"select"}`, "缺少 node_id"},
 		{"/api/proxy/select", `{"action":"route","node_id":"n"}`, "字段 action 与请求路径不一致"},
 		{"/api/proxy/select", `{"node_ids":["a","b"]}`, "proxy.route"},

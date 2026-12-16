@@ -2,7 +2,7 @@ package workbench
 
 import (
 	"encoding/json"
-	"github.com/sylvinus/agent-vm/internal/guestprofile"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 	"net/http/httptest"
 	"strings"
 	"testing"

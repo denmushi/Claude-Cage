@@ -6,7 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
-	"github.com/sylvinus/agent-vm/internal/tailnetassets"
+	"github.com/Lee-xeo/Claude-Cage/internal/tailnetassets"
 	"io"
 	"strings"
 	"time"

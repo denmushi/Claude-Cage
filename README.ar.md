@@ -72,7 +72,7 @@
 أرسل هذا الطلب إلى وكيل الذكاء الاصطناعي لديك (codex، dsh، Workbuddy - ربما ليس Claude Code 😁):
 
 ```markdown
-اسحب أحدث الشفرة المصدرية من https://github.com/Lee-xeo/Claude-Cage وابنِ الحزمة وثبّتها. استورد إلى Cage إعدادات العقدة التي صدّرتها إلى [مسار الملف]. إذا كنت أستخدم سلسلة وكلاء فاضبط عقدة الترحيل ثم عقدة الخروج. تحقّق من أن عنوان IP العام عند الخروج يطابق [العنوان المتوقع]. راقب العملية بالكامل وأصلح المشكلات مباشرةً، وقدّم issue للمشروع عند الحاجة للمساعدة في تحسين التوافق.
+ثبّت Cage واضبطه باتباع https://claude-cage.com/agent.md. ابحث أولًا عن Cage CLI مثبّت مسبقًا في الموقع الافتراضي لهذه المنصة، وشغّل `agent capabilities` وتحقّق من protocol وoperations في JSON المُعاد. إذا لم يوجد CLI صالح للاستخدام، فثبّت Cage أو حدّثه بحزمة Release رسمية (مع التحقق من SHA256SUMS) ثم أعد الفحص. اطلب موافقتي قبل البناء من الشفرة المصدرية. استورد إلى Cage إعدادات العقدة التي صدّرتها إلى [مسار الملف]. إذا كنت أستخدم سلسلة وكلاء فاضبط عقدة الترحيل ثم عقدة الخروج. تحقّق من أن عنوان IP العام عند الخروج يطابق [العنوان المتوقع]. احتفظ بالحسابات والمشاريع وبيانات الجهاز الافتراضي الموجودة. اسألني قبل أي خطوة تتطلب تفويضًا من النظام أو قبل تقديم issue للمشروع، وعند حدوث مشكلة أخبرني بسببها وبالحل المقترح.
 ```
 
 لا يمكن استخدام عنوان الاستماع المحلي لـ Clash/Mihomo أو sing-box، مثل `127.0.0.1:7890`، عنوانًا لعقدة المنبع. [نقل سلسلة الوكلاء](docs/guide/network.md#把原客户端的代理链迁到-cage)
@@ -81,7 +81,7 @@
 
 ## التنزيل والتثبيت
 
-يدعم Cage أنظمة macOS وWindows وLinux: أجهزة Apple Silicon وIntel Mac مع macOS 14+، وWindows 10 22H2 / 11 x64، وDebian 12 / Ubuntu 22.04 / 24.04 x86_64. لا يُدعم Windows ARM64 أو Linux ARM64 حاليًا. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
+يدعم Cage أنظمة macOS وWindows وLinux: أجهزة Apple Silicon وIntel Mac مع macOS 14+، وWindows 10 22H2 / 11 x64، وDebian 12 / Ubuntu 22.04 / 24.04 x86_64. يمكن بناء حزمة سطح المكتب من المصدر على Ubuntu 24.04 ARM64 باتباع دليل Linux. لا يُدعم Windows ARM64 حاليًا. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
 
 1. تنزيل التطبيق: [macOS / Windows / Linux](https://claude-cage.com/ar/#download).
 2. macOS: افتح حزمة التثبيت واسحب **Cage** في **التطبيقات**; ثم قم بتشغيله من التطبيقات. Windows: [دليل التثبيت](docs/windows.md#安装并开始工作) · Linux: [دليل التثبيت](docs/linux.md#安装并开始工作).
@@ -133,9 +133,9 @@
 
 المشروع يتطور بسرعة. انضم إلى مجموعة المجتمع لمشاركة التعليقات؛ مشرفو المجتمع مرحب بهم.
 
-| QQ group · 782087179 | WeChat |
+| QQ group · 273237690 | WeChat |
 | :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
 
 [Telegram](https://t.me/claude_cage)
 

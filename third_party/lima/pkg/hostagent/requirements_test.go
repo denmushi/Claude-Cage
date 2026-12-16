@@ -132,3 +132,22 @@ func TestRequirementWaitStopsBetweenProbes(t *testing.T) {
 		}
 	})
 }
+
+// A host agent shutting down ends the ordinary wait, without a boot deadline,
+// instead of probing the guest it is powering off until the retries run out.
+func TestOrdinaryRequirementWaitStopsOnShutdown(t *testing.T) {
+	// No ssh there: every probe fails right away.
+	t.Setenv("PATH", t.TempDir())
+	osType := limatype.LINUX
+	a := &HostAgent{instConfig: &limatype.LimaYAML{OS: &osType}, sshConfig: &ssh.SSHConfig{}, iid: "current-boot"}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, shutdown := context.WithCancel(t.Context())
+		const shutdownAfter = 4 * time.Second
+		time.AfterFunc(shutdownAfter, shutdown)
+		start := time.Now()
+		err := a.waitForFinalRequirements(ctx, time.Time{})
+		if waited := time.Since(start); !errors.Is(err, context.Canceled) || waited != shutdownAfter {
+			t.Fatalf("got %v after %v, want the cancellation after %v", err, waited, shutdownAfter)
+		}
+	})
+}

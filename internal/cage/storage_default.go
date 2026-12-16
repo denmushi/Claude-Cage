@@ -6,8 +6,8 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 )
 
 // InitialStorageDirectory supplies a fresh packaged Windows installation's

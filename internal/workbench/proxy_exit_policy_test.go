@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 func TestProxySelectionKeepsExitBindingsWithTheirNodes(t *testing.T) {

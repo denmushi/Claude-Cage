@@ -6,13 +6,21 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/exitpolicy"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+)
+
+const (
+	measuredIPHeader    = "X-Cage-Measured-IP"
+	locationErrorHeader = "X-Cage-Location-Error"
 )
 
 // AgentTarget separates the desktop's client configuration from its selected
@@ -132,8 +140,28 @@ func AgentRequest(ctx context.Context, configPath string, target AgentTarget, me
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
 		e := agentResponseError(response.StatusCode, result.Recovery)
-		if e.Code != "account_missing" {
-			e.Message += " " + agentRedact(strings.TrimSpace(string(body)))
+		message := strings.TrimSpace(string(body))
+		if method == http.MethodPost && u.Path == "/api/settings/probe" && response.StatusCode == http.StatusBadRequest {
+			code := response.Header.Get(locationErrorHeader)
+			ip, err := netip.ParseAddr(response.Header.Get(measuredIPHeader))
+			if err == nil && ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+				switch code {
+				case exitpolicy.LocationRateLimited, exitpolicy.LocationTLSFailed, exitpolicy.LocationUnavailable:
+					e.MeasuredIP, e.Code = ip.String(), code
+					e.NextAction, e.Retryable = "settings.probe", code == exitpolicy.LocationRateLimited
+					e.Message = diagnostics.Redact(message)
+					return result, e
+				}
+			}
+		}
+		// Only these controller-generated instructions use bare operation names.
+		// The same words in an upstream error can be private DNS names.
+		clientError := response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusConflict
+		if clientError && result.Recovery != "" && (result.Recovery == agentCapabilitiesRecovery || agentOperationNames()[result.Recovery]) {
+			e.Message = diagnostics.RedactWithPublicNames(message, agentOperationNames())
+			e.NextAction = result.Recovery
+		} else if e.Code != "account_missing" {
+			e.Message += " " + agentRedact(message)
 		}
 		return result, e
 	}
@@ -178,7 +206,7 @@ func AgentRequest(ctx context.Context, configPath string, target AgentTarget, me
 func AgentCallTarget(ctx context.Context, configPath string, target AgentTarget, operation string, input json.RawMessage) (json.RawMessage, error) {
 	for _, op := range AgentOperations() {
 		if op.Name == operation {
-			if err := agentValidateInput(input, op.InputSchema); err != nil {
+			if err := agentValidateInput(input, op); err != nil {
 				return nil, err
 			}
 			if len(input) == 0 {

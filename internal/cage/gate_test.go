@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -308,8 +309,29 @@ func TestGateControlAuthenticationAndConfigInvalidation(t *testing.T) {
 	}
 	bad := *client
 	bad.record.Token = strings.Repeat("0", 64)
-	if _, err = bad.Status(context.Background()); err == nil {
-		t.Fatal("unauthenticated control accepted")
+	if _, err = bad.Status(context.Background()); err == nil || errors.Is(err, ErrGateNotListening) {
+		t.Fatal("authentication failure accepted or classified as an absent controller", err)
+	}
+	fixtureGrant(t, g)
+	// Late control writes must not affect the newer checking session, even
+	// if the same configuration is still applied.
+	old := g.Status()
+	if err := g.BeginCheck(); err != nil {
+		t.Fatal(err)
+	}
+	check := g.Status()
+	if _, err = client.CloseObserved(t.Context(), old, "old sample"); !errors.Is(err, ErrObservationSuperseded) {
+		t.Fatal(err)
+	}
+	next, err := client.SetObservedFault(t.Context(), check, true)
+	if err != nil || !next.Fault {
+		t.Fatalf("failed to start current drill: %v", err)
+	}
+	if _, err = client.SetObservedFault(t.Context(), check, false); !errors.Is(err, ErrObservationSuperseded) || !g.Status().Fault {
+		t.Fatal("stale check changed current drill", err)
+	}
+	if _, err = client.CloseObserved(t.Context(), next, "done"); err != nil {
+		t.Fatal(err)
 	}
 	fixtureGrant(t, g)
 	longReason := strings.Repeat("故", 32<<10)
@@ -326,5 +348,63 @@ func TestGateControlAuthenticationAndConfigInvalidation(t *testing.T) {
 	}
 	if g.Status().Mode != GateClosed {
 		t.Fatal("changed configuration retained network authorization")
+	}
+	stop()
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err = client.Status(cancelled); err == nil || errors.Is(err, ErrGateNotListening) {
+		t.Fatal("canceled probe treated as evidence of a stopped controller", err)
+	}
+	if _, err = client.Status(t.Context()); !errors.Is(err, ErrGateNotListening) {
+		_, socketErr := os.Lstat(client.record.Socket)
+		t.Fatalf("stopped controller returned %v (socket absent: %v)", err, errors.Is(socketErr, os.ErrNotExist))
+	}
+}
+
+func TestStatusAfterWakeCommitsExpiredLeaseBeforeRecovery(t *testing.T) {
+	g := fixtureGate(t)
+	fixtureGrant(t, g)
+	g.mu.Lock()
+	epoch := g.epoch
+	oldContext := g.epochContext
+	g.timer.Stop()
+	// Sleep advanced wall time past the published deadline while the
+	// monotonic lease and its timer still have time left.
+	g.state.Until = time.Now().Round(0).Add(-time.Second)
+	g.mu.Unlock()
+	if g.Allows("tcp", netip.MustParseAddrPort("8.8.8.8:443")) {
+		t.Fatal("wall-expired lease allowed traffic before the next status poll")
+	}
+	expired := g.Status()
+	if expired.Mode != GateClosed || expired.Epoch != epoch+1 || expired.Report == nil || !expired.Until.IsZero() {
+		t.Fatalf("inconsistent expired lease: %+v", expired)
+	}
+	if oldContext.Err() == nil || expired.Reason != "检查或监测授权已到期" {
+		t.Fatal("expiry did not revoke the old operations and publish the recovery reason")
+	}
+	if next := g.Status(); next.Epoch != expired.Epoch || next.Mode != GateClosed {
+		t.Fatal("subsequent poll invalidated the scheduled recheck")
+	}
+	if err := g.Renew(expired.Report.ID); err == nil {
+		t.Fatal("expired report renewed without new checks")
+	}
+	fixtureGrant(t, g)
+	if got := g.Status(); got.Mode != GateOpen || got.Report.CheckID == expired.Report.CheckID {
+		t.Fatal("fresh checks did not restore access")
+	}
+}
+
+func TestGateElapsedDeadlineStillAppliesAfterWallClockMovesBack(t *testing.T) {
+	g := fixtureGate(t)
+	report := fixtureGrant(t, g)
+	g.mu.Lock()
+	g.timer.Stop()
+	g.leaseDeadline = time.Now().Add(-time.Second)
+	g.mu.Unlock()
+	if g.Allows("tcp", netip.MustParseAddrPort("8.8.8.8:443")) || g.Renew(report.ID) == nil {
+		t.Fatal("elapsed lease allowed traffic or renewal before the next status poll")
+	}
+	if got := g.Status(); got.Mode != GateClosed {
+		t.Fatal("expired monotonic deadline did not close the gate")
 	}
 }

@@ -13,7 +13,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 )
 
 // OldPrefix began every name 0.2 gave its VMs, in a Lima home it shared

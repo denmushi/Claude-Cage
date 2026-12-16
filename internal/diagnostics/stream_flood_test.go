@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -77,6 +78,14 @@ func TestStreamBatchRotationPreservesEvents(t *testing.T) {
 	s := New(t.TempDir())
 	s.fileBytes = 1200
 	s.maxBytes = 100000
+	// Rotated names carry the clock in nanoseconds. Windows' wall clock moves
+	// in ticks of up to 15.6 ms, so these 1200-byte files would rotate several
+	// times within one tick, where 5 MiB default files would need that much
+	// output in one tick. Advance the clock per reading, as a fine-grained
+	// clock would.
+	var tick atomic.Int64
+	start := time.Now()
+	s.now = func() time.Time { return start.Add(time.Duration(tick.Add(1)) * time.Microsecond) }
 	w := s.Stream("setup", "info")
 	var input strings.Builder
 	for i := 0; i < 200; i++ {

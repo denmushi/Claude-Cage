@@ -89,19 +89,26 @@ static void setError(NSError **error, NSString *text) {
 - (void)dealloc { if (_key) CFRelease(_key); }
 @end
 
+static NSURL *workspaceEntry(NSString *entry) {
+    if (!entry.length) return nil;
+    NSURLComponents *url = [NSURLComponents componentsWithString:entry];
+    if (![url.scheme isEqualToString:@"http"] || ![url.host isEqualToString:@"127.0.0.1"] ||
+        url.port.integerValue < 1 || url.port.integerValue > 65535 || url.user || url.password ||
+        ![url.path isEqualToString:@"/link-bootstrap"] || url.query || !url.fragment.length) return nil;
+    return url.URL;
+}
+
 @implementation CMConnection {
     CagemobileClient *_client;
 }
 + (instancetype)workspaceWithClient:(CagemobileClient *)client assets:(NSString *)assets error:(NSError **)error {
     NSError *failure = nil;
-    NSString *entry = [client startUI:assets error:&failure];
-    NSURLComponents *url = [NSURLComponents componentsWithString:entry];
-    if (failure || ![url.scheme isEqualToString:@"http"] || ![url.host isEqualToString:@"127.0.0.1"] ||
-        url.port.integerValue < 1 || url.port.integerValue > 65535 || url.user || url.password || !url.URL) {
+    NSURL *url = workspaceEntry([client startUI:assets error:&failure]);
+    if (failure || !url) {
         [client close:nil]; setError(error, @"无法打开手机工作台。"); return nil;
     }
     CMConnection *result = [[CMConnection alloc] init];
-    result->_client = client; result->_launchURL = url.URL;
+    result->_client = client; result->_launchURL = url;
     return result;
 }
 + (NSString *)pairCode:(NSString *)code relay:(NSString *)relay error:(NSError **)error {
@@ -157,6 +164,12 @@ static void setError(NSError **error, NSString *text) {
     @synchronized (self) { client = _client; }
     if (!client) return NO;
     return [client resume];
+}
+- (NSURL *)renewLaunchURL {
+    CagemobileClient *client;
+    @synchronized (self) { client = _client; }
+    NSURL *url = workspaceEntry([client renewUI]);
+    return [url.port isEqual:_launchURL.port] ? url : nil;
 }
 - (void)close {
     CagemobileClient *client;

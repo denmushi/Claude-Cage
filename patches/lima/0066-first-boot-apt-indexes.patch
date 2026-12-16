@@ -1,0 +1,60 @@
+Subject: [PATCH] cidata: skip source and translation indexes for boot dependencies
+
+diff --git a/pkg/cidata/cidata.TEMPLATE.d/boot.Linux/30-install-packages.sh b/pkg/cidata/cidata.TEMPLATE.d/boot.Linux/30-install-packages.sh
+index eb14518..ec41623 100644
+--- a/pkg/cidata/cidata.TEMPLATE.d/boot.Linux/30-install-packages.sh
++++ b/pkg/cidata/cidata.TEMPLATE.d/boot.Linux/30-install-packages.sh
+@@ -59,7 +59,11 @@ if head -c 4 "$(command -v apt-get)" | grep -qP '\x7fELF' >/dev/null 2>&1; then
+ 	if [ -n "${pkgs}" ]; then
+ 		DEBIAN_FRONTEND=noninteractive
+ 		export DEBIAN_FRONTEND
+-		apt-get update
++		# These boot dependencies only need binary package indexes. Limit
++		# this update without changing the guest's configured sources.
++		apt-get update \
++			-o Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false \
++			-o Acquire::Languages=none
+ 		# shellcheck disable=SC2086
+ 		apt-get install -y --no-upgrade --no-install-recommends -q ${pkgs}
+ 	fi
+diff --git a/pkg/cidata/template_test.go b/pkg/cidata/template_test.go
+index d68738d..f4a40fe 100644
+--- a/pkg/cidata/template_test.go
++++ b/pkg/cidata/template_test.go
+@@ -400,3 +400,36 @@ func TestTemplateRaisesSSHDMaxStartups(t *testing.T) {
+ 	}
+ 	t.Fatalf("sshd MaxStartups boot script missing from %v", paths)
+ }
++
++// #1451: the first-boot dependency install fetches only binary Packages
++// indexes, keeps signature checks, and leaves the user's apt config alone.
++func TestTemplateDependencyAptUpdateSkipsSourcesAndTranslations(t *testing.T) {
++	args := &TemplateArgs{
++		Name:       "default",
++		User:       "foo",
++		UID:        501,
++		Home:       "/home/foo.guest",
++		Shell:      "/bin/bash",
++		SSHPubKeys: []string{"ssh-rsa dummy foo@example.com"},
++		MountType:  "reverse-sshfs",
++		CACerts:    CACerts{RemoveDefaults: &defaultRemoveDefaults},
++	}
++	layout, err := ExecuteTemplateCIDataISO(args)
++	assert.NilError(t, err)
++	for _, f := range layout {
++		if f.Path != "boot/30-install-packages.sh" && f.Path != "boot.Linux/30-install-packages.sh" {
++			continue
++		}
++		b, err := io.ReadAll(f.Reader)
++		assert.NilError(t, err)
++		for _, line := range strings.Split(strings.ReplaceAll(string(b), "\\\n", " "), "\n") {
++			if strings.HasPrefix(strings.TrimSpace(line), "apt-get update") {
++				assert.Equal(t, strings.Join(strings.Fields(line), " "),
++					"apt-get update -o Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false -o Acquire::Languages=none")
++				return
++			}
++		}
++		t.Fatal("first-boot apt-get update missing")
++	}
++	t.Fatal("30-install-packages.sh missing from cidata layout")
++}

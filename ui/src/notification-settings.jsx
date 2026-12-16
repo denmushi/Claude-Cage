@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Bell, BellOff, CheckCircle2, ExternalLink, LoaderCircle, Send } from "lucide-react";
 import { api, native, nativeAvailable } from "./api";
 import { InlineSelect } from "./inline-select";
-import { useTranslation } from "./interface-language.mjs";
+import { activeInterfaceLanguage, defaultLanguage, useTranslation } from "./interface-language.mjs";
 import {
   defaultNotificationPreferences,
   normalizeNotificationPreferences,
@@ -185,7 +185,7 @@ export function NotificationSettings({ onUpdated }) {
   const modeOptions = [
     ["unfocused", tr("仅未聚焦时")],
     ["always", tr("始终")],
-    ["off", tr("关闭")],
+    ["off", activeInterfaceLanguage() === defaultLanguage ? tr("关闭") : tr("不发送通知")],
   ];
 
   return (

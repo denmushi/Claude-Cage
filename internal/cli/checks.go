@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sylvinus/agent-vm/internal/mounts"
-	"github.com/sylvinus/agent-vm/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/mounts"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 )
 
 // promptsDisabledBy is what turned the security questions off, if

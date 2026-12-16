@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/remotelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
 )
 
 // This exercises the real relay and peer transport together. It deliberately

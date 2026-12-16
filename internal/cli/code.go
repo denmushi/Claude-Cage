@@ -14,9 +14,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/sylvinus/agent-vm/internal/paths"
-	"github.com/sylvinus/agent-vm/internal/ui"
-	"github.com/sylvinus/agent-vm/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/ui"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 )
 
 // codePrep runs in the VM before the editor starts, the candidate ports as

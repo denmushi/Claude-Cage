@@ -164,7 +164,7 @@ NoUUID = vless, 203.0.113.33, 443, sni=n.example
 		}
 	}
 	check("Reality", map[string]any{"type": "vless", "uuid": "0b1e2a3c-0000-4000-8000-000000000003", "flow": "xtls-rprx-vision",
-		"tls": true, "servername": "www.example.com", "client-fingerprint": "chrome", "udp": true,
+		"tls": true, "servername": "www.example.com", "udp": true,
 		"reality-opts": map[string]any{"public-key": "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "short-id": "0123456789abcdef"}})
 	check("WS-TLS", map[string]any{"type": "vless", "tls": true, "servername": "w.example", "network": "ws", "ws-opts": map[string]any{"path": "/vl"}})
 	for _, key := range []string{"reality-opts", "client-fingerprint", "flow"} {

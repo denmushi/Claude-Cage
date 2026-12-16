@@ -14,6 +14,9 @@ func TestMacInspectionReportsDebianWorkbench(t *testing.T) {
 		t.Fatalf("Apple Silicon with hypervisor: %+v", ready)
 	}
 	missing := macInspection("arm64", 0, nil)
+	if missing.Undetermined {
+		t.Fatalf("a read kern.hv_support=0 is a result, not undetermined: %+v", missing)
+	}
 	if missing.Guest != Debian13 || missing.WorkbenchSupport != "supported" || missing.HostCheckPassed || !strings.Contains(missing.Detail, "未检测到 macOS 系统虚拟化") {
 		t.Fatalf("Apple Silicon without hypervisor: %+v", missing)
 	}
@@ -41,7 +44,7 @@ func TestMacInspectionDistinguishesProbeErrorsFromUnsupportedHost(t *testing.T) 
 			} {
 				t.Run(name, func(t *testing.T) {
 					r := macInspection(goarch, 0, probeErr)
-					if r.Guest != Debian13 || r.WorkbenchSupport != "supported" || r.HostCheckPassed {
+					if r.Guest != Debian13 || r.WorkbenchSupport != "supported" || r.HostCheckPassed || !r.Undetermined {
 						t.Fatalf("unexpected inspection for %s/%s: %+v", goarch, name, r)
 					}
 					if strings.Contains(r.Detail, "未检测到") || strings.Contains(r.Detail, "无法运行 Debian 工作台") {

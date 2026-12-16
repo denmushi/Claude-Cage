@@ -9,8 +9,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/appupdate"
-	"github.com/sylvinus/agent-vm/internal/workbench"
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate"
+	"github.com/Lee-xeo/Claude-Cage/internal/workbench"
 	"golang.org/x/term"
 )
 

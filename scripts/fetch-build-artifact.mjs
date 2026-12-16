@@ -48,11 +48,16 @@ function curl(url, file, resume) {
       "--speed-limit", "1", "--speed-time", "45",
       ...(resume ? ["--continue-at", "-"] : []), "--output", file,
       "--write-out", "%{http_code}", url,
-    ], { stdio: ["ignore", "pipe", "inherit"] });
-    let http = "";
+    ], { stdio: ["ignore", "pipe", process.platform === "win32" ? "pipe" : "inherit"] });
+    let http = "", stderr = "";
+    child.stderr?.on("data", chunk => {
+      process.stderr.write(chunk);
+      // Keep only curl's final diagnostic, not its entire progress history.
+      stderr = (stderr + chunk.toString()).slice(-4096);
+    });
     child.stdout.setEncoding("utf8").on("data", chunk => { http += chunk; });
     child.once("error", reject);
-    child.once("close", code => done({ code, http }));
+    child.once("close", code => done({ code, http, stderr }));
   });
 }
 
@@ -101,7 +106,12 @@ export async function fetchBuildArtifact(url, expected, destination, transfer = 
     for (let attempt = 1, transfers = 1; attempt <= 4 && transfers <= maxTransfers; attempt++, transfers++) {
       const before = await size(part) ?? 0;
       const resume = before > 0;
-      const { code, http } = await transfer(downloadURL, part, resume);
+      const { code, http, stderr } = await transfer(downloadURL, part, resume);
+      // Schannel could not acquire local credentials. Let the existing Windows
+      // fallback try the same pinned download without weakening TLS checks.
+      if (code === 35 && /\b(?:SEC_E_NO_CREDENTIALS|0x8009030e)\b/i.test(stderr ?? "")) {
+        throw new Error(`Could not download ${name} (curl exit ${code}, Schannel credentials unavailable).`);
+      }
       if (permanentHTTPFailure(code, http) && !(resume && http === "416")) {
         // A missing or forbidden object does not appear on retry.
         throw new Error(`Could not download ${name} (curl exit ${code}, HTTP ${http}).`);

@@ -9,22 +9,21 @@ param(
 )
 . (Join-Path $PSScriptRoot 'windows-common.ps1')
 
-function Assert-NoCageDataInBuildOutput {
-    param([string]$Directory)
-
-    $dataPath = Join-Path $Directory 'CageData'
-    if (Test-Path -LiteralPath $dataPath) {
-        throw "Build output contains CageData user data at '$dataPath'. Choose a separate -OutputDirectory or move the storage using Cage Settings."
-    }
-}
-
 $repository = Split-Path $PSScriptRoot -Parent
-if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repository '_output/windows-amd64/app' }
+# Renaming a directory requires the same volume. Keep the default staging
+# location for CI and stage custom builds next to their destination.
+if ($OutputDirectory) {
+    $OutputDirectory = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($OutputDirectory))
+    $stageBase = Split-Path $OutputDirectory -Parent
+} else {
+    $stageBase = Join-Path $repository '_output'
+    $OutputDirectory = Join-Path $stageBase 'windows-amd64/app'
+}
 if (-not $DependencyCache) { $DependencyCache = Join-Path $repository '_output/windows-deps' }
-$OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 if (Test-Path -LiteralPath (Join-Path $OutputDirectory 'Uninstall.exe')) { throw 'Do not build over an installed application. Choose a separate output directory and use the installer to upgrade.' }
 Assert-NoCageDataInBuildOutput $OutputDirectory
 Assert-WindowsWorkbenchTestBase
+Assert-WindowsRepositoryLinks $repository
 Assert-WindowsInteractiveDesktop
 Assert-WindowsBuildDirectoryIntegrity $repository
 if (Test-Path -LiteralPath $OutputDirectory) { Assert-WindowsBuildDirectoryIntegrity $OutputDirectory }
@@ -53,16 +52,19 @@ $node = $tools['Node.js']
 $sevenZip = $tools['7-Zip']
 Assert-SevenZipFormats $sevenZip
 $dependencies = Get-Content -LiteralPath (Join-Path $repository 'packaging/windows/dependencies.json') -Raw | ConvertFrom-Json
-$stage = Join-Path $repository ("_output/windows-build-" + [guid]::NewGuid().ToString('N'))
+$stage = Join-Path $stageBase ("windows-build-" + [guid]::NewGuid().ToString('N'))
 $retainStage = $false
 $savedGoOS, $savedGoArch, $savedCGO = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Push-Location $repository
 try {
+    # Collecting licenses copies into this stage near the end of the build.
+    Assert-NodeFileCopy $node $repository (Join-Path $stage 'node-copy-check')
     $sdk = (Get-Content -LiteralPath 'global.json' -Raw | ConvertFrom-Json).sdk.version
     try { $actualSdk = (& $dotnet '--version' | Select-Object -Last 1) }
     catch { throw "Install .NET SDK $sdk from global.json before building. $($_.Exception.Message)" }
     if ($actualSdk -ne $sdk) { throw "Expected .NET SDK $sdk from global.json; found $actualSdk." }
+    if ($IsWindows) { Assert-WindowsCSharpCompiler $dotnet $sdk }
     foreach ($module in @('.', 'tools/tailnet')) {
         Push-Location $module
         try {
@@ -72,9 +74,9 @@ try {
         } finally { Pop-Location }
     }
     $qemuBuilt = & (Join-Path $PSScriptRoot 'build-qemu-windows.ps1') -DependencyCache $DependencyCache -UseFingerprintCache
-    Invoke-BuildTool $node @('scripts/bundle-cloud-kit.mjs', '--prefetch')
+    Get-WindowsCloudKitDependencies $node
     if (-not $SkipUI) {
-        Invoke-BuildTool $tools['npm'] @('--prefix', 'ui', 'ci', '--no-audit', '--no-fund')
+        Invoke-BuildTool $tools['npm'] @('--prefix', 'ui', 'ci', '--include=dev', '--no-audit', '--no-fund')
         Invoke-BuildTool $tools['npm'] @('run', '--prefix', 'ui', 'build')
     } else {
         Invoke-BuildTool $node @('ui/scripts/verify-build.mjs')
@@ -111,7 +113,7 @@ try {
     $env:GOARCH = 'amd64'
     $env:GOOS = 'windows'
     $tags = 'external_hcs,external_wsl2,yq_noxml,yq_nolua,yq_noini,yq_nohcl,yq_notoml,yq_noprops,yq_nocsv,yq_nouri,yq_nobase64,yq_nosh,yq_noshell'
-    $ldflags = "-s -w -X github.com/sylvinus/agent-vm/internal/version.Version=$version -X github.com/lima-vm/lima/v2/pkg/version.Version=$limaVersion"
+    $ldflags = "-s -w -X github.com/Lee-xeo/Claude-Cage/internal/version.Version=$version -X github.com/lima-vm/lima/v2/pkg/version.Version=$limaVersion"
     Invoke-BuildTool $go @('build', '-trimpath', '-tags', $tags, '-ldflags', $ldflags, '-o', (Join-Path $resources 'cage.exe'), './cmd/cage')
     $savedVerifyTemp = $env:TEMP; $savedVerifyTmp = $env:TMP
     try {
@@ -144,6 +146,30 @@ try {
     foreach ($serverFile in @('sshd.exe', 'sshd-session.exe', 'sshd-auth.exe', 'install-sshd.ps1', 'uninstall-sshd.ps1')) {
         Remove-Item -LiteralPath (Join-Path $sshTarget $serverFile) -Force -ErrorAction SilentlyContinue
     }
+    # Windows 10's inbox conhost drops fullscreen mouse tracking. The DLL
+    # hosts OpenConsole.exe only when that executable sits beside it. A
+    # missing or unsigned file fails the build. At runtime, Windows 10
+    # fails the terminal instead of falling back to the inbox host.
+    $conptyArchive = Get-VerifiedDependency $dependencies.conpty $DependencyCache
+    $conptyStage = Join-Path $stage 'conpty'
+    Expand-BuildArchive $conptyArchive $conptyStage $sevenZip
+    $conptyDLL = Join-Path $conptyStage 'runtimes/win-x64/native/conpty.dll'
+    $conptyConsole = Join-Path $conptyStage 'build/native/runtimes/x64/OpenConsole.exe'
+    foreach ($file in @($conptyDLL, $conptyConsole)) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "ConPTY archive lacks $file" }
+        $signature = Get-AuthenticodeSignature -LiteralPath $file
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+            throw "ConPTY file is not signed by Microsoft: $file ($($signature.Status))"
+        }
+    }
+    $conptyTarget = Join-Path $resources 'runtime/conpty'
+    New-Item -ItemType Directory -Path $conptyTarget -Force | Out-Null
+    Copy-Item -LiteralPath $conptyDLL -Destination (Join-Path $conptyTarget 'conpty.dll')
+    Copy-Item -LiteralPath $conptyConsole -Destination (Join-Path $conptyTarget 'OpenConsole.exe')
+    $conptyNotices = Join-Path $resources 'licenses/conpty'
+    New-Item -ItemType Directory -Path $conptyNotices -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repository 'packaging/windows/conpty-license.txt') -Destination (Join-Path $conptyNotices 'LICENSE')
+    [IO.File]::WriteAllText((Join-Path $conptyNotices 'NOTICE'), "Microsoft Windows Console ConPTY $($dependencies.conpty.version), unmodified separate binaries.`nSource: $($dependencies.conpty.source)`nLicense: MIT. The text is the Windows Terminal LICENSE.`nOpenConsole.exe is installed beside conpty.dll. Windows 10 requires this pair and fails the terminal if it is missing or cannot be loaded; it does not fall back to the inbox console host. Windows 11 and later keep the system host. macOS and Linux do not ship these binaries because those hosts use a POSIX PTY.`n")
     $qemuArchive = Get-VerifiedDependency $dependencies.qemu $DependencyCache
     $qemuTarget = [IO.Path]::GetFullPath((Join-Path $resources 'runtime/qemu'))
     Expand-BuildArchive $qemuArchive $qemuTarget $sevenZip
@@ -230,24 +256,7 @@ try {
         Write-Warning "Workbench acceptance failed. Build candidate retained at $app"
         throw
     }
-    # Cage may have initialized storage in the old build while this build was running.
-    Assert-NoCageDataInBuildOutput $OutputDirectory
-    $previousOutput = $null
-    if (Test-Path -LiteralPath $OutputDirectory) {
-        $marker = Join-Path $OutputDirectory 'Cage.install-id'
-        if (-not (Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw) -ne 'io.github.lee-xeo.claude-cage') {
-            throw 'Output directory exists and is not a Cage build.'
-        }
-        $previousOutput = $OutputDirectory + '.previous-' + [guid]::NewGuid().ToString('N')
-        Move-Item -LiteralPath $OutputDirectory -Destination $previousOutput
-    }
-    New-Item -ItemType Directory -Path (Split-Path $OutputDirectory -Parent) -Force | Out-Null
-    try { Move-Item -LiteralPath $app -Destination $OutputDirectory }
-    catch {
-        if ($previousOutput -and -not (Test-Path -LiteralPath $OutputDirectory)) { Move-Item -LiteralPath $previousOutput -Destination $OutputDirectory }
-        throw
-    }
-    if ($previousOutput) { Remove-Item -LiteralPath $previousOutput -Recurse -Force }
+    Publish-WindowsBuild -Candidate $app -OutputDirectory $OutputDirectory
     Write-Host "Built Windows x64 application: $OutputDirectory"
 } finally {
     Pop-Location

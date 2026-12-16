@@ -21,7 +21,7 @@ for (const [platform, guestSystem] of [["windows", "windows-11"], ["darwin", "ma
       requests++;
       if (pending) await new Promise(resolve => { release = resolve; });
       if (httpFailure) return route.fulfill({ status: 503, contentType: "text/plain; charset=utf-8", body: message });
-      return route.fulfill({ json: { sessions: [{ id: "error-history", title: "保留的历史会话", workspace: "/Users/shihao/.claude-cage-workspace" }], notice: message } });
+      return route.fulfill({ json: { sessions: [{ id: "error-history", title: "保留的历史会话", running: true, workspace: "/Users/shihao/.claude-cage-workspace" }], notice: message } });
     },
   });
   const { page, browser, errors } = fixture;
@@ -67,12 +67,18 @@ for (const [platform, guestSystem] of [["windows", "windows-11"], ["darwin", "ma
     }
 
     await page.evaluate(() => document.documentElement.style.setProperty("font-size", "14px"));
+    message = "";
+    await retry.click();
+    await card.waitFor({ state: "hidden" });
+    const occupied = page.getByRole("button", { name: "保留的历史会话", exact: true });
+    assert.equal(await occupied.isDisabled(), true, "the server marked this session as occupied");
+
     message = "会话服务连接中断，请重试";
     httpFailure = true;
-    await retry.click();
+    await page.evaluate(() => window.dispatchEvent(new Event("cage-cli-sessions-changed")));
     await alert.getByText(message, { exact: true }).waitFor();
     await page.waitForFunction(() => document.querySelector(".sidebar-session-error > button")?.disabled === false);
-    assert.equal(await page.getByRole("button", { name: "保留的历史会话", exact: true }).count(), 1, "HTTP failure discarded saved history");
+    assert.equal(await occupied.isDisabled(), true, "HTTP failure unlocked an occupied session");
 
     pending = true;
     await retry.focus();

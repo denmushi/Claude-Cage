@@ -20,8 +20,12 @@ func (s Store) nodePassword(id string) string {
 // NodeEndpoint uses the same private core as the environment. Each credential
 // matches one outbound node, and cannot select the global proxy group.
 func (s Store) NodeEndpoint(id string) (string, error) {
-	if _, ok := s.Find(id); !ok {
+	n, ok := s.Find(id)
+	if !ok {
 		return "", errors.New("账号绑定的代理节点已移除，请重新选择")
+	}
+	if n.NeedsRelay() {
+		return "", ErrRelayRequired
 	}
 	if s.BlockedNodes()[id] != "" {
 		return "", ErrLocalProxyNode

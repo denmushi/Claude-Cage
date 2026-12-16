@@ -30,7 +30,7 @@ func TestResourceProbeCommand(t *testing.T) {
 			"-o", "IdentityFile=private-instance-key",
 		}
 	}
-	want = append(want, "-o", "ConnectTimeout=2", "-o", "ClearAllForwardings=yes", "-T", "-p", "60022", "127.0.0.1", "--", probe)
+	want = append(want, "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes", "-T", "-p", "60022", "127.0.0.1", "--", probe)
 	if !slices.Equal(cmd.Args[1:], want) {
 		t.Fatalf("probe arguments: got %q, want %q", cmd.Args[1:], want)
 	}

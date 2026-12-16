@@ -1,14 +1,24 @@
 """Read local Claude Code usage; persist counters, never transcript content."""
 import datetime as dt
+from functools import cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import sqlite3
 import stat
 import sys
 import time
+
+
+def data_root(home):
+    # Environments whose components predate the current names keep the data
+    # under the former one until their next update moves it.
+    current = home / ".local/share/workbench"
+    former = home / ".local/share/cage"
+    return former if not os.path.lexists(current) and former.is_dir() else current
 
 FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 MAX_LINE = 4 << 20
@@ -56,7 +66,28 @@ def sources(home, accounts):
                 yield entry.name, entry / "config"
 
 
-def transcripts(config):
+@cache
+def recovery_resolver():
+    # The controller executes the collector as an inline script in the guest.
+    # Tests and direct execution use the same runtime from the checkout.
+    filename = globals().get("__file__")
+    runtime = Path(filename).resolve().parent.parent / "cage/client_runtime.py" if filename else Path("/usr/local/bin/client_runtime.py")
+    try:
+        return runpy.run_path(str(runtime)).get("recovered_transcript")
+    except OSError:
+        return None
+
+
+def transcript_source(home, path):
+    if ordinary(path):
+        return path if path.is_file() else None
+    if os.name == "posix" and path.is_symlink():
+        resolve = recovery_resolver()
+        return resolve(home, path) if resolve else None
+    return None
+
+
+def transcripts(home, config):
     if not ordinary(config):
         return
     projects = config / "projects"
@@ -68,16 +99,18 @@ def transcripts(config):
         if not ordinary(project) or not project.is_dir():
             continue
         for item in sorted(project.iterdir()):
-            if not ordinary(item):
-                continue
-            if item.is_file() and item.suffix == ".jsonl" and ".orphaned-" not in item.name:
-                yield item
-            elif item.is_dir():
+            if ordinary(item) and item.is_dir():
                 agents = item / "subagents"
                 if agents.is_dir() and ordinary(agents):
                     for child in sorted(agents.iterdir()):
-                        if ordinary(child) and child.is_file() and child.suffix == ".jsonl":
-                            yield child
+                        if child.suffix == ".jsonl":
+                            source = transcript_source(home, child)
+                            if source is not None:
+                                yield child, source
+            elif item.suffix == ".jsonl" and ".orphaned-" not in item.name:
+                source = transcript_source(home, item)
+                if source is not None:
+                    yield item, source
 
 
 def usage_record(row, cutoff, now):
@@ -204,13 +237,13 @@ def collect(root, home, accounts, cutoff=0, scan=True):
         now = time.time()
         if scan:
             for source, config in sources(home, accounts):
-                for path in transcripts(config):
+                for path, backing in transcripts(home, config):
                     if scanned_bytes >= MAX_BYTES or time.monotonic() > deadline:
                         pending = True
                         break
                     file_key = digest(source + ":" + str(path.relative_to(config)))
                     try:
-                        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+                        fd = os.open(backing, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
                         with os.fdopen(fd, "rb") as stream:
                             info = os.fstat(stream.fileno())
                             if not stat.S_ISREG(info.st_mode):
@@ -296,8 +329,8 @@ def main():
         root = Path(os.environ["CAGE_CLI_STATE_ROOT"]).parent / "token-usage"
         accounts = Path(os.environ["CAGE_CLI_ACCOUNT_ROOT"])
     else:
-        root = home / ".local/share/cage/token-usage"
-        accounts = home / ".local/share/cage/claude-accounts"
+        root = data_root(home) / "token-usage"
+        accounts = data_root(home) / "claude-accounts"
     print(json.dumps(collect(root, home, accounts, cutoff, request.get("scan", True)), separators=(",", ":")))
 
 

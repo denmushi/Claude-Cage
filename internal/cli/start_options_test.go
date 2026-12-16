@@ -5,16 +5,20 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/vm"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 func TestStartArgsResetAndReuse(t *testing.T) {
 	se := newStartEnv(t)
 	se.base()
 	plain, err := StartArgs(nil)
-	if err != nil || !slices.Equal(plain, []string{"run", "true"}) {
+	if err != nil || !slices.Equal(plain, []string{"--repair", "run", "true"}) {
 		t.Fatalf("plain start: %q %v", plain, err)
+	}
+	explicit, err := StartArgs([]string{"--repair"})
+	if err != nil || !slices.Equal(explicit, plain) {
+		t.Fatalf("--repair: %q %v", explicit, err)
 	}
 	if code := se.run(plain...); code != 0 {
 		t.Fatalf("initial start: %d %s", code, se.out())
@@ -24,9 +28,9 @@ func TestStartArgsResetAndReuse(t *testing.T) {
 	if code := se.run(plain...); code != 0 || se.fake.VMs[name] != original || strings.Contains(se.fake.CallLog(), "clone ") || strings.Contains(se.fake.CallLog(), "delete ") {
 		t.Fatalf("plain start replaced the VM: %d %s\n%s", code, se.out(), se.fake.CallLog())
 	}
-	reset, err := StartArgs([]string{"--reset"})
-	if err != nil {
-		t.Fatal(err)
+	reset, err := StartArgs([]string{"--reset", "--repair"})
+	if err != nil || !slices.Equal(reset, []string{"--reset", "--repair", "run", "true"}) {
+		t.Fatalf("reset: %q %v", reset, err)
 	}
 	if code := se.run(reset...); code != 0 || se.fake.VMs[name] == original || se.fake.VMs[name].Status != vm.Running {
 		t.Fatalf("reset did not replace and start the VM: %d %s", code, se.out())

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,9 +33,17 @@ import (
 const version = "1.104.5"
 
 type settings struct {
-	Enabled    bool     `json:"enabled"`
-	Keys       []string `json:"keys"`
-	ControlURL string   `json:"control_url,omitempty"`
+	Enabled    bool                    `json:"enabled"`
+	Keys       []string                `json:"keys"`
+	ControlURL string                  `json:"control_url,omitempty"`
+	Names      map[string]deviceRename `json:"device_names,omitempty"`
+}
+
+type deviceRename struct {
+	// Name is the device name last given to the network; RenamedFrom, until
+	// the user has seen it, the one it had before.
+	Name        string `json:"name,omitempty"`
+	RenamedFrom string `json:"renamed_from,omitempty"`
 }
 type request struct {
 	Action     string  `json:"action"`
@@ -74,6 +83,8 @@ type state struct {
 	Error      string         `json:"error,omitempty"`
 	ProxyURL   string         `json:"proxy_url,omitempty"`
 	Forwards   []forwardState `json:"forwards"`
+	// RenamedFrom is the device's former name, once, after it was renamed.
+	RenamedFrom string `json:"renamed_from,omitempty"`
 }
 type node struct {
 	mu          sync.Mutex
@@ -87,9 +98,203 @@ type node struct {
 	forwards    map[string]*tailnetForward
 }
 
+func dataPaths(home string) (current, former string) {
+	return filepath.Join(home, ".config", "tailnet"), filepath.Join(home, ".config", "cage-tailnet")
+}
+
+// dataDir locates the running node's files for dial and browser callbacks.
 func dataDir() string {
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "cage-tailnet")
+	current, former := dataPaths(home)
+	if _, err := os.Stat(current); os.IsNotExist(err) {
+		if info, err := os.Stat(former); err == nil && info.IsDir() {
+			return former
+		}
+	}
+	return current
+}
+
+func openNodeLock(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, "node.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockState(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// Keep the former lock for the node's lifetime so an older helper cannot
+// start using the preserved copy of the same identity after migration.
+func lockNodeData(home string) (string, func(), error) {
+	current, former := dataPaths(home)
+	var locks []*os.File
+	release := func() {
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].Close()
+		}
+	}
+	formerInfo, err := os.Stat(former)
+	if err != nil && !os.IsNotExist(err) {
+		return "", nil, err
+	}
+	if formerInfo != nil && formerInfo.IsDir() {
+		lock, err := openNodeLock(former)
+		if err != nil {
+			return "", nil, err
+		}
+		locks = append(locks, lock)
+		currentInfo, err := os.Stat(current)
+		if os.IsNotExist(err) && copyStateDir(former, current) != nil {
+			return former, release, nil
+		}
+		if currentInfo != nil && os.SameFile(formerInfo, currentInfo) {
+			return current, release, nil
+		}
+	}
+	if err := os.MkdirAll(current, 0700); err != nil {
+		release()
+		return "", nil, err
+	}
+	lock, err := openNodeLock(current)
+	if err != nil {
+		release()
+		return "", nil, err
+	}
+	locks = append(locks, lock)
+	return current, release, nil
+}
+
+// copyStateDir copies the folder from to to, by way of a temporary folder
+// beside to that is checked against from before it takes to's name. Another
+// process that got there first wins; its copy is used.
+func copyStateDir(from, to string) error {
+	from, err := filepath.EvalSymlinks(from)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0700); err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(filepath.Dir(to), filepath.Base(to)+".copy-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	files := 0
+	err = filepath.WalkDir(from, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(from, path)
+		if err != nil || relative == "." {
+			return err
+		}
+		if transientNodeFile(relative) {
+			return nil
+		}
+		target := filepath.Join(staging, relative)
+		info, err := entry.Info()
+		switch {
+		case err != nil:
+			return err
+		case entry.IsDir():
+			return os.Mkdir(target, info.Mode().Perm()|0700)
+		case !info.Mode().IsRegular():
+			return fmt.Errorf("%s is not a regular file", path)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		files++
+		return writeSyncedFile(target, data, info.Mode().Perm())
+	})
+	if err != nil {
+		return err
+	}
+	// Every file read back equal before the copy is used.
+	checked := 0
+	err = filepath.WalkDir(from, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		relative, _ := filepath.Rel(from, path)
+		if transientNodeFile(relative) {
+			return nil
+		}
+		original, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		copied, err := os.ReadFile(filepath.Join(staging, relative))
+		if err != nil || !bytes.Equal(original, copied) {
+			return fmt.Errorf("the copy of %s differs", relative)
+		}
+		checked++
+		return nil
+	})
+	if err != nil || checked != files {
+		return fmt.Errorf("the copy could not be checked: %v", err)
+	}
+	if err := protectStateDir(staging); err != nil {
+		return err
+	}
+	if err := os.Rename(staging, to); err != nil {
+		if _, exists := os.Stat(to); exists == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func transientNodeFile(relative string) bool {
+	return relative == "node.lock" || relative == "control.json"
+}
+
+func writeSyncedFile(path string, data []byte, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// deviceName is the name the device has on the network: this system's
+// name, without the parts that only said how it was set up.
+func deviceName() string {
+	hostname, _ := os.Hostname()
+	return deviceNameFrom(hostname)
+}
+
+func deviceNameFrom(hostname string) string {
+	var parts []string
+	for _, part := range strings.Split(strings.ToLower(hostname), "-") {
+		if part != "" && part != "cage" && part != "lima" {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) == 0 {
+		return "debian"
+	}
+	return strings.Join(parts, "-")
+}
+
+// formerDeviceName is the name earlier versions gave the device.
+func formerDeviceName() string {
+	hostname, _ := os.Hostname()
+	return "cage-" + strings.TrimPrefix(hostname, "cage-")
 }
 func newNode(dir string) (*node, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -100,8 +305,13 @@ func newNode(dir string) (*node, error) {
 	}
 	n := &node{dir: dir, connections: map[net.Conn]bool{}}
 	b, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	disk := struct {
+		*settings
+		// Earlier helpers recorded the selected server's name here.
+		deviceRename
+	}{settings: &n.config}
 	if err == nil {
-		err = json.Unmarshal(b, &n.config)
+		err = json.Unmarshal(b, &disk)
 	}
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -113,6 +323,14 @@ func newNode(dir string) (*node, error) {
 		return nil, err
 	}
 	n.config.ControlURL = controlURL
+	if disk.deviceRename != (deviceRename{}) {
+		if _, exists := n.config.Names[controlURL]; !exists {
+			if n.config.Names == nil {
+				n.config.Names = make(map[string]deviceRename)
+			}
+			n.config.Names[controlURL] = disk.deviceRename
+		}
+	}
 	return n, nil
 }
 func (n *node) save() error {
@@ -123,6 +341,26 @@ func (n *node) save() error {
 	}
 	return os.Rename(p, filepath.Join(n.dir, "settings.json"))
 }
+
+func (n *node) saveDeviceRename(rename deviceRename) error {
+	names := n.config.Names
+	if names == nil {
+		names = make(map[string]deviceRename)
+		n.config.Names = names
+	}
+	controlURL := n.config.ControlURL
+	previous, present := names[controlURL]
+	names[controlURL] = rename
+	if err := n.save(); err != nil {
+		if present {
+			names[controlURL] = previous
+		} else {
+			delete(names, controlURL)
+		}
+		return err
+	}
+	return nil
+}
 func (n *node) start() error {
 	if n.server != nil {
 		return nil
@@ -131,41 +369,47 @@ func (n *node) start() error {
 	if err != nil {
 		return err
 	}
-	hostname, err := nodeHostname(dir)
+	name, err := n.resolveDeviceName(dir)
 	if err != nil {
 		return err
 	}
 	configureLogUpload(n.config.ControlURL)
-	s := &tsnet.Server{Dir: dir, Hostname: hostname, ControlURL: n.config.ControlURL, UserLogf: func(string, ...any) {}}
+	s := &tsnet.Server{Dir: dir, Hostname: name, ControlURL: n.config.ControlURL, UserLogf: func(string, ...any) {}}
 	return n.startServer(s)
 }
 
-// plainHostnameMarker marks a node identity created with the plain host name.
+// plainHostnameMarker marks a node identity created without the legacy cage- prefix.
 const plainHostnameMarker = "hostname-plain"
 
-// nodeHostname is the name this node registers with its control server. New
-// identities use the computer's own name with no product prefix. Identities
-// created by earlier versions registered as "cage-<name>" and keep it: a new
-// name would change their MagicDNS name and break existing SSH configurations
-// and bookmarks.
-func nodeHostname(stateDir string) (string, error) {
-	hostname, _ := os.Hostname()
-	hostname = strings.TrimPrefix(strings.TrimSpace(hostname), "cage-")
-	if hostname == "" {
-		hostname = "linux"
+func (n *node) resolveDeviceName(stateDir string) (string, error) {
+	name := deviceName()
+	rename := n.config.Names[n.config.ControlURL]
+	if name != rename.Name {
+		// A device that has been on the network under an earlier name is
+		// renamed; the user is told once.
+		previous := rename.Name
+		if previous == "" {
+			if _, err := os.Stat(filepath.Join(stateDir, "tailscaled.state")); err == nil {
+				if _, err := os.Stat(filepath.Join(stateDir, plainHostnameMarker)); err == nil {
+					host, _ := os.Hostname()
+					previous = strings.TrimPrefix(strings.TrimSpace(host), "cage-")
+					if previous == "" {
+						previous = "linux"
+					}
+				} else {
+					previous = formerDeviceName()
+				}
+			}
+		}
+		if previous != "" && previous != name {
+			rename.RenamedFrom = previous
+		}
+		rename.Name = name
+		if err := n.saveDeviceRename(rename); err != nil {
+			return "", err
+		}
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, plainHostnameMarker)); err == nil {
-		return hostname, nil
-	}
-	if _, err := os.Stat(filepath.Join(stateDir, "tailscaled.state")); err == nil {
-		return "cage-" + hostname, nil
-	} else if !os.IsNotExist(err) {
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(stateDir, plainHostnameMarker), nil, 0600); err != nil {
-		return "", err
-	}
-	return hostname, nil
+	return name, nil
 }
 
 // userNoLogs keeps a TS_NO_LOGS_NO_SUPPORT value set for this process by the
@@ -237,7 +481,8 @@ func (n *node) stop() {
 }
 func (n *node) snapshot(ctx context.Context) (state, error) {
 	username := currentUser()
-	out := state{Installed: true, Version: version, Enabled: n.config.Enabled, Backend: "Stopped", ControlURL: n.config.ControlURL, IPs: []string{}, Peers: []peer{}, Keys: n.config.Keys, User: username, SSHPort: 22}
+	out := state{Installed: true, Version: version, Enabled: n.config.Enabled, Backend: "Stopped", ControlURL: n.config.ControlURL, IPs: []string{}, Peers: []peer{}, Keys: n.config.Keys, User: username, SSHPort: 22,
+		RenamedFrom: n.config.Names[n.config.ControlURL].RenamedFrom}
 	if out.Keys == nil {
 		out.Keys = []string{}
 	}
@@ -419,6 +664,14 @@ func (n *node) run(ctx context.Context, r request) (state, error) {
 		if err := n.save(); err != nil {
 			return state{}, err
 		}
+	case "acknowledge-rename":
+		rename := n.config.Names[n.config.ControlURL]
+		if rename.RenamedFrom != "" {
+			rename.RenamedFrom = ""
+			if err := n.saveDeviceRename(rename); err != nil {
+				return state{}, err
+			}
+		}
 	default:
 		return state{}, errors.New("Tailscale 操作无效")
 	}
@@ -563,13 +816,32 @@ func (n *node) writeSSHConfig(peers []peer) error {
 		return err
 	}
 	path := filepath.Join(sshDir, "config")
-	include := "Include \"" + filepath.ToSlash(filepath.Join(n.dir, "ssh_config")) + "\""
+	includeLine := func(dir string) string {
+		return "Include \"" + filepath.ToSlash(filepath.Join(dir, "ssh_config")) + "\""
+	}
+	_, former := dataPaths(home)
+	include, formerInclude := includeLine(n.dir), includeLine(former)
 	existing, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if !strings.Contains(string(existing), include) {
-		return os.WriteFile(path, append([]byte(include+"\n"), existing...), 0600)
+	// An include of the folder's former name goes; the folder itself stays.
+	var kept []string
+	hasInclude := false
+	for _, line := range strings.SplitAfter(string(existing), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == formerInclude && formerInclude != include {
+			continue
+		}
+		hasInclude = hasInclude || trimmed == include
+		kept = append(kept, line)
+	}
+	rest := strings.Join(kept, "")
+	if !hasInclude {
+		rest = include + "\n" + rest
+	}
+	if rest != string(existing) {
+		return os.WriteFile(path, []byte(rest), 0600)
 	}
 	return nil
 }
@@ -615,12 +887,33 @@ func main() {
 			os.Exit(2)
 		}
 		if err := dial(os.Args[2], os.Args[3]); err != nil {
-			fmt.Fprintln(os.Stderr, "Tailscale 连接失败，请检查私网连接与目标 SSH 服务")
+			if errors.Is(err, errNodeNotRunning) {
+				fmt.Fprintln(os.Stderr, "Tailscale 尚未启动，请启动后重试")
+			} else {
+				fmt.Fprintln(os.Stderr, "Tailscale 连接失败，请检查私网连接与目标 SSH 服务")
+			}
 			os.Exit(1)
 		}
 		return
 	}
-	n, err := newNode(dataDir())
+	asMCP := len(os.Args) == 2 && os.Args[1] == "mcp"
+	home, _ := os.UserHomeDir()
+	var dir string
+	var release func()
+	// A reloaded MCP server may start while the previous node is stopping.
+	for attempt := 0; ; attempt++ {
+		var err error
+		dir, release, err = lockNodeData(home)
+		if err == nil {
+			break
+		}
+		if !asMCP || attempt >= 40 {
+			os.Exit(1)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	defer release()
+	n, err := newNode(dir)
 	if err != nil {
 		os.Exit(1)
 	}
@@ -628,20 +921,6 @@ func main() {
 	for _, key := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TSNET_FORCE_LOGIN", "TS_CONTROL_URL"} {
 		_ = os.Unsetenv(key)
 	}
-	asMCP := len(os.Args) == 2 && os.Args[1] == "mcp"
-	lock, err := os.OpenFile(filepath.Join(n.dir, "node.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		os.Exit(1)
-	}
-	// One node at a time. Started as an MCP server it may come up while the
-	// one before it is still going down, so it waits a little for its turn.
-	for attempt := 0; lockState(lock) != nil; attempt++ {
-		if !asMCP || attempt >= 40 {
-			os.Exit(1)
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	defer lock.Close()
 	if n.config.Enabled {
 		_ = n.start()
 	}

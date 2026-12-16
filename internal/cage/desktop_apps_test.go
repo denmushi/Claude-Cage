@@ -12,6 +12,7 @@ import (
 // application's opener on standard input; any other scheme keeps going to
 // the file broker as before.
 func TestGuestOpenHandsAppSchemesToTheirApplication(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bin")
 	if err := os.Mkdir(bin, 0755); err != nil {
@@ -24,8 +25,8 @@ func TestGuestOpenHandsAppSchemesToTheirApplication(t *testing.T) {
 	opener := filepath.Join(dir, "opener")
 	files := filepath.Join(dir, "files")
 	for path, body := range map[string]string{
-		opener:                    "#!/bin/sh\nprintf 'app %s %s\\n' \"$*\" \"$(cat)\"",
-		files:                     "#!/bin/sh\nprintf 'files %s\\n' \"$*\"",
+		opener:                     "#!/bin/sh\nprintf 'app %s %s\\n' \"$*\" \"$(cat)\"",
+		files:                      "#!/bin/sh\nprintf 'files %s\\n' \"$*\"",
 		filepath.Join(bin, "sudo"): "#!/bin/sh\nshift 4\nexec \"$@\"",
 		filepath.Join(bin, "id"):   "#!/bin/sh\nprintf '%s' \"$TEST_IDENTITY\"",
 	} {
@@ -34,13 +35,13 @@ func TestGuestOpenHandsAppSchemesToTheirApplication(t *testing.T) {
 		}
 	}
 	script := strings.NewReplacer("/usr/local/lib/desktop-apps/schemes", registry, "/usr/local/bin/desktop-app-open", opener,
-		"/usr/local/bin/cage-desktop-files", files).Replace(guestOpen)
+		"/usr/local/libexec/desktop-files", files).Replace(guestOpen)
 	for _, identity := range []string{"cage", "cage-browser"} {
 		for link, want := range map[string]string{
 			"codex://auth/callback?code=private-fixture": "app --stdin codex://auth/callback?code=private-fixture\n",
-			"other://auth":                    "files --open other://auth\n",
-			"file:///home/user/a.txt":         "files --open file:///home/user/a.txt\n",
-			"codex+x://auth":                  "files --open codex+x://auth\n",
+			"other://auth":            "files --open other://auth\n",
+			"file:///home/user/a.txt": "files --open file:///home/user/a.txt\n",
+			"codex+x://auth":          "files --open codex+x://auth\n",
 		} {
 			cmd := exec.Command("sh", "-c", script, "open", link)
 			cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin", "TEST_IDENTITY="+identity)
@@ -53,8 +54,9 @@ func TestGuestOpenHandsAppSchemesToTheirApplication(t *testing.T) {
 }
 
 func TestDesktopAppSupportScriptInstallsTheOpener(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	script := DesktopAppSupportScript()
-	for _, want := range []string{"/usr/local/bin/desktop-app-open", "NOPASSWD: /usr/local/bin/desktop-app-open --stdin", "/usr/local/bin/cage-open", "/usr/local/bin/cage-desktop-files"} {
+	for _, want := range []string{"/usr/local/bin/desktop-app-open", "NOPASSWD: /usr/local/bin/desktop-app-open --stdin", "/usr/local/bin/xdg-open", "/usr/local/libexec/desktop-files"} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("support script lacks %q", want)
 		}

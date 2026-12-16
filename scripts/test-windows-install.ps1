@@ -73,6 +73,12 @@ function Assert-InstalledQemu {
 }
 Assert-InstalledQemu
 Invoke-BuildTool (Join-Path $target 'resources/runtime/openssh/ssh.exe') @('-V')
+foreach ($name in @('conpty.dll', 'OpenConsole.exe')) {
+    $conptyFile = Join-Path $target "resources/runtime/conpty/$name"
+    if (-not (Test-Path -LiteralPath $conptyFile -PathType Leaf)) { throw "Installer did not include $conptyFile" }
+}
+$conptyLicense = Join-Path $target 'resources/licenses/conpty/LICENSE'
+if (-not (Test-Path -LiteralPath $conptyLicense -PathType Leaf)) { throw "Installer did not include $conptyLicense" }
 # Use the same isolated profile, process lifetime and retained diagnostics as
 # build acceptance. The pre-existing default profile holds preservation markers.
 Assert-WindowsWorkbench -AppDirectory $target

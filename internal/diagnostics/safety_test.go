@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 func TestExportSafetyEvidenceRedactsAndExcludesPrivateFields(t *testing.T) {

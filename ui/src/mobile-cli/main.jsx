@@ -9,7 +9,7 @@ import { deviceCommand } from "./device-navigation.mjs";
 import cageLogo from "../logo.png";
 import { accessDenied, request, sessionPath } from "./transport.mjs";
 import { recoverPendingMessage, retryableSessionError, sessionFailureMessage, sessionRetryDelay, sessionRetryLimit } from "./session-recovery.mjs";
-import { activeTurn as active, activeTurnIdForQueue, canDrainQueue, canSendImmediately, dequeueMessage, enqueueMessage, reconcileDispatchError, reconcileQueueWithSnapshot, removeQueuedMessage, shouldRetryOnQueueAction } from "./message-queue.mjs";
+import { activeTurn as active, activeTurnIdForQueue, canDrainQueue, canEditDraft, canSendImmediately, dequeueMessage, enqueueMessage, reconcileDispatchError, reconcileQueueWithSnapshot, removeQueuedMessage, shouldRetryOnQueueAction } from "./message-queue.mjs";
 import { SessionActionDialog, sortSessions } from "./session-row";
 import { ArchivedSessions } from "../cli-sessions";
 import { SessionAccount } from "../session-account";
@@ -826,8 +826,10 @@ function Chat({ id, drafts, ready, visible, refresh, headerSlot, onOpenWeb, onDe
       {!ready && <p className="note">{mobileText("请在电脑上启动 Cage 环境。")}</p>}
       {session?.paused && <PausedSession id={id} request={request} disabled={!ready || busy}
         onContinued={snapshot => accept(snapshot, session.generation)} />}
-      <div className="composer-field">
-        <textarea ref={composerInput} aria-label={mobileText("消息")} rows="1" placeholder={session?.paused ? tr("Claude 已暂停") : running ? mobileText("正在运行，可继续输入排队发送") : willQueue ? mobileText("可继续输入，将按顺序排队发送") : mobileText("给 Claude Code 发消息")} value={draft} disabled={!session || session.single_turn || session.paused || session.can_send === false || !ready}
+      <div className="composer-field" onClick={event => {
+        if (event.target === event.currentTarget) composerInput.current?.focus();
+      }}>
+        <textarea ref={composerInput} aria-label={mobileText("消息")} rows="1" placeholder={session?.paused ? tr("Claude 已暂停") : running ? mobileText("正在运行，可继续输入排队发送") : willQueue ? mobileText("可继续输入，将按顺序排队发送") : mobileText("给 Claude Code 发消息")} value={draft} disabled={!canEditDraft({ ready, session })}
           onChange={(e) => {
             const value = e.target.value;
             draftRef.current = value;

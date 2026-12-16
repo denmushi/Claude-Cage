@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestLocationObservationRevokesUnsafeExitAndIgnoresPreviousRoute(t *testing.T) {
@@ -28,7 +28,8 @@ func TestLocationObservationRevokesUnsafeExitAndIgnoresPreviousRoute(t *testing.
 			case "previous route":
 				cfg.ProxyRevision = "previous-route"
 			}
-			if err := s.finishLocationProbe(cfg, loc, probeErr); err != nil {
+			before := gate.Status()
+			if err := s.finishLocationProbe(t.Context(), &before, cfg, loc, probeErr); err != nil {
 				t.Fatal(err)
 			}
 			want := cage.GateClosed
@@ -71,5 +72,83 @@ func TestExitCountryCannotBeSkippedByStaticOrUnrestrictedMode(t *testing.T) {
 				t.Fatal("verified non-mainland exit rejected")
 			}
 		})
+	}
+}
+
+func TestSettingsExitTimeoutKeepsGrantedNetwork(t *testing.T) {
+	s, gate := grantedToolUpdateServer(t)
+	s.setJobForTest(Job{})
+	cfg, _ := loadConfig(s.configPath)
+	before := gate.Status()
+	err := errors.Join(cage.ErrExitProbeTimeout, context.DeadlineExceeded)
+	if e := s.finishLocationProbe(t.Context(), &before, cfg, Location{}, err); e != nil {
+		t.Fatal(e)
+	}
+	after := gate.Status()
+	if after.Mode != cage.GateOpen || !after.Until.Equal(before.Until) || before.Epoch != after.Epoch {
+		t.Fatal("sampling timeout revoked or renewed an existing grant")
+	}
+}
+
+func TestLateSettingsProbeCannotRevokeNextGrant(t *testing.T) {
+	s, g := grantedToolUpdateServer(t)
+	cfg, _ := loadConfig(s.configPath)
+	before, err := s.locationProbeGate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = g.BeginCheck(); err != nil {
+		t.Fatal(err)
+	}
+	grantTestGate(t, g)
+	newer := g.Status()
+	if err = s.finishLocationProbe(t.Context(), before, cfg, Location{IP: "8.8.8.8", CountryCode: "CN"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.Status(); got.Mode != cage.GateOpen || got.Epoch != newer.Epoch || !got.Until.Equal(newer.Until) {
+		t.Fatal("old observation revoked newer grant")
+	}
+}
+func TestUnclassifiedDeadlineCannotDeferSettingsFailure(t *testing.T) {
+	s, g := grantedToolUpdateServer(t)
+	cfg, _ := loadConfig(s.configPath)
+	before := g.Status()
+	if e := s.finishLocationProbe(t.Context(), &before, cfg, Location{}, context.DeadlineExceeded); e != nil {
+		t.Fatal(e)
+	}
+	if g.Status().Mode != cage.GateClosed {
+		t.Fatal("only classified sampling timeouts may keep an existing grant")
+	}
+}
+
+func TestStaticAddressViolationPrecedesUnavailableLocation(t *testing.T) {
+	s := testServer(t)
+	cfg := cage.DefaultConfig()
+	cfg.ExitPolicy = cage.ExitPolicy{Mode: "static", IP: "8.8.4.4"}
+	if state, _ := s.checkExitPolicy(t.Context(), cfg, "8.8.8.8"); state != cage.CheckFailed {
+		t.Fatal("different static address must be rejected before geolocation")
+	}
+}
+
+func TestRenewalReadsCurrentConfigBeforeExtendingGrant(t *testing.T) {
+	s, gate := grantedToolUpdateServer(t)
+	before := gate.Status()
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Timezone = "Europe/London"
+	if cfg.Fingerprint() == before.Configuration {
+		cfg.Timezone = "Europe/Paris"
+	}
+	if err = writePrivate(s.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	client, err := s.gateClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.Renew(t.Context(), before.Report.ID); err == nil || gate.Status().Mode != cage.GateClosed {
+		t.Fatal("renewal outlived the persisted configuration", err)
 	}
 }

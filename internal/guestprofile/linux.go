@@ -36,10 +36,14 @@ func (p *Profile) Linux(script string) string {
 	for _, v := range []string{"user", "sys.argv[2]"} {
 		script = strings.ReplaceAll(script, "pwd.getpwnam("+v+")", "pwd.getpwnam("+roles+".get("+v+", "+v+"))")
 	}
-	script = strings.ReplaceAll(script, "cage_output", p.AudioName)
-	script = strings.ReplaceAll(script, "cage_input", p.AudioInputName())
-	script = strings.ReplaceAll(script, "sink_properties=device.description=Cage", `sink_properties="device.description='`+p.AudioDescription+`'"`)
-	script = strings.ReplaceAll(script, "source_properties=device.description=Cage", `source_properties="device.description='`+p.AudioDescription+`'"`)
+	// Environments without a profile use PulseAudio's default null sink and input source.
+	script = strings.ReplaceAll(script, "sink_name=null rate=48000 channels=2 format=s16le", "sink_name="+p.AudioName+" rate=48000 channels=2 format=s16le "+`sink_properties="device.description='`+p.AudioDescription+`'"`)
+	script = strings.ReplaceAll(script, "source_name=null_input file=/run/audio-output/input.fifo format=s16le rate=48000 channels=1", "source_name="+p.AudioInputName()+" file=/run/audio-output/input.fifo format=s16le rate=48000 channels=1 "+`source_properties="device.description='`+p.AudioDescription+`'"`)
+	script = strings.ReplaceAll(script, "set-default-sink null\n", "set-default-sink "+p.AudioName+"\n")
+	script = strings.ReplaceAll(script, "set-default-source null_input", "set-default-source "+p.AudioInputName())
+	script = strings.ReplaceAll(script, "set-default-source null.monitor", "set-default-source "+p.AudioName+".monitor")
+	script = strings.ReplaceAll(script, "--device=null.monitor", "--device="+p.AudioName+".monitor")
+	script = strings.ReplaceAll(script, "audio-input null_input", "audio-input "+p.AudioInputName())
 	script = strings.ReplaceAll(script, "2880x1800", fmt.Sprintf("%dx%d", p.DisplayWidth, p.DisplayHeight))
 	script = strings.ReplaceAll(script, "--window-size=1440,900", fmt.Sprintf("--window-size=%d,%d", p.BrowserWidth, p.BrowserHeight))
 	if p.GPUBackend == "virgl" {
@@ -80,7 +84,17 @@ if ! printf '%s' "$cage_vnc_help" | grep -qi rendernode; then
   exit 1
 fi
 test -c /dev/dri/renderD128 || { echo 'VirGL render node is unavailable in this guest.' >&2; exit 1; }
-sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get install -y --no-install-recommends libgl1-mesa-dri libegl1 mesa-vulkan-drivers
+cage_virgl_arch=$(dpkg --print-architecture)
+for cage_virgl_pkg in libgl1-mesa-dri libegl1 mesa-vulkan-drivers; do
+  # 读完查询输出，避免 grep 提前关闭管道时 pipefail 把 SIGPIPE 当成缺包。
+  if ! dpkg-query -W -f='${Architecture}:${Status}\n' "$cage_virgl_pkg" 2>/dev/null |
+    grep -Fx -e "${cage_virgl_arch}:install ok installed" -e 'all:install ok installed' >/dev/null; then
+    cage_apt_get update
+    cage_apt_get install -y --no-install-recommends libgl1-mesa-dri libegl1 mesa-vulkan-drivers
+    break
+  fi
+done
+unset cage_virgl_arch cage_virgl_pkg
 cage_render_group=$(stat -c %G /dev/dri/renderD128)
 getent group "$cage_render_group" >/dev/null
 sudo usermod -a -G "$cage_render_group" ` + p.Username + `
@@ -101,7 +115,7 @@ type accountRule struct {
 var linuxAccountRules = func() []accountRule {
 	var rules []accountRule
 	for _, old := range []string{"cage-browser", "cage"} {
-		for _, prefix := range []string{"User=", "Group=", "-u ", `"-u", "`, "-o ", "-g ", "id ", "id -u ", "enable-linger ", "--shell /bin/bash ", "-G cage-audio ", "ALL=(", "getpwnam('", "getgrnam('", `getpwnam("`, `getgrnam("`, "= "} {
+		for _, prefix := range []string{"User=", "Group=", "-u ", `"-u", "`, "-o ", "-g ", "id ", "id -u ", "enable-linger ", "--shell /bin/bash ", "-G pulse-access ", "ALL=(", "getpwnam('", "getgrnam('", `getpwnam("`, `getgrnam("`, "= "} {
 			rules = append(rules, accountRule{regexp.MustCompile(regexp.QuoteMeta(prefix+old) + `([^A-Za-z0-9_-]|$)`), prefix, old == "cage-browser"})
 		}
 	}
@@ -125,7 +139,7 @@ func (p *Profile) BrowserUser() string {
 // profile's audio sink name without introducing guest or product identifiers.
 func (p *Profile) AudioInputName() string {
 	if p == nil || p.AudioName == "" {
-		return "cage_input"
+		return "null_input"
 	}
 	if strings.HasPrefix(p.AudioName, "alsa_output.") {
 		return "alsa_input." + strings.TrimPrefix(p.AudioName, "alsa_output.")

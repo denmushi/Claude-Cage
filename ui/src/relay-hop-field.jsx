@@ -310,7 +310,7 @@ export function RelayHopField({
                 const claimed = claimedNodes.has(n.id);
                 const selected = !blocked && selectedSet.has(n.id);
                 const atCap = !selected && !isSourceMode && hop.node_ids.length >= MAX_RELAY_NODES;
-                const itemDisabled = blocked || claimed || atCap;
+                const itemDisabled = blocked || claimed || atCap || (hopIndex === 0 && n.relay_required);
                 return (
                   <span
                     key={n.id}

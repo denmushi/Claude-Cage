@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  appearanceSurface,
   defaultAppearance,
   normalizeAppearance,
   themeVariables,
@@ -11,6 +12,7 @@ import {
   sameTheme,
   colorGroups,
   terminalColorGroups,
+  uiFontSuggestionsForPlatform,
 } from "./appearance-state.mjs";
 
 test("element overrides stay independent, reset returns to derived colors, and terminal follows live values", () => {
@@ -316,4 +318,27 @@ test("status bar exit IP and location blur only when enabled and reveal on hover
   const css = read("./appearance.css");
   assert.match(css, /:root\[data-blur-status-network="true"\] \.status-network-value \{\s*filter: blur\(/);
   assert.match(css, /button:hover \.status-network-value,\s*:root\[data-blur-status-network="true"\] \.status-bar button:focus-visible \.status-network-value \{\s*filter: none;/);
+});
+
+test("translucent sidebar and webkit font smoothing apply only on macOS, not Linux or Windows", () => {
+  assert.deepEqual(
+    appearanceSurface({ isMac: true, opaqueWindows: false, fontSmoothing: true }),
+    { translucent: true, fontSmoothing: true },
+  );
+  assert.deepEqual(
+    appearanceSurface({ isMac: true, opaqueWindows: true, fontSmoothing: false }),
+    { translucent: false, fontSmoothing: false },
+  );
+  // Linux GTK3/WebKitGTK and Windows WebView2 use opaque window surfaces.
+  assert.deepEqual(
+    appearanceSurface({ isMac: false, opaqueWindows: false, fontSmoothing: true }),
+    { translucent: false, fontSmoothing: false },
+  );
+});
+
+test("UI font suggestions match each desktop platform", () => {
+  assert.ok(uiFontSuggestionsForPlatform({ isLinux: true }).includes("Noto Sans CJK SC"));
+  assert.ok(!uiFontSuggestionsForPlatform({ isLinux: true }).includes("PingFang SC"));
+  assert.ok(uiFontSuggestionsForPlatform({ isWindows: true }).includes("Segoe UI Variable"));
+  assert.ok(uiFontSuggestionsForPlatform({}).includes("PingFang SC"));
 });

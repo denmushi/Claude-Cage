@@ -19,7 +19,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 final class AppUpdate {
-    private static final int ALLOW_INSTALL = 43, INSTALL = 44;
     private static final long INTERVAL = TimeUnit.HOURS.toMillis(12);
     private final Activity activity;
     private final SharedPreferences preferences;
@@ -179,7 +178,7 @@ final class AppUpdate {
             Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".updates", ready);
             Intent intent = new Intent(Intent.ACTION_INSTALL_PACKAGE, uri)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).putExtra(Intent.EXTRA_RETURN_RESULT, true);
-            activity.startActivityForResult(intent, INSTALL);
+            activity.startActivityForResult(intent, RequestCodes.INSTALL);
         } catch (RuntimeException e) {
             message(activity.getString(R.string.installer_failed));
         }
@@ -188,19 +187,19 @@ final class AppUpdate {
     private void openPermissionSettings() {
         try {
             activity.startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:" + activity.getPackageName())), ALLOW_INSTALL);
+                    Uri.parse("package:" + activity.getPackageName())), RequestCodes.ALLOW_INSTALL);
         } catch (RuntimeException e) {
             message(activity.getString(R.string.enable_install_permission));
         }
     }
 
     boolean onResult(int code, int result) {
-        if (code == ALLOW_INSTALL) {
+        if (code == RequestCodes.ALLOW_INSTALL) {
             if (activity.getPackageManager().canRequestPackageInstalls()) install();
             else message(activity.getString(R.string.install_permission_missing));
             return true;
         }
-        if (code == INSTALL) {
+        if (code == RequestCodes.INSTALL) {
             if (result == Activity.RESULT_OK) {
                 if (ready != null) ready.delete();
                 ready = null;

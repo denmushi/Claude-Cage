@@ -52,6 +52,11 @@ func setupRootedHandlers(t *testing.T, readonly bool) (*sftp.Client, string, *ro
 	if err := os.Symlink(filepath.Join(".git", "config"), filepath.Join(root, "configlink")); err != nil {
 		t.Fatal(err)
 	}
+	return serveRooted(t, root, readonly)
+}
+
+func serveRooted(t *testing.T, root string, readonly bool) (*sftp.Client, string, *rootedHandlers) {
+	t.Helper()
 	c2sR, c2sW := io.Pipe()
 	s2cR, s2cW := io.Pipe()
 	srv, h, err := newRootedServer(&util.RWC{ReadCloser: c2sR, WriteCloser: s2cW}, root, readonly, []string{".git"})
@@ -145,8 +150,8 @@ func TestRootedAllowsNormalOperations(t *testing.T) {
 	if err := c.Rename(p("dir/renamed.go"), p("src/main.go")); err == nil {
 		t.Fatal("Rename must not replace an existing file")
 	}
-	names := []string{"dir/hardlink", "dir/renamed.go"}
-	statName, wantPerm := "dir/renamed.go", os.FileMode(0o666) // Windows keeps only the owner write bit
+	names := []string{"dir/链", "dir/renamed.go"}
+	statName, wantPerm := "dir/renamed.go", os.FileMode(0o666) // Windows maps owner-write to the read-only attribute
 	if runtime.GOOS != "windows" {
 		if err := c.Symlink("renamed.go", p("dir/link")); err != nil {
 			t.Fatal(err)
@@ -164,7 +169,7 @@ func TestRootedAllowsNormalOperations(t *testing.T) {
 	if fi.Size() != 2 || fi.Mode().Perm() != wantPerm || !fi.ModTime().Equal(mtime) {
 		t.Fatalf("unexpected stat: size=%d mode=%v mtime=%v", fi.Size(), fi.Mode(), fi.ModTime())
 	}
-	if err := c.Link(p("dir/renamed.go"), p("dir/hardlink")); err != nil {
+	if err := c.Link(p("dir/renamed.go"), p("dir/链")); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := c.ReadDir(p("dir"))
@@ -197,7 +202,7 @@ func TestRootedAllowsNormalOperations(t *testing.T) {
 
 func TestRootedChmodWithoutReadPermission(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("mode bits other than the owner write bit are not supported on Windows")
+		t.Skip("Windows chmod cannot remove read permission")
 	}
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses permission checks")
@@ -451,7 +456,7 @@ func TestReverseSSHFSCloseNotStarted(t *testing.T) {
 // sshfs sends its open flags with the permissions alone as attributes.
 func TestRootedOpenMode(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("mode bits other than the owner write bit are not supported on Windows")
+		t.Skip("Windows maps execute bits in the SFTP view, not in os.Stat")
 	}
 	_, root, h := setupRootedHandlers(t, false)
 	const write, appendFlag, creat = 0x2, 0x4, 0x8

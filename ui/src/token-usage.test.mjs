@@ -1,6 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { heatLevel, metricValue, summarizeUsage, usageBreakdown, usageSeries, yearCalendar } from "./token-usage.mjs";
+import { compactTokens, heatLevel, heatmapTooltipPosition, metricValue, summarizeUsage, usageBreakdown, usageSeries, yearCalendar } from "./token-usage.mjs";
+
+test("compact token counts use the language selected in the workbench", () => {
+  const russian = value => compactTokens(value, "ru").replace(/[\u00a0\u202f]/g, " ");
+  assert.equal(russian(1_250_000), "1,3 млн");
+  assert.equal(russian(55_000), "55 тыс.");
+  assert.equal(russian(11), "11");
+  assert.equal(compactTokens(1_018_000, "zh-CN"), "101.8万");
+  assert.equal(compactTokens(55_000, "en-US"), "55K");
+});
 
 test("all four token categories are counted once, with model and source filters",()=>{
   const rows=[{date:"2026-01-01",model:"a",source:"default",input_tokens:10,output_tokens:20,cache_read_input_tokens:30,cache_creation_input_tokens:40,requests:1},
@@ -37,4 +46,31 @@ test("entrypoint totals align with the selected year, model, source and token me
   assert.equal(groups.find(item=>item.client==="unknown").value,50);
   assert.deepEqual(usageBreakdown(rows,{year:"2026",model:"a",source:"default",client:"desktop_code"},"output_tokens"),[{client:"desktop_code",value:40,requests:3}]);
   assert.equal(metricValue(summarizeUsage(rows,{client:"terminal"}).get("2026-01-01"),"total"),30);
+});
+test("heatmap tooltip centers above cells, clamps to container/viewport edges, flips below near top, and handles zoom scale",()=>{
+  const container={left:200,top:300,width:760,height:180};
+  const viewport={width:1280,height:850};
+  const tooltip={width:160,height:46};
+  const mid=heatmapTooltipPosition({anchor:{left:580,top:360,bottom:372,width:12,height:12},container,tooltip,viewport});
+  assert.deepEqual(mid,{left:306,top:6,arrowLeft:80,placement:"top"});
+  const leftEdge=heatmapTooltipPosition({anchor:{left:202,top:360,bottom:372,width:12,height:12},container,tooltip,viewport});
+  assert.equal(leftEdge.left,0);
+  assert.equal(leftEdge.arrowLeft,10);
+  const rightEdge=heatmapTooltipPosition({anchor:{left:946,top:360,bottom:372,width:12,height:12},container,tooltip,viewport});
+  assert.equal(rightEdge.left,600);
+  assert.equal(rightEdge.arrowLeft,150);
+  const nearTop=heatmapTooltipPosition({anchor:{left:580,top:24,bottom:36,width:12,height:12},container:{...container,top:-10},tooltip,viewport});
+  assert.equal(nearTop.placement,"bottom");
+  assert.equal(nearTop.top,54);
+  const zoomed=heatmapTooltipPosition({
+    anchor:{left:600,top:360,bottom:384,width:24,height:24},
+    container:{left:200,top:240,width:1000,height:300},
+    tooltip,
+    viewport,
+    scale:2,
+  });
+  assert.equal(zoomed.placement,"top");
+  assert.equal(zoomed.left,126);
+  assert.equal(zoomed.top,6);
+  assert.equal(zoomed.arrowLeft,80);
 });

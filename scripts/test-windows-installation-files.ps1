@@ -92,6 +92,7 @@ function Test-InstallerTransaction {
     $reportBase = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
     $report = Join-Path $reportBase ('cage-smoke-installation-fixture-' + [guid]::NewGuid().ToString('N') + '.json')
     Write-File (Join-Path $app 'LICENSE.txt') 'Compile-only text payload; no Cage application or VM.'
+    Write-File (Join-Path $app 'Cage.exe') 'fixture launcher'
     App $app 'fixture'
     $version = (Get-Content (Join-Path $PSScriptRoot '../VERSION') -Raw).Trim()
     & (Get-Command makensis.exe -ErrorAction Stop).Source /V2 /INPUTCHARSET UTF8 "/DAPP_DIR=$app" "/DVERSION=$version" "/DVERSION_NUMERIC=$(($version -split '-')[0]).0" "/DFILE_MANIFEST=$app\Cage.install-files.json" "/DOUTPUT_FILE=$setup" (Join-Path $PSScriptRoot '../packaging/windows/Cage.nsi')
@@ -112,6 +113,26 @@ function Test-InstallerTransaction {
         } finally { $process.Dispose() }
     }
     try {
+        # WDAC or AppLocker can lock PowerShell to ConstrainedLanguage, which
+        # stops installation-files.ps1 before it runs (#1266). PowerShell reads
+        # the __PSLockdownPolicy debug hook from the machine environment.
+        $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $locked = Join-Path $scenario 'locked target'
+            $lockedReport = "$report.locked.json"
+            $previous = [Environment]::GetEnvironmentVariable('__PSLockdownPolicy', 'Machine')
+            [Environment]::SetEnvironmentVariable('__PSLockdownPolicy', '4', 'Machine')
+            try {
+                $process = Start-Process -FilePath $setup -ArgumentList @('/S','/DESKTOPSHORTCUT=0','/STARTMENUSHORTCUT=0',"/DIAGNOSTICS=`"$lockedReport`"","/D=$locked") -WorkingDirectory $scenario -PassThru
+                try {
+                    if (!$process.WaitForExit(120000)) { $process.Kill($true); throw 'The locked-down NSIS fixture exceeded two minutes.' }
+                    $lockedExit = $process.ExitCode
+                } finally { $process.Dispose() }
+            } finally { [Environment]::SetEnvironmentVariable('__PSLockdownPolicy', $previous, 'Machine') }
+            $diagnostic = Get-Content -LiteralPath $lockedReport -Raw | ConvertFrom-Json
+            Check ($lockedExit -eq 2 -and $diagnostic.phase -eq 'checking_powershell_language' -and $diagnostic.status -eq 'failed') ("NSIS did not report the PowerShell language policy before its helpers: exit $lockedExit, " + ($diagnostic | ConvertTo-Json -Compress))
+            Check (!(Test-Path -LiteralPath $locked) -and !(Test-Path $key)) 'The locked-down installer changed the destination or registration.'
+        } else { Write-Output 'SKIP: the ConstrainedLanguage installer check needs an elevated runner.' }
         [IO.Directory]::CreateDirectory($target) | Out-Null
         # Hold the pre-created empty target as another process's working directory
         # so RMDir leaves it in place and NSIS must attach into it (#652).
@@ -123,6 +144,41 @@ function Test-InstallerTransaction {
         Check ((Get-Content (Join-Path $target 'program.txt') -Raw) -eq 'fixture') 'NSIS did not publish its text payload.'
         Check (!(Test-Path -LiteralPath ($target + '.cage-installation.json'))) 'NSIS left the first-install receipt unfinished.'
         Check ((Get-ItemProperty $key).InstallLocation -eq $target) 'NSIS registered a different fixture target.'
+        # #1539: with Cage and its VMs stopped, a separate handle still holds a
+        # bundled image. NSIS stops at checking_destination as before, and its
+        # record names only that relative image, never the folder or a process.
+        $busyImage = 'resources\runtime\qemu\qemu-system-x86_64.exe'
+        $busyPath = Join-Path $target $busyImage
+        Write-File $busyPath 'text stand-in held by the test process'
+        $busyReport = "$report.busy.json"
+        $programBefore = Get-Content (Join-Path $target 'program.txt') -Raw
+        $held = [IO.File]::Open($busyPath, 'Open', 'Read', 'Read')
+        try {
+            $process = Start-Process -FilePath $setup -ArgumentList @('/S','/UPDATE','/DESKTOPSHORTCUT=0','/STARTMENUSHORTCUT=0',"/DIAGNOSTICS=`"$busyReport`"","/D=$target") -WorkingDirectory $scenario -PassThru
+            try {
+                if (!$process.WaitForExit(120000)) { $process.Kill($true); throw 'The held-image NSIS fixture exceeded two minutes.' }
+                $busyExit = $process.ExitCode
+            } finally { $process.Dispose() }
+        } finally { $held.Dispose() }
+        $busyText = Get-Content -LiteralPath $busyReport -Raw
+        $busy = $busyText | ConvertFrom-Json
+        Check ($busyExit -eq 2 -and $busy.phase -eq 'checking_destination' -and $busy.status -eq 'failed' -and $busy.helperExit -eq 'application_file_in_use' -and $busy.busyFile -eq $busyImage) ("NSIS did not name the held image: exit $busyExit, $busyText")
+        Check (@($busy.PSObject.Properties).Count -eq 4 -and !$busyText.Contains($scenario.Replace('\', '\\'))) ('The held-image record has more than the relative image: ' + $busyText)
+        Check ((Get-Content (Join-Path $target 'program.txt') -Raw) -eq $programBefore -and (Test-Path -LiteralPath $busyPath) -and !(Test-Path -LiteralPath "$target.cage-installation.json")) 'A held image did not leave the installation untouched.'
+        Remove-Item -LiteralPath $busyPath -Force
+        [IO.Directory]::Delete((Split-Path -Parent $busyPath))
+        [IO.Directory]::Delete((Join-Path $target 'resources\runtime'))
+        # The full installer must rescue apps whose old updater never starts it.
+        $cancelled = Join-Path $scenario 'cancelled-stage'
+        $receipt = "$target.cage-installation.json"
+        Copy-Item -LiteralPath $target -Destination $cancelled -Recurse
+        Prepare $target $cancelled $receipt
+        $receiptHash = (Get-FileHash -LiteralPath $receipt).Hash
+        Remove-Item -LiteralPath $cancelled -Recurse -Force
+        Run-Fixture $setup @('/S','/UPDATE','/DESKTOPSHORTCUT=0','/STARTMENUSHORTCUT=0',"/D=$target")
+        $archive = @(Get-ChildItem -LiteralPath $scenario -Filter 'empty target.cage-installation.json.*.bak')
+        Check ($archive.Count -eq 1 -and (Get-FileHash -LiteralPath $archive[0].FullName).Hash -eq $receiptHash) 'Standalone installer did not recover the stranded upgrade.'
+        Check (!(Test-Path -LiteralPath $receipt)) 'Standalone reinstall left future updates blocked.'
     } finally {
         if (Test-Path $key) {
             if ((Get-ItemProperty $key).InstallLocation -ne $target) { throw 'NSIS fixture registration changed owner; retained for inspection.' }
@@ -439,6 +495,45 @@ try {
         Check (!$text.Contains($root) -and !$text.Contains('program.txt')) 'The detach diagnostic contains file paths.'
         Invoke-Helper @('-Operation','complete','-Target',$old,'-Receipt',$receipt)
         Check (!(Test-Path -LiteralPath $receipt)) 'Completing a failed detach left its receipt.'
+
+        # #1208: verify a legacy stranded receipt without changing it, even
+        # on success. A changed old file or remaining recovery data blocks
+        # manual archival. Use the actual receipt written by prepare.
+        $scenario = Join-Path $root 'stranded-receipt'
+        $old = Join-Path $scenario 'Cage'; $stage = Join-Path $scenario 'stage'
+        $receipt = "$old.cage-installation.json"; $backup = "$old-backup"
+        App $old 'old'; App $stage 'new'
+        foreach ($appRoot in @($old, $stage)) {
+            Copy-Item -LiteralPath (Join-Path $appRoot 'program.txt') -Destination (Join-Path $appRoot 'Cage.exe')
+            $manifestPath = Join-Path $appRoot 'Cage.install-files.json'
+            $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+            $manifest.files += @{path='Cage.exe'; sha256=(Get-FileHash -LiteralPath (Join-Path $appRoot 'Cage.exe')).Hash}
+            $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+        }
+        $disk = Join-Path $scenario 'CageData/disk.img'
+        Write-File $disk 'original disk'
+        Invoke-Helper @('-Operation','prepare','-Source',$old,'-Target',$stage,'-Receipt',$receipt,'-Backup',$backup,'-KeepInPlace','CageData')
+        $recover = @('-Operation','recover-rollback','-Target',$old)
+        Invoke-Helper $recover 1 # stage still present
+        $verify = @('-Operation','verify-rollback','-Target',$old)
+        Invoke-Helper $verify 1 # stage still present
+        [IO.Directory]::Move($stage, "$stage-retained-by-test")
+        $receiptHash = (Get-FileHash -LiteralPath $receipt).Hash
+        # A read-only verifier must work while a reader disallows deletion.
+        $reader = [IO.File]::Open((Join-Path $old 'program.txt'), 'Open', 'Read', 'Read')
+        try { Invoke-Helper $verify } finally { $reader.Dispose() }
+        Check ((Get-FileHash -LiteralPath $receipt).Hash -eq $receiptHash) 'Verification modified the receipt.'
+        Write-File (Join-Path $old 'program.txt') 'changed'
+        Invoke-Helper $verify 1
+        Check ((Get-Content -LiteralPath (Join-Path $old 'program.txt') -Raw) -eq 'changed') 'Verification overwrote a changed file.'
+        Check ((Get-FileHash -LiteralPath $receipt).Hash -eq $receiptHash) 'Verification discarded evidence after a mismatch.'
+
+        Invoke-Helper $recover 1 # changed program
+        Write-File (Join-Path $old 'program.txt') 'old'
+        Invoke-Helper $recover
+        $archived = @(Get-ChildItem -LiteralPath $scenario -Filter 'Cage.cage-installation.json.*.bak')
+        Check ($archived.Count -eq 1 -and (Get-FileHash -LiteralPath $archived[0].FullName).Hash -eq $receiptHash) 'Recovery did not archive the exact original receipt.'
+        Check (!(Test-Path -LiteralPath $receipt) -and [IO.File]::ReadAllText($disk) -eq 'original disk') 'Recovery left the update blocked or changed user data.'
 
         # A process still running the replaced program keeps its file open:
         # cleanup can neither delete it nor move its folder. Unchanged program

@@ -73,6 +73,7 @@ jobs:
       - name: Go tests and vet
         run: |
           make test-go
+          node scripts/test-proxy-core.mjs _output/proxy-core/mihomo
           go test -race ./internal/cage ./internal/managedproxy ./internal/workbench
           go vet ./cmd/cage ./internal/cage ./internal/managedproxy ./internal/workbench
       - name: Native application updater
@@ -81,10 +82,14 @@ jobs:
         run: node scripts/agent-cli-smoke.mjs "$PWD/_output/Cage.app/Contents/Resources/cage"
       - name: Native account credential status
         run: bash scripts/test-account-device.sh
+      - name: Native shared clipboard
+        run: bash scripts/test-shared-clipboard.sh
       - name: Patched networking and shared files
         run: go test github.com/containers/gvisor-tap-vsock/pkg/services/dns github.com/lima-vm/lima/v2/pkg/hostagent/dns github.com/lima-vm/lima/v2/pkg/networks/usernet github.com/lima-vm/sshocker/pkg/reversesshfs
       - name: Dependency licenses
         run: bash scripts/licenses --check
+      - name: Report what the application is made of
+        run: node scripts/package-size-report.mjs _output/Cage.app --title "macOS arm64 application"
       - name: Verify the application bundle
         run: |
           codesign --verify --deep --strict _output/Cage.app
@@ -161,7 +166,7 @@ jobs:
       - name: Stage only public release files
         run: |
           version=$(tr -d '\r\n' < VERSION)
-          source_version=$(sed -n 's/^version=//p' scripts/fetch-proxy-core.sh)
+          source_version=$(node scripts/proxy-core.mjs get version)
           release="$PWD/_output/releases/$version"
           node scripts/release-version.mjs metadata macos "$release/build-metadata.json"
           mkdir -p _output/ci-macos-release

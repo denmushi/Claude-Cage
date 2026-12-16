@@ -18,6 +18,7 @@ test("HTTP failures name the operation and avoid upstream HTML or opaque runtime
 test("native errors retain precise rules and explain opaque failures in context", () => {
   assert.match(nativeFailureMessage("exportDiagnostics", "Native operation timeout"), /导出诊断包.*超时/);
   assert.match(nativeFailureMessage("uploadHostFiles", "operation failed token=private"), /上传本机文件失败.*可识别的原因/);
+  assert.match(nativeFailureMessage("desktopFileAction", "operation failed"), /打开本机文件失败.*可识别的原因/);
   assert.ok(!nativeFailureMessage("uploadHostFiles", "operation failed token=private").includes("private"));
   const rule = "请选择本机项目中的文件";
   assert.equal(nativeFailureMessage("uploadHostFiles", rule), rule);

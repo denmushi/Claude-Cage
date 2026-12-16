@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const claudeDefaultProbeTimeout = 8 * time.Second
+
 // The guest default directory is one mutable login slot. Every identity joined
 // from it has its own registry ID, participation setting, and quota history.
 type claudeDetected struct {
@@ -66,7 +68,7 @@ func (s *Server) inspectClaudeDefault(parent context.Context, force bool) (claud
 	if !unlocked {
 		return empty, time.Time{}, errors.New("Cage 已锁定，请先解锁")
 	}
-	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+	ctx, cancel := context.WithTimeout(parent, claudeDefaultProbeTimeout)
 	stop := context.AfterFunc(epoch, cancel)
 	defer func() { stop(); cancel() }()
 	m := &s.claudeAccounts

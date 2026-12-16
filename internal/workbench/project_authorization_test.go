@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 )
 
 func TestProjectAuthorizationProtectsCageStateAndAllowsCredentialDirectories(t *testing.T) {

@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Download, Monitor, PanelLeftOpen, RefreshCw, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Download, Monitor, RefreshCw, Trash2 } from "lucide-react";
 import { api, nativeAvailable } from "./api";
+import { localizeBackendMessage } from "./backend-message.mjs";
 import { DesktopPane } from "./account-desktops";
 import { BrowserUploads } from "./browser-uploads";
 import { ProjectDialog } from "./project-dialog";
@@ -16,7 +17,7 @@ export const desktopAppPath = (plugin, app) =>
 // PluginDesktopApp is a vendor's application that a plugin runs in the
 // environment: installed from the vendor's source at its latest release,
 // updated from here, and shown in a display of its own.
-export function PluginDesktopApp({ plugin, app, titleId, sidebarCollapsed = false, onExpand, autoStart = true, refreshSignal = 0, onRunningChange, status, uploads = [], visible = true, keyboard, systemClipboard = true,
+export function PluginDesktopApp({ plugin, app, titleId, autoStart = true, refreshSignal = 0, onRunningChange, onInstanceChange, onControl, status, uploads = [], visible = true, keyboard, systemClipboard = true,
   onStatus, onFallback, onConfirm, onDetails, onProjectOpened }) {
   const tr = useTranslation();
   const path = desktopAppPath(plugin, app.id);
@@ -147,6 +148,17 @@ export function PluginDesktopApp({ plugin, app, titleId, sidebarCollapsed = fals
       void refresh();
     }
   }, [status?.job, jobID]);
+  // The instance ID comes from this application's own status, which the
+  // workbench answers only for the plugin and app in this view's path.
+  const runningInstance = state?.running && status?.vm_running && state.id ? state.id : "";
+  const instanceReport = useRef(onInstanceChange);
+  instanceReport.current = onInstanceChange;
+  useEffect(() => {
+    instanceReport.current?.(runningInstance);
+    return () => instanceReport.current?.("");
+  }, [runningInstance]);
+  // DesktopPane also reports null through this callback when it unmounts.
+  const handleDesktopControl = useCallback((_id, control) => onControl?.(control), [onControl]);
   const appUploads = uploads.filter((item) => state?.id && item.desktop === state.id);
   const directoryRequest = appUploads.find((item) => item.directory && item.id !== closedChooser);
   const update = async () => {
@@ -161,18 +173,6 @@ export function PluginDesktopApp({ plugin, app, titleId, sidebarCollapsed = fals
   return (
     <section className="claude-desktop-view plugin-desktop-app" aria-label={app.title}>
       <h1 id={titleId} className="sr-only" tabIndex={-1}>{app.title}</h1>
-      {sidebarCollapsed && onExpand && (
-        <div className="desktop-sidebar-reveal">
-          <button
-            className="icon-button"
-            aria-label={tr("展开侧栏")}
-            title={tr("展开侧栏")}
-            onClick={onExpand}
-          >
-            <PanelLeftOpen size={15} />
-          </button>
-        </div>
-      )}
       {!nativeAvailable() && <BrowserUploads requests={appUploads} onStatus={onStatus} />}
       {directoryRequest && status && <ProjectDialog
         key={directoryRequest.id}
@@ -199,7 +199,7 @@ export function PluginDesktopApp({ plugin, app, titleId, sidebarCollapsed = fals
       {progressMessage && (
         <div className="desktop-progress" role="status">
           <RefreshCw size={16} className="spin" />
-          {progressMessage}
+          {localizeBackendMessage(progressMessage, tr)}
           {progressHasDetails && onDetails && <button className="text-button" onClick={onDetails}>{tr("查看进度")}</button>}
         </div>
       )}
@@ -208,6 +208,7 @@ export function PluginDesktopApp({ plugin, app, titleId, sidebarCollapsed = fals
           <div className="account-desktop-panes">
             <DesktopPane
               account={{ id: state.id, label: app.title }}
+              claudeDesktop
               path={path}
               heading={app.title}
               showHeader={false}
@@ -221,7 +222,7 @@ export function PluginDesktopApp({ plugin, app, titleId, sidebarCollapsed = fals
               systemClipboard={systemClipboard}
               onStatus={onStatus}
               onFallback={onFallback}
-              onControl={() => {}}
+              onControl={handleDesktopControl}
               busy={sessionBusy}
               close={() => run("stop")}
             />

@@ -9,13 +9,14 @@ import {
   assembleRelease, expectedFiles, prepareRelease, publishRelease, releaseFiles,
   verifyCandidate, versionPaths, workflowContext, releaseNotes,
 } from './release-control.mjs';
+import { readPin } from './proxy-core.mjs';
 
 const repository = 'Lee-xeo/Claude-Cage';
 const base = `/repos/${repository}`;
 const currentVersion = (await readFile(new URL('../VERSION', import.meta.url), 'utf8')).trim();
 const windowsDependencies = JSON.parse(await readFile(new URL('../packaging/windows/dependencies.json', import.meta.url), 'utf8'));
 const linuxDependencies = JSON.parse(await readFile(new URL('../packaging/linux/dependencies.json', import.meta.url), 'utf8'));
-const macCoreVersion = (await readFile(new URL('./fetch-proxy-core.sh', import.meta.url), 'utf8')).match(/^version=(v[\d.]+)$/m)[1];
+const macCoreVersion = readPin().version;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const copy = value => structuredClone(value);
 

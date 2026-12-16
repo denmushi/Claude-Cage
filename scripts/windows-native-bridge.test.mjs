@@ -3,10 +3,15 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import vm from 'node:vm';
+import { loadManifest } from './check-native-actions.mjs';
 
 const source = await readFile(new URL('../desktop/windows/MainWindow.cs', import.meta.url), 'utf8');
 const script = source.match(/private const string BridgeScript = """\s*([\s\S]*?)\s*""";/)?.[1];
 assert.ok(script);
+// The bridge's long-deadline actions, read from the bridge itself and checked
+// against the shared manifest so a renamed or removed action cannot linger.
+const fileActions = [...(script.match(/const fileActions = new Set\(\[([\s\S]*?)\]\)/)?.[1] ?? '').matchAll(/'(\w+)'/g)].map(m => m[1]);
+const manifest = loadManifest();
 
 function bridge() {
   let reply, sent;
@@ -31,9 +36,9 @@ function bridge() {
 }
 
 test('native file replies remain pending beyond four minutes and through the backend deadline', async () => {
-  for (const action of ['uploadHostFiles', 'chooseUploadFiles', 'clipboardSyncRead', 'clipboardSyncWrite',
-    'saveBrowserDownload', 'browserDownloadAction', 'desktopFileAction', 'exportDiagnostics', 'importTheme', 'exportTheme', 'saveRecoveryKey',
-    'shareLocalProject', 'chooseFolder', 'chooseGuestMedia']) {
+  assert.ok(fileActions.length >= 10, 'fileActions not found in BridgeScript');
+  for (const action of fileActions) {
+    assert.ok(manifest.actions.has(action) && !manifest.unsupported[action]?.windows, `${action} is not a Windows action in desktop/native-actions.json`);
     const fixture = bridge();
     const pending = fixture.call({ action });
     const timer = [...fixture.timers.values()][0];

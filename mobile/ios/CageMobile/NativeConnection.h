@@ -12,6 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSURL *launchURL;
 - (void)suspend;
 - (BOOL)resume;
+- (nullable NSURL *)renewLaunchURL;
 - (void)close;
 @end
 NS_ASSUME_NONNULL_END

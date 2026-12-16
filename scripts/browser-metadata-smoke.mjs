@@ -134,13 +134,14 @@ function checkPNG(icon) {
 try {
   const sourceDirectory = new URL("../internal/cage/", import.meta.url);
   for (const name of await readdir(sourceDirectory))
-    if ((name.startsWith("browser-") && name.endsWith(".mjs")) || name === "native-input.mjs")
+    if ((name.startsWith("browser-") && name.endsWith(".mjs")) || ["native-input.mjs", "device-observation.mjs", "display-density.mjs"].includes(name))
       await cp(new URL(name, sourceDirectory), join(directory, name));
   await cp(new URL("split-extension", sourceDirectory), join(directory, "extension"), { recursive: true });
   const source = await readFile(new URL("browser-agent.mjs", sourceDirectory), "utf8");
   const listen = 'server.listen(18500, "127.0.0.1");';
+  const clipboardOrigin = 'const origin = "http://127.0.0.1:18500";';
   const input = 'const input = JSON.parse(text || "{}");';
-  assert.ok(source.includes(listen) && source.includes(input), "Update the isolated controller adapter");
+  assert.ok(source.includes(listen) && source.includes(input) && source.includes(clipboardOrigin), "Update the isolated controller adapter");
   assert.ok(source.includes('spawn(browserBinary, flags'), "Update the isolated browser launch adapter");
   // The extra authenticated route only drives the real page through the existing
   // private CDP pipe. Production state, extension bindings and SSE are untouched.
@@ -152,10 +153,11 @@ try {
     }`;
   const isolated = source
     .replaceAll("/home/cage-browser", directory)
-    .replace("/etc/claude-cage/browser-control.json", join(directory, "control.json"))
+    .replace("/etc/workbench/browser-control.json", join(directory, "control.json"))
     .replace("/usr/local/lib/cage-split", join(directory, "extension"))
     .replace('spawn(browserBinary, flags', `spawn(${JSON.stringify(executable)}, [...flags, "--use-mock-keychain", "--password-store=basic"]`)
     .replace('"--start-fullscreen",', '"--headless=new",')
+    .replace(clipboardOrigin, 'const origin = "http://127.0.0.1:" + server.address().port;')
     .replace(listen, 'server.listen(0, "127.0.0.1", () => console.log("CONTROL_PORT=" + server.address().port));')
     .replace(input, testRoute);
   await writeFile(join(directory, "browser-agent.mjs"), isolated);
@@ -252,12 +254,24 @@ try {
       const element = document.getElementById('child'), rect = element.getBoundingClientRect();
       return { x: rect.x + element.clientLeft, y: rect.y + element.clientTop };
     })()`);
+    // A cross-site document can be complete before Chromium routes pointer
+    // events to its surface. Check hit testing before issuing one real click.
+    const point = { x: frame.x + button.x, y: frame.y + button.y };
+    await waitFor(async () => {
+      await api("/__metadata-test/cdp", { id: frameTab.id, method: "Input.dispatchMouseEvent", params: {
+        type: "mouseMoved", ...point,
+      } });
+      const { result } = await api("/__metadata-test/cdp", { sessionId, method: "Runtime.evaluate", params: {
+        expression: "document.getElementById('text').matches(':hover')", returnByValue: true,
+      } });
+      return result.value;
+    }, "OOPIF copy button hit testing");
     const before = clipboard.length;
     const context = randomBytes(16).toString("hex");
     await api("/copy-context", { id: frameTab.id, context });
     for (const type of ["mousePressed", "mouseReleased"])
       await api("/__metadata-test/cdp", { id: frameTab.id, method: "Input.dispatchMouseEvent", params: {
-        type, x: frame.x + button.x, y: frame.y + button.y, button: "left", clickCount: 1,
+        type, ...point, button: "left", clickCount: 1,
       } });
     await waitFor(() => clipboard.length > before, "OOPIF copy through production SSE");
     assert.deepEqual(clipboard.slice(before), [{ id: frameTab.id, text: "production clipboard fixture", context }]);

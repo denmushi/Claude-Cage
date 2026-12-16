@@ -2,14 +2,69 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   isClientProjectPath,
+  liveBrowserSnapshot,
   mergeBrowserTabs,
   mergeTabs,
   orderedProjects,
+  persistProjectAppearance,
+  projectAppearance,
   projectSaveOpens,
+  readProjectAppearances,
+  setProjectAppearance,
   sameState,
   shouldShowBrowserError,
+  tabName,
   togglePinnedProject,
 } from "./workspace-state.mjs";
+
+test("tabName translates the default Claude sign-in title and preserves custom titles", () => {
+  const title = "Claude 账号登录";
+  const tab = { id: "terminal:login", kind: "terminal", terminalKind: "claude-login", title };
+  const localize = (name) => name === title ? "Вход в Claude" : name;
+  assert.equal(tabName(tab, {}, "", localize), "Вход в Claude");
+  assert.equal(tabName(tab, { [tab.id]: { title: "Мой вход" } }, "", localize), "Мой вход");
+  assert.equal(tabName({ ...tab, kind: "web", terminalKind: undefined }, {}, "", localize), title);
+});
+
+test("project appearance keeps each project independent, rejects unknown values and resets to default", () => {
+  assert.deepEqual(projectAppearance(undefined, "/a"), { color: "", icon: "" });
+  assert.deepEqual(projectAppearance({ "/a": "red" }, "/a"), { color: "", icon: "" });
+  assert.deepEqual(projectAppearance({ "/a": { color: "url(x)", icon: "../../etc" } }, "/a"), { color: "", icon: "" });
+  assert.deepEqual(projectAppearance({}, "toString"), { color: "", icon: "" });
+  let saved = setProjectAppearance({}, "/a", { color: "red", icon: "code" });
+  saved = setProjectAppearance(saved, "/b", { color: "blue" });
+  assert.deepEqual(saved, { "/a": { color: "red", icon: "code" }, "/b": { color: "blue" } });
+  assert.deepEqual(projectAppearance(saved, "/b"), { color: "blue", icon: "" });
+  assert.deepEqual(setProjectAppearance(saved, "/c", { color: "#fff;display:none", icon: "<img>" }), saved);
+  const reset = setProjectAppearance(saved, "/a", {});
+  assert.deepEqual(reset, { "/b": { color: "blue" } });
+  assert.deepEqual(saved["/a"], { color: "red", icon: "code" }, "input is not mutated");
+  assert.deepEqual(setProjectAppearance(null, "__proto__", { color: "red" }), {});
+});
+
+test("changes and resets touch only the saved project and preserve older appearance settings", () => {
+  const key = "cage-sidebar-project-appearance";
+  const original = { "/env": { "/alpha": { icon: "book" }, "/beta": { color: "red" } } };
+  const backing = new Map([[key, JSON.stringify(original)]]);
+  const storage = {
+    get length() { return backing.size; },
+    key: i => [...backing.keys()][i],
+    getItem: k => backing.get(k) ?? null,
+    setItem: (k, v) => backing.set(k, v),
+    removeItem: k => backing.delete(k),
+  };
+  assert.deepEqual(readProjectAppearances(key, storage), original);
+  persistProjectAppearance(key, "/env", "/alpha", { color: "blue" }, storage);
+  persistProjectAppearance(key, "/env", "/beta", undefined, storage);
+  persistProjectAppearance(key, "/other", "/alpha", { icon: "star" }, storage);
+  assert.deepEqual(readProjectAppearances(key, storage), {
+    "/env": { "/alpha": { color: "blue" } }, "/other": { "/alpha": { icon: "star" } },
+  });
+  const entryCount = storage.length;
+  persistProjectAppearance(key, "/other", "/alpha", undefined, storage);
+  assert.equal(storage.length, entryCount - 1);
+  assert.deepEqual(readProjectAppearances(key, storage), { "/env": { "/alpha": { color: "blue" } } });
+});
 
 test("sameState compares nested JSON values structurally without false negatives", () => {
   assert.equal(sameState(null, null), true);
@@ -40,6 +95,18 @@ test("mergeTabs preserves previous array and item references when unchanged", ()
   assert.equal(updated[0], previous[0], "unchanged tab keeps previous object identity");
   assert.equal(updated[1].title, "Claude 2");
   assert.equal(updated[2].id, "b2");
+});
+
+test("a delayed focus for a closed download popup keeps the selected page and download", () => {
+  const tabs = [{ id: "oldest" }, { id: "report" }];
+  const downloads = [{ id: "export", state: "saved" }];
+  const stale = { active: "popup", focus: true, tabs, downloads };
+  assert.deepEqual(liveBrowserSnapshot(stale, "report"), {
+    active: "report", focus: false, tabs, downloads,
+  });
+  assert.equal(liveBrowserSnapshot({ ...stale, tabs: [] }, "report").active, "");
+  const next = { ...stale, active: "oldest" };
+  assert.equal(liveBrowserSnapshot(next, "report"), next);
 });
 
 test("mergeBrowserTabs preserves terminals and avoids replacing unchanged browser tabs", () => {

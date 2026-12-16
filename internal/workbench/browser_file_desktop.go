@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,7 +12,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 type SavedDownload struct {
@@ -20,6 +21,33 @@ type SavedDownload struct {
 	Name       string    `json:"name"`
 	Path       string    `json:"path"`
 	SavedAt    time.Time `json:"saved_at"`
+}
+
+// openSavedDownload handles the download panel's own "open file" button. The
+// user selected this specific saved file, so the guest-path policy that forces
+// reveal for shared project files does not apply. It still revalidates the
+// target with Lstat at the point of use before launching it.
+func savedDownloadOpenTarget(path, action string) error {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("文件已移动、删除或无法访问")
+	}
+	if action != "open" && action != "reveal" {
+		return errors.New("文件打开操作无效")
+	}
+	return nil
+}
+
+func openSavedDownload(path, action string) error {
+	if err := savedDownloadOpenTarget(path, action); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if action == "reveal" {
+		return revealHostFile(ctx, path)
+	}
+	return launchHostFile(ctx, path, false)
 }
 
 func savedDownloadPath(profile, id string) string {
@@ -191,7 +219,7 @@ func BrowserFileForConnection(configPath, connectionID, action, id, destination 
 			return result, errors.New("文件已移动、删除或无法访问")
 		}
 		file.Close()
-		if err = openHostFile(result.Path, action); err != nil {
+		if err = openSavedDownload(result.Path, action); err != nil {
 			return result, err
 		}
 	}

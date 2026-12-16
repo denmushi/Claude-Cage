@@ -20,7 +20,7 @@ for value in json.load(open(sys.argv[1]))["command"]: sys.stdout.write(value + "
 (( ${#command[@]} > 0 ))
 set -a
 # shellcheck disable=SC1091
-[[ -r /etc/claude-cage/environment ]] && . /etc/claude-cage/environment
+[[ -r /etc/workbench/environment ]] && . /etc/workbench/environment
 set +a
 export DISPLAY=":$(cat "$runtime/display")" XAUTHORITY="$runtime/Xauthority" XDG_RUNTIME_DIR="$runtime"
 DBUS_SESSION_BUS_ADDRESS=$(cat "$runtime/bus-address")

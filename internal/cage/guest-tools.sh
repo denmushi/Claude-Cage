@@ -7,28 +7,12 @@ cage_tool_version() {
   awk '$1 ~ /^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$/ && !found { print $1; found=1 }'
 }
 
-# Both desktop installers use APT's own partial cache and signature checks.
-# Index refreshes keep the maintenance channel's shorter timeout. Only package
-# transfers need longer to recover from a stalled read.
+# Only desktop package downloads need longer to recover from a stalled read.
 cage_desktop_apt() {
-  local status archives='' options=(-o DPkg::Lock::Timeout=60)
   if [[ $1 == install ]]; then
-    options+=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+    set -- "$@" -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
   fi
-  if sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get "${options[@]}" "$@" </dev/null; then
-    return 0
-  else
-    status=$?
-  fi
-  if [[ $1 == install ]]; then
-    eval "$(APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-config shell archives Dir::Cache::archives/d 2>/dev/null || :)"
-    if [[ -n $archives ]]; then
-      sudo find "${archives%/}/partial" -maxdepth 1 -type f -name '*.deb' -exec wc -c {} \; 2>/dev/null |
-        awk '{ total += $1 } END { if (total > 0) printf "APT_PARTIAL bytes=%.0f\n", total }' >&2 || :
-    fi
-  fi
-  printf 'APT_FAILED exit=%s command=apt-get %s\n' "$status" "$*" >&2
-  return "$status"
+  cage_apt_get "$@"
 }
 
 # The caller holds the checksum directory lock. Partial files survive a failed
@@ -112,7 +96,7 @@ cage_cache_claude() (
   checksum="$(printf '%s' "${integrity#sha512-}" | base64 -d | od -An -v -tx1 | tr -d ' \n')"
   [[ "$checksum" =~ ^[0-9a-f]{128}$ ]]
   url="$(printf '%s' "$metadata" | jq -er '.tarball | select(startswith("https://registry.npmjs.org/"))')"
-  cache="$HOME/.cache/cage/downloads/$checksum"
+  cache="$HOME/.cache/tool-downloads/$checksum"
   mkdir -p "$cache"
   exec 9>"$cache/lock"
   flock -w 60 9
@@ -167,8 +151,60 @@ cage_configure_claude_npm_prefix() {
   fi
 }
 
+# A killed npm update can leave its old package in the exact directory npm
+# needs to retire the partial install (#1490). Never glob or execute leftovers.
+cage_install_claude_npm() (
+  wanted="$1"
+  scope="$HOME/.local/lib/node_modules/@anthropic-ai"
+  install=(npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global "@anthropic-ai/claude-code@$wanted")
+  log=$(mktemp)
+  backup=''
+  cleanup() {
+    rm -f "$log"
+    if [ -n "$backup" ] && [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+      mv "$backup/package" "$dest" && rmdir "$backup"
+    fi
+  }
+  trap cleanup EXIT
+  "${install[@]}" </dev/null 2>&1 | tee "$log" || {
+    status=$?
+    # Accept both npm 9 (ERR!) and newer npm (error) diagnostics.
+    fields=$(sed -nE 's/^npm (ERR!|error) //p' "$log")
+    dest=$(sed -n 's/^dest //p' <<< "$fields")
+    if ! grep -Fxq 'code ENOTEMPTY' <<< "$fields" || ! grep -Fxq 'syscall rename' <<< "$fields" ||
+       ! grep -Fxq "path $scope/claude-code" <<< "$fields" ||
+       [[ "${dest%/*}" != "$scope" || ! ${dest##*/} =~ ^\.claude-code-[a-zA-Z0-9]{8}$ || -L "$dest" || ! -d "$dest" ]] ||
+       ! jq -e '.name == "@anthropic-ai/claude-code"' "$dest/package.json" >/dev/null; then
+      exit "$status"
+    fi
+    backup=$(mktemp -d "$scope/.reinstall-XXXXXXXX")
+    mv "$dest" "$backup/package"
+    "${install[@]}" </dev/null
+  }
+  cage_configure_claude_npm_prefix
+  current="$(DISABLE_AUTOUPDATER=1 "$HOME/.local/bin/claude" --version | cage_tool_version)" || current=''
+  if [ "${current#v}" != "$wanted" ]; then
+    printf 'Claude Code 安装验证失败（预期 %s，实际 %s）。请重新运行 cage update-tools。\n' "$wanted" "${current:-未能读取版本}" >&2
+    exit 1
+  fi
+  if [ -n "$backup" ]; then rm -rf "$backup"; backup=''; fi
+)
+
 cage_install_tool() (
   set -euo pipefail
+  if [ "$1" = claude ]; then
+    mkdir -p -m 700 "$HOME/.cache/workbench/claude-install"
+    exec 8<"$HOME/.cache/workbench/claude-install"
+    flock 8
+    # Keep the lock in this supervisor. Neither npm nor its descendants may
+    # retain it after the synchronous install step finishes.
+    (exec 8<&-; cage_install_tool_package "$@")
+  else
+    cage_install_tool_package "$@"
+  fi
+)
+
+cage_install_tool_package() {
   local tool="$1" arch current='' wanted url checksum artifact mirror=''
   arch="$(dpkg --print-architecture)"
   case "$arch" in arm64|amd64) ;; *) echo 'Cage tool packages support arm64 and amd64.' >&2; exit 1 ;; esac
@@ -222,11 +258,10 @@ cage_install_tool() (
     export npm_config_fetch_retries=3 npm_config_fetch_timeout=120000
     cage_cache_claude "$arch" "$wanted"
     if [ "${CAGE_SETUP_PROGRESS:-}" = 1 ]; then echo "Installing Claude Code..."; fi
-    npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global "@anthropic-ai/claude-code@$wanted" </dev/null
-    cage_configure_claude_npm_prefix
+    cage_install_claude_npm "$wanted"
     exit 0
   fi
-  local cache="$HOME/.cache/cage/downloads/$checksum"
+  local cache="$HOME/.cache/tool-downloads/$checksum"
   mkdir -p "$cache"
   # First setup and maintenance can both reach this helper in a Linux guest.
   exec 9>"$cache/lock"
@@ -237,5 +272,5 @@ cage_install_tool() (
   fi
   cage_download_tool "$url" "$checksum" "$cache/$artifact" sha256sum "$mirror"
   if [ "${CAGE_SETUP_PROGRESS:-}" = 1 ]; then printf 'Installing %s...\n' "$tool"; fi
-  sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get -o Acquire::Retries=3 install -y --no-install-recommends "$cache/$artifact" </dev/null
-)
+  cage_apt_get install -y --no-install-recommends "$cache/$artifact" -o Acquire::Retries=3
+}

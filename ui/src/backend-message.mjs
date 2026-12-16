@@ -23,15 +23,145 @@ const JOB_NAMES = new Set([
   "本次操作",
 ]);
 
+// The controller sends this placeholder when replaying a sign-in terminal.
+export const signInHistoryHint = "邮箱验证码请填回原登录网页。只有 Claude Code 授权码才填入终端。";
+
+const desktopProgressMessages = [
+  [/^正在下载并安装 (.+)，可在操作详情查看进度…$/, "正在下载并安装 {0}，可在操作详情查看进度…"],
+  [/^正在把 (.+) 更新到官方最新版本，可在操作详情查看进度…$/, "正在把 {0} 更新到官方最新版本，可在操作详情查看进度…"],
+  [/^正在打开 (.+)…$/, "正在打开 {0}…"],
+  [/^正在关闭 (.+)…$/, "正在关闭 {0}…"],
+  [/^正在卸载 (.+)…$/, "正在卸载 {0}…"],
+];
+
+const deviceValueMessages = [
+  ["实际值：", "实际值：{0}"],
+  ["检测到软件渲染：", "检测到软件渲染：{0}"],
+  ["虚拟 GPU 驱动：", "虚拟 GPU 驱动：{0}"],
+];
+
+const memorySnapshot = "本次瞬时采样：可用物理内存 {0}，系统提交余量（提交上限减已提交量）{1}";
+
+// Codes of the browser's SSH connection failures (internal/workbench/
+// browser_ssh.go). Each is translated once as a whole message, whatever
+// operation failed; see the coded failure rule in localizeBackendMessage.
+export const browserSSHFailureCodes = [
+  "browser.ssh.forward",
+  "browser.ssh.host_key",
+  "browser.ssh.auth",
+  "browser.ssh.refused",
+  "browser.ssh.timeout",
+  "browser.ssh.unreachable",
+  "browser.ssh.handshake",
+  "browser.ssh.interrupted",
+  "browser.ssh.config",
+  "browser.ssh.failed",
+];
+
+// Browser control failures while a tab is opening (internal/workbench/browser_client.go
+// and safety.go). Translated once per code, like the SSH failures above.
+export const browserControlFailureCodes = [
+  "browser.control.timeout",
+  "browser.control.busy",
+  "browser.control.starting",
+  "browser.control.unavailable",
+  "browser.control.gateway_timeout",
+  "browser.control.tab_open",
+];
+
 export const backendMessageKeys = [
+  ...browserSSHFailureCodes,
+  ...browserControlFailureCodes,
+  // A running VM whose base share unmounted. Restart is not implied.
+  "share.unmounted",
+  "客机磁盘空间不足，无法保存浏览器主页。请在设置的“环境与恢复”中查看客机磁盘用量并清理 APT 安装包缓存，再重新检测。",
+  "无法读取客机磁盘用量",
+  "安装包缓存未能清理，请确认 APT 空闲后重新盘点",
+  "清理预览已失效，请重新盘点并选择缓存",
+  "正在执行自动完整重检，通过后恢复联网",
+  "自动重检正在等待当前操作完成",
+  "自动重检正在等待环境就绪",
+  "自动重检正在等待内置代理就绪",
+  "自动重检正在等待内存压力缓解",
+  "自动重检正在等待客机内存压力缓解，缓解后会继续检查",
+  "自动重检正在等待主机内存压力缓解，缓解后会继续检查",
+  "自动重检正在等待客机和主机内存压力缓解，缓解后会继续检查",
+  "等待客机内存缓解",
+  "等待主机内存缓解",
+  "等待客机和主机内存缓解",
+  "等待内存缓解",
+  "浏览器检查未通过",
+  "自动重检正在等待后台调度",
+  "账号出口不可用，请检查节点或确认切换出口。",
+  "账号浏览器未能打开，请检查 Chromium 和账号出口。",
+  "账号浏览器未能打开页面，请确认配置已打开。",
+  "请先关闭账号浏览器和 Desktop。",
+  "登录身份与账号浏览器不匹配，请使用对应账号重新授权。",
   "启动 Linux 基础环境",
   "准备 Linux 环境",
+  "准备 Debian 12 镜像",
+  "准备 Debian 13 镜像",
   "虚拟机内存分配失败",
   "请关闭占用内存的应用，或在“计算资源”中调低内存上限后重试。",
   "Windows 可用物理内存不足 3 GiB",
   "请关闭占用内存的应用，释放内存后重试。",
+  "自动模式为 Windows 和虚拟机进程预留 1 GiB。请先关闭占用内存的应用。也可在“计算资源”中手动重新输入内存上限 2 GiB 并保存，但电脑可能会卡顿。",
+  "Windows 系统提交余量不足 3 GiB",
+  memorySnapshot,
+  "提交余量是系统提交上限减已提交量的瞬时采样，与可用物理内存分开计算，本次数值见操作详情。请关闭占用内存的应用以释放提交额度，或使用系统管理大小的页面文件后重试。",
+  "可用物理内存和 Windows 系统提交余量都可能不足，且随时变化。请关闭占用内存的应用以释放内存和提交额度，或在“计算资源”中调低内存上限；提交余量持续偏低时，可改用系统管理大小的页面文件。",
+  "环境存储目录已不存在，请选择一个还在的本地文件夹后再启动",
   "该账号命令名已被使用，请选择其他名称",
   "账号命令名须以字母或数字开头，最多 64 个字符，可含 -、_ 和 .。不能使用纯数字、内部 ID 或保留命令。",
+  ...desktopProgressMessages.map(([, key]) => key),
+  "Claude 账号登录",
+  signInHistoryHint,
+  "授权回调未通过，请从原窗口重新授权。",
+  "Claude Code 换取凭据失败，请重新授权。",
+  "无法连接 Claude 授权服务，请检查账号网络。",
+  "Claude 拒绝了本次授权。",
+  "本次登录未完成。",
+  "未能确认 Claude 登录状态，请重新检查账号",
+  // Manual update notices returned by the desktop launcher.
+  "Linux 版本使用系统安装包更新。请保存工作、停止环境并退出 Cage，再安装新版 .deb；用户数据会保留。",
+  "轻量客户端使用独立安装包更新。退出客户端后更换程序；连接配置会保留，云端任务继续运行。",
+  // Windows app update stopped by a PowerShell language-mode policy.
+  "系统的 WDAC 或 AppLocker 策略把 Windows PowerShell 限制为受限语言模式（ConstrainedLanguage），无法安装更新，原应用已保留。请联系设备管理员调整策略后重试。",
+  // Isolation report check titles.
+  "环境外出站约束",
+  "终端检测通道",
+  "DNS 与解析约束",
+  "系统时区与语言",
+  "浏览器时区与语言",
+  "共享文件与宿主私有目录",
+  "宿主管理接口",
+  "代理故障关闭",
+  "UDP 出站约束",
+  "IPv6 出站约束",
+  "出口符合已保存规则",
+  "第三方 IP 信誉",
+  "地区语言建议",
+  // Proxy diagnostics summary.
+  "客机公网 UDP、IPv6、ICMP：阻断",
+  "业务 DNS：经选定节点转发",
+  "代理基础设施 DNS：{0}（主机网络，并行查询）",
+  "内置核心运行中；已读回当前节点选择",
+  "中转自动切换：已启用（最终出口保持固定）",
+  "内置核心未就绪；不会直连回退",
+  // Device diagnostics.
+  ...deviceValueMessages.map(([, key]) => key),
+  "浏览器观测",
+  "浏览器 UA 与 Client Hints",
+  "WebGL 渲染正确性",
+  "实际图形后端",
+  "Canvas 渲染与读取",
+  "浏览器音频设备",
+  "客机主机名",
+  "工作账户",
+  "工作主目录",
+  "系统音频设备",
+  "Claude Desktop 应用",
+  "Claude Desktop 内部渲染器",
   // Issue #749: local proxy node validation & migration
   "本机代理端口不能用作节点。请导入原客户端的具体节点，在 Cage 中按中转到最终出口的顺序重新配置并应用",
   "原代理链包含本机代理端口。请导入各跳的具体节点后重建代理链",
@@ -107,6 +237,7 @@ export const backendMessageKeys = [
   "使用订阅节点 DNS 时，节点服务器必须是具体域名或 IP，不能包含通配符或匹配规则",
   // Proxy fetch, store, core, delay & workbench errors
   "尚未选择代理节点，请在网络与代理中添加来源并选择节点",
+  "还没有已应用的 Cage 代理，无法经代理下载订阅；首次导入请勾选“通过主机网络下载这份订阅”（Agent 接口传 host_download: true），或粘贴订阅内容导入",
   "代理节点尚未应用或配置不一致，请重新应用节点；外网保持关闭",
   "订阅重定向被拒绝",
   "订阅服务器必须使用公网地址",
@@ -154,6 +285,7 @@ export const backendMessageKeys = [
   "自动切换中转组不能包含最终出口或其他固定跳节点",
   "订阅更新移除了当前自动切换中转组中的全部可用节点；原配置已保留，请先调整代理链再更新",
   "订阅更新后当前自动切换中转组无可用节点；原配置已保留，请先调整代理链再更新",
+  "已导入 {0} 个节点，跳过 {1} 个",
   "已更新订阅，并从中转组自动移除 {0} 个已下线候选节点",
   "node_ids 与 hops 只能填写一个",
   "订阅节点会在更新订阅时被覆盖，请在服务商处修改；只能编辑本地导入的节点",
@@ -188,6 +320,15 @@ export const backendMessageKeys = [
   "未找到可用的物理 IPv4 网卡；Cage 外网保持关闭，请连接网络后重试",
   "未找到带 IPv4 默认路由的物理或云主机网卡；Cage 外网保持关闭，请连接网络后重试",
   "未找到可用的物理 IPv4 网卡。请连接以太网或 Wi-Fi；仅有虚拟网卡的 Windows 虚拟机和云主机暂不可用。Cage 外网保持关闭",
+  "所选出口网卡（{0}）不存在，外网保持关闭。请在设置中重新选择或改回自动；Cage 不会改用其他网卡",
+  "所选出口网卡（{0}）未启用，外网保持关闭。请启用该网卡，或在设置中重新选择或改回自动；Cage 不会改用其他网卡",
+  "所选出口网卡（{0}）没有可用的 IPv4 地址，外网保持关闭。请为该网卡配置 IPv4，或在设置中重新选择或改回自动；Cage 不会改用其他网卡",
+  "所选出口网卡（{0}）不能作为出口，外网保持关闭。请在设置中重新选择或改回自动；Cage 不会改用其他网卡",
+  "出口网卡名称无效。请从列表中选择，或改回自动",
+  "无法读取出口网卡设置，外网保持关闭",
+  "出口网卡设置无效，外网保持关闭",
+  "无法读取主机网卡，外网保持关闭",
+  "设置已保存，但代理核心未能按所选出口网卡重新绑定，外网保持关闭：{0}",
   "内置代理未就绪；外网保持关闭",
   "正在识别物理网卡并重新绑定代理…",
   "这份配置已经更新或不在原位置，请点击“重新检测”后再导入",
@@ -288,6 +429,7 @@ export const backendMessageKeys = [
   "打开“操作详情”查看失败记录；仍无法处理时，请在设置中导出诊断包。",
   "请重新检测；仍失败时导出诊断包。",
   "连接恢复后会自动重试，也可手动重新检测。",
+  "自动重试已停止，请手动重新检测或切换节点。",
   // Common workbench HTTP & native errors
   "本地账户尚未初始化",
   "请先解锁 Cage",
@@ -301,6 +443,9 @@ export const backendMessageKeys = [
   "文件尚未下载完成或已不可用",
   "所选本机扩展已不可用，请刷新清单",
   "Claude Desktop 尚未启动",
+  "Claude Code 正在安装或更新，请等待完成后重试",
+  "未找到官方 Claude Code CLI，请先在环境中安装后重试",
+  "未找到官方 Claude Code CLI，可能是后台自动更新中断。请在“版本与组件”中点击“更新环境工具”重新安装；会话历史已保留",
   "至少保留一个 Desktop 实例，不能删除最后一个",
   "默认 Desktop 已删除，请从实例列表打开其他 Desktop",
 ];
@@ -336,7 +481,51 @@ export function localizeBackendMessage(message, localize = translate) {
   const direct = localize(trimmed);
   if (direct !== trimmed) return direct;
 
+  let egress;
+  if ((egress = trimmed.match(/^所选出口网卡（(.+)）不存在，外网保持关闭。请在设置中重新选择或改回自动；Cage 不会改用其他网卡$/))) {
+    return translateTemplate(localize, "所选出口网卡（{0}）不存在，外网保持关闭。请在设置中重新选择或改回自动；Cage 不会改用其他网卡", egress[1]) ?? trimmed;
+  }
+  if ((egress = trimmed.match(/^所选出口网卡（(.+)）未启用，外网保持关闭。请启用该网卡，或在设置中重新选择或改回自动；Cage 不会改用其他网卡$/))) {
+    return translateTemplate(localize, "所选出口网卡（{0}）未启用，外网保持关闭。请启用该网卡，或在设置中重新选择或改回自动；Cage 不会改用其他网卡", egress[1]) ?? trimmed;
+  }
+  if ((egress = trimmed.match(/^所选出口网卡（(.+)）没有可用的 IPv4 地址，外网保持关闭。请为该网卡配置 IPv4，或在设置中重新选择或改回自动；Cage 不会改用其他网卡$/))) {
+    return translateTemplate(localize, "所选出口网卡（{0}）没有可用的 IPv4 地址，外网保持关闭。请为该网卡配置 IPv4，或在设置中重新选择或改回自动；Cage 不会改用其他网卡", egress[1]) ?? trimmed;
+  }
+  if ((egress = trimmed.match(/^所选出口网卡（(.+)）不能作为出口，外网保持关闭。请在设置中重新选择或改回自动；Cage 不会改用其他网卡$/))) {
+    return translateTemplate(localize, "所选出口网卡（{0}）不能作为出口，外网保持关闭。请在设置中重新选择或改回自动；Cage 不会改用其他网卡", egress[1]) ?? trimmed;
+  }
+  if ((egress = trimmed.match(/^设置已保存，但代理核心未能按所选出口网卡重新绑定，外网保持关闭：([\s\S]+)$/))) {
+    return translateTemplate(localize, "设置已保存，但代理核心未能按所选出口网卡重新绑定，外网保持关闭：{0}", localizeBackendMessage(egress[1], localize)) ?? trimmed;
+  }
+
+  for (const [pattern, key] of desktopProgressMessages) {
+    const match = trimmed.match(pattern);
+    if (match) return translateTemplate(localize, key, match[1]) ?? trimmed;
+  }
+  for (const [prefix, key] of deviceValueMessages) {
+    if (trimmed.startsWith(prefix)) return translateTemplate(localize, key, trimmed.slice(prefix.length)) ?? trimmed;
+  }
+
+  const retryStopped = "自动重试已停止，请手动重新检测或切换节点。";
+  if (trimmed.endsWith(" " + retryStopped)) {
+    const reason = trimmed.slice(0, -retryStopped.length).trimEnd();
+    return localizeBackendMessage(reason, localize) + " " + localize(retryStopped);
+  }
   let m;
+  if ((m = trimmed.match(/^(Windows (?:可用物理内存|系统提交余量)不足 3 GiB)（本次瞬时采样：可用物理内存 ([\d.]+ GiB|未知)，系统提交余量（提交上限减已提交量）([\d.]+ GiB|未知)）(?:。(.+))?$/))) {
+    const detail = translateTemplate(localize, memorySnapshot, localize(m[2]), localize(m[3]));
+    const hint = m[4] ? " " + localize(m[4]) : "";
+    return detail ? `${localize(m[1])} (${detail})${hint}` : trimmed;
+  }
+  // A failure that carries a code is translated as a whole under that code;
+  // the code stays visible, as it names the failure in any language.
+  if ((m = trimmed.match(/（代码 ([a-z0-9_]+(?:[.-][a-z0-9_]+)*)）$/))) {
+    const coded = translateTemplate(localize, m[1]);
+    if (coded) return `${coded} (${m[1]})`;
+  }
+  if ((m = trimmed.match(/^代理基础设施 DNS：(.*)（主机网络，并行查询）$/))) {
+    return translateTemplate(localize, "代理基础设施 DNS：{0}（主机网络，并行查询）", m[1].replaceAll("、", ", ")) ?? trimmed;
+  }
   if ((m = trimmed.match(/^节点 ("(?:[^"\\]|\\.)*") 需要迁移：([\s\S]+)$/))) {
     return translateTemplate(localize, "节点 {0} 需要迁移：{1}", unquoteGo(m[1]), localizeBackendMessage(m[2], localize)) ?? trimmed;
   }
@@ -375,6 +564,9 @@ export function localizeBackendMessage(message, localize = translate) {
   }
   if ((m = trimmed.match(/^自动切换中转组最多包含 (\d+) 个候选节点；请改用自选节点缩小范围$/))) {
     return translateTemplate(localize, "自动切换中转组最多包含 {0} 个候选节点；请改用自选节点缩小范围", m[1]) ?? trimmed;
+  }
+  if ((m = trimmed.match(/^已导入 (\d+) 个节点，跳过 (\d+) 个$/))) {
+    return translateTemplate(localize, "已导入 {0} 个节点，跳过 {1} 个", m[1], m[2]) ?? trimmed;
   }
   if ((m = trimmed.match(/^已更新订阅，并从中转组自动移除 (\d+) 个已下线候选节点$/))) {
     return translateTemplate(localize, "已更新订阅，并从中转组自动移除 {0} 个已下线候选节点", m[1]) ?? trimmed;

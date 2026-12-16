@@ -287,6 +287,12 @@ func TestClassifyAccountProbeError(t *testing.T) {
 			want:   "命名空间或 sudo 权限受限",
 		},
 		{
+			name:   "claude CLI being installed",
+			err:    exit1,
+			stderr: "Claude Code 正在安装或更新，请等待完成后重试。\n",
+			want:   "Claude Code 正在安装或更新，请等待完成后重试",
+		},
+		{
 			name:   "claude CLI missing",
 			err:    exit1,
 			stderr: "未找到官方 Claude Code CLI，请先在环境中安装后重试。\n",
@@ -303,6 +309,12 @@ func TestClassifyAccountProbeError(t *testing.T) {
 			err:    context.DeadlineExceeded,
 			stderr: "",
 			want:   "读取账号状态超时",
+		},
+		{
+			name:   "installed account helper failed during launch",
+			err:    exit1,
+			stderr: "bash: no job control in this shell\n准备终端或启动官方 Claude CLI 失败，请检查目录权限并同步环境组件后重试；现有登录信息已保留。\n",
+			want:   "检查目录权限并同步环境组件",
 		},
 		{
 			name:   "guest helper missing",

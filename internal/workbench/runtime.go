@@ -5,27 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
-	"al.essio.dev/pkg/shellescape"
-
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/exitpolicy"
-	"github.com/sylvinus/agent-vm/internal/guestos"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/hostimage"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
-	"github.com/sylvinus/agent-vm/internal/usererror"
-	"github.com/sylvinus/agent-vm/internal/vm"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/exitpolicy"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestos"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 var loadConfig = cage.Load
@@ -96,74 +94,26 @@ func limaInstanceReady(dir string) bool {
 	}
 	return false
 }
+
+// The Server's own ways into the environment are those of its guestLink;
+// code that takes a Guest does not need them.
 func (s *Server) sshCommand(ctx context.Context, args ...string) *exec.Cmd {
-	return s.sshCommandOptions(ctx, false, args...)
+	return s.link().ssh(ctx, false, args...)
 }
 func (s *Server) sshCommandWithForwarding(ctx context.Context, args ...string) *exec.Cmd {
-	return s.sshCommandOptions(ctx, true, args...)
-}
-func (s *Server) sshCommandOptions(ctx context.Context, maintenance bool, args ...string) *exec.Cmd {
-	cfg := filepath.Join(s.instanceDir(), "ssh.config")
-	base := []string{"-q", "-e", "none", "-F", cfg, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "PermitLocalCommand=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "-o", "ForwardAgent=no", "-o", "IdentityAgent=none", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes", "-o", "ControlPath=none"}
-	if maintenance {
-		for index, value := range base {
-			if value == "ClearAllForwardings=yes" {
-				base[index] = "ClearAllForwardings=no"
-			}
-		}
-	}
-	base = append(base, args...)
-	cmd := exec.CommandContext(ctx, sshExecutable(), base...)
-	cmd.Env = sshEnvironment()
-	host.HideCommandWindow(cmd)
-	return cmd
+	return s.link().ssh(ctx, true, args...)
 }
 func (s *Server) guest(ctx context.Context, script string) ([]byte, error) {
-	return s.guestControl(ctx, script, "")
+	return s.link().Run(ctx, script)
 }
 
 func (s *Server) guestControl(ctx context.Context, script, diagnosticSource string) ([]byte, error) {
-	data, _, err := s.guestControlOutput(ctx, script, diagnosticSource, diagnosticSource != "")
+	data, _, err := s.link().output(ctx, script, diagnosticSource, diagnosticSource != "")
 	return data, err
 }
 
 func (s *Server) guestControlWithStderr(ctx context.Context, script string) ([]byte, string, error) {
-	return s.guestControlOutput(ctx, script, "", true)
-}
-
-func (s *Server) guestControlOutput(ctx context.Context, script, diagnosticSource string, captureStderr bool) ([]byte, string, error) {
-	// SSH enters the user's default shell. Run control scripts in Bash so
-	// zsh initialization cannot change their redirection or error behavior.
-	command := "exec /bin/bash --noprofile --norc -c " + shellescape.Quote(script)
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
-	var stderr fileControlStderr
-	if captureStderr {
-		cmd.Stderr = &stderr
-		if diagnosticSource != "" {
-			defer func() {
-				if len(stderr.data) > 0 {
-					_ = diagnostics.New(s.profile).Record("warn", diagnosticSource, "guest control stderr: "+string(stderr.data))
-				}
-			}()
-		}
-	}
-	pipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, "", err
-	}
-	if err = cmd.Start(); err != nil {
-		return nil, "", err
-	}
-	data, readErr := io.ReadAll(io.LimitReader(pipe, (64<<10)+1))
-	if readErr != nil || len(data) > 64<<10 {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil, string(stderr.data), errors.New("guest control response exceeded its limit")
-	}
-	if err = cmd.Wait(); err != nil {
-		return nil, string(stderr.data), err
-	}
-	return data, string(stderr.data), nil
+	return s.link().output(ctx, script, "", true)
 }
 func (s *Server) attach() error {
 	if err := s.requireStorageReady(); err != nil {
@@ -172,7 +122,7 @@ func (s *Server) attach() error {
 	if err := s.requireCurrentLinuxTransferMount(); err != nil {
 		return err
 	}
-	ctx, cancel := s.controlContext()
+	ctx, cancel := s.attachContext()
 	defer cancel()
 	if containerenv.Configured(s.profile) {
 		environment, err := containerenv.Load(s.profile)
@@ -203,12 +153,38 @@ func (s *Server) attach() error {
 	} else if !s.vmRunning() {
 		return errors.New("环境尚未启动")
 	}
-	s.mu.Lock()
-	reuseLogin := s.preferences.ReuseClaudeLogin
-	s.mu.Unlock()
-	b, err := s.guest(ctx, linuxLoginPreferences(reuseLogin)+"\n"+guestConnectionSnapshot)
+	snapshot := guestConnectionSnapshot
+	b, err := s.guest(ctx, snapshot)
+	if err != nil && ctx.Err() == nil && guestProbeTransportLost(classifyGuestProbeError(ctx, err)) {
+		// Retry the read if SSH closed before returning the snapshot.
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-time.After(guestProbeRetryDelay):
+			b, err = s.guest(ctx, snapshot)
+		}
+	}
 	if err != nil {
-		return errors.New("环境尚未准备好")
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ctx.Err()
+		}
+		s.mu.Lock()
+		s.ready = false
+		s.mu.Unlock()
+		probe := classifyGuestProbeError(ctx, err)
+		reason := usererror.Reason(err)
+		switch probe.kind {
+		case "timeout":
+			reason = "读取环境连接信息超时"
+		case "transport":
+			reason = "与环境的 SSH 连接中断（退出码 255）"
+		default:
+			if reason == "" {
+				reason = "未能取得环境的连接信息"
+			}
+		}
+		_ = diagnostics.New(s.profile).Record("warn", "environment-control", fmt.Sprintf("stage=attach failure=%s exit=%d", probe.kind, probe.exit))
+		return usererror.Coded("environment.control.attach", "连接环境控制通道", reason, "请重新连接；持续失败时保存工作后重启环境。", err)
 	}
 	credentials, manifest, err := parseGuestConnection(b)
 	s.mu.Lock()
@@ -228,8 +204,9 @@ func (s *Server) attach() error {
 		}
 		return err
 	}
+	s.closeIdleBrowserConnections()
 	if _, err = s.guestAPI(ctx, credentials.Token, "GET", "/health", nil); err != nil {
-		return err
+		return browserControlError{err}
 	}
 	s.mu.Lock()
 	home := browserHomeURL(s.preferences)
@@ -256,51 +233,76 @@ func (s *Server) attach() error {
 	s.browserViews.background(s.changeBrowserVisibility)
 	return nil
 }
-func (s *Server) monitor(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	skipped := 0
-	for ctx.Err() == nil {
-		timing := s.startMonitorTiming()
-		if s.op.TryLock() {
-			skipped = 0
-			if !s.busy() {
-				s.mu.Lock()
-				ready := s.ready
-				token := s.credentials.Token
-				s.mu.Unlock()
-				if !ready {
-					_ = s.attach()
-				} else {
-					ctx, cancel := s.controlContext()
-					_, err := s.guestAPI(ctx, token, "GET", "/health", nil)
-					cancel()
-					if err != nil {
-						s.mu.Lock()
-						s.ready = false
-						s.mu.Unlock()
-					} else {
-						s.ensureHostTools()
-						s.ensureAccountProxy()
-					}
-				}
-				timing.stage("environment_health")
-			} else {
-				timing.result = "job_running"
-			}
-			s.op.Unlock()
-		} else {
-			skipped++
-			timing.result = "operation_lock_busy"
-		}
-		timing.stages = append(timing.stages, fmt.Sprintf("consecutive_lock_skips=%d", skipped))
-		s.recordMonitorTiming("environment", timing)
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
+
+const monitorHealthFailureThreshold = 2
+
+func (s *Server) checkEnvironmentHealth(token string) error {
+	ctx, cancel := s.controlContext()
+	_, err := s.guestAPI(ctx, token, "GET", "/health", nil)
+	cancel()
+	if err == nil {
+		return nil
 	}
+	// A pooled SSH -W tunnel can go stale silently after host sleep/wake or
+	// QEMU/AV stalls on Windows. Flush idle connections and retry once on a
+	// fresh tunnel before counting the tick as failed.
+	s.closeIdleBrowserConnections()
+	retryCtx, retryCancel := s.controlContext()
+	defer retryCancel()
+	_, err = s.guestAPI(retryCtx, token, "GET", "/health", nil)
+	return err
+}
+
+func (s *Server) monitorHealthTick(token string, healthFailures *int) {
+	if err := s.checkEnvironmentHealth(token); err != nil {
+		*healthFailures++
+		if *healthFailures >= monitorHealthFailureThreshold || !s.vmRunning() {
+			s.mu.Lock()
+			s.ready = false
+			s.mu.Unlock()
+			*healthFailures = 0
+		}
+		return
+	}
+	*healthFailures = 0
+	s.ensureHostTools()
+	s.ensureAccountProxy()
+}
+
+func (s *Server) monitor(ctx context.Context) {
+	healthFailures := 0
+	// Shares the network monitor's scheduler: the interval starts after each
+	// round completes, so a slow attach (which holds s.op) is always followed
+	// by a window in which other operations can acquire the lifecycle lock.
+	runMonitorRounds(ctx, func(skipped *int) { s.runEnvironmentMonitorTick(skipped, &healthFailures) })
+}
+
+func (s *Server) runEnvironmentMonitorTick(skipped, healthFailures *int) {
+	timing := s.startMonitorTiming()
+	if s.op.TryLock() {
+		*skipped = 0
+		if !s.busy() {
+			s.mu.Lock()
+			ready := s.ready
+			token := s.credentials.Token
+			s.mu.Unlock()
+			if !ready {
+				*healthFailures = 0
+				_ = s.attach()
+			} else {
+				s.monitorHealthTick(token, healthFailures)
+			}
+			timing.stage("environment_health")
+		} else {
+			timing.result = "job_running"
+		}
+		s.op.Unlock()
+	} else {
+		*skipped += 1
+		timing.result = "operation_lock_busy"
+	}
+	timing.stages = append(timing.stages, fmt.Sprintf("consecutive_lock_skips=%d", *skipped))
+	s.recordMonitorTiming("environment", timing)
 }
 
 func (s *Server) runCage(args ...string) error {
@@ -365,10 +367,23 @@ func (s *Server) runCage(args ...string) error {
 		// "Failed to start base VM" footer. Surface that reason in job.error.
 		output := s.jobs.snapshot().Log
 		if strings.Contains(output, cage.WindowsStartupMemoryLow) {
-			return usererror.New(action, cage.WindowsStartupMemoryLow, "请关闭占用内存的应用，释放内存后重试。", err)
+			hint := "请关闭占用内存的应用，释放内存后重试。"
+			if strings.Contains(output, cage.WindowsManualMemoryHint) {
+				hint = cage.WindowsManualMemoryHint
+			}
+			return usererror.New(action, cage.WindowsStartupMemoryLow, hint, err)
+		}
+		if strings.Contains(output, cage.WindowsCommitLow) {
+			return usererror.New(action, cage.WindowsCommitLow, windowsCommitLowHint, err)
 		}
 		if strings.Contains(output, cage.QEMUGuestMemoryFailure) {
-			return usererror.New(action, "虚拟机内存分配失败", "请关闭占用内存的应用，或在“计算资源”中调低内存上限后重试。", err)
+			// QEMU has already exited. Record the timing with the figures so
+			// the operation details don't present them as the cause.
+			if m := cage.SampleHostMemory(); m.Physical > 0 || m.CommitKnown {
+				fmt.Fprintf(execution, "QEMU 退出后的采样记录。%s。\n", m.Describe())
+				diagnostics.Log("warn", "vm-memory", fmt.Sprintf("after guest memory failure: physical_available=%d commit_available=%d commit_known=%t", m.Physical, m.Commit, m.CommitKnown))
+			}
+			return usererror.New(action, "虚拟机内存分配失败", guestMemoryFailureHint(runtime.GOOS), err)
 		}
 		for _, line := range strings.Split(output, "\n") {
 			if _, reason, ok := strings.Cut(line, "Error: QEMU 启动失败："); ok {
@@ -383,11 +398,27 @@ func (s *Server) runCage(args ...string) error {
 	}
 	return nil
 }
+
+// windowsCommitLowHint follows cage.WindowsCommitLow. It names what was
+// measured and that it was one sample; the values are in the operation log.
+const windowsCommitLowHint = "提交余量是系统提交上限减已提交量的瞬时采样，与可用物理内存分开计算，本次数值见操作详情。请关闭占用内存的应用以释放提交额度，或使用系统管理大小的页面文件后重试。"
+
+// guestMemoryFailureHint follows a QEMU guest memory failure. On Windows
+// either physical memory or commit headroom can be what ran out, and the
+// failure alone does not tell which.
+func guestMemoryFailureHint(goos string) string {
+	if goos == "windows" {
+		return "可用物理内存和 Windows 系统提交余量都可能不足，且随时变化。请关闭占用内存的应用以释放内存和提交额度，或在“计算资源”中调低内存上限；提交余量持续偏低时，可改用系统管理大小的页面文件。"
+	}
+	return "请关闭占用内存的应用，或在“计算资源”中调低内存上限后重试。"
+}
+
 func setupProxyPreflightFailure(cause error) error {
 	reason := "启动前的代理出口检查未通过"
-	if errors.Is(cause, cage.ErrProxyConnectFailed) {
+	if errors.Is(cause, cage.ErrProxyConnectFailed) && usererror.Code(cause) == "" {
 		// The SOCKS core can acknowledge CONNECT before dialing the upstream.
-		// A failed exit probe alone cannot identify which hop failed.
+		// A failed exit probe alone cannot identify which hop failed; a coded
+		// cause comes from the core's own log and already names the step.
 		reason = "代理出口预检未通过，首跳状态未确定，请检查宿主机经物理网卡到首跳节点端口的连接"
 	}
 	detail := usererror.Display("验证代理出口", cause, "请重新检测；仍失败时导出诊断包。")
@@ -401,11 +432,14 @@ func (s *Server) startEnvironment(syncTimezone bool) error {
 func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 	s.desktopViews.reset()
 	s.browserViews.reset()
-	s.controlSession.close()
+	s.link().session.close()
 	s.desktopStatus.invalidate()
 	defer s.desktopStatus.invalidate()
 	if err := s.requireStorageReady(); err != nil {
 		return err
+	}
+	if s.cacheDeletedStorage() {
+		return fmt.Errorf("%w，请选择一个还在的本地文件夹后再启动", cage.ErrStorageMissing)
 	}
 	if err := s.requireCurrentLinuxTransferMount(); err != nil {
 		return err
@@ -469,7 +503,7 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 		if p.Selected == "" || p.Endpoint() != cfg.ProxyURL || p.Revision != cfg.ProxyRevision {
 			return errors.New("内置代理配置未应用，请重新选择节点")
 		}
-		name, e := physicalProxyInterface(s.operationContext())
+		name, e := s.proxyEgressInterface(s.operationContext())
 		if e != nil {
 			_ = s.closeProxyGate(e.Error())
 			return e
@@ -518,11 +552,16 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 	auto := preferences.AutoTimezone || preferences.AutoLanguage
 	s.mu.Unlock()
 	s.setMessage("正在验证代理出口…")
-	loc, probeErr := probeEnvironmentLocation(s.operationContext(), cfg, preferences)
+	ctx := s.operationContext()
+	observed, err := s.locationProbeGate(ctx)
+	if err != nil {
+		return err
+	}
+	loc, probeErr := probeEnvironmentLocation(ctx, cfg, preferences)
 	if s.operationContext().Err() != nil {
 		return s.operationContext().Err()
 	}
-	if err := s.finishLocationProbe(cfg, loc, probeErr); err != nil {
+	if err := s.finishLocationProbe(ctx, observed, cfg, loc, probeErr); err != nil {
 		return err
 	}
 	if probeErr != nil && !s.environmentPrepared() {
@@ -559,6 +598,18 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 		s.setMessage("代理出口无法通过检查，正在启动离线环境…")
 	}
 	if !containerenv.Configured(s.profile) && !s.limaEnvironmentPrepared() {
+		// A successful exit lookup can use proxy-side name resolution even
+		// when encrypted DNS is unreachable. Check before creating a disk.
+		// Resumes may already have all required packages cached.
+		if !limaInstanceReady(filepath.Join(s.profile, "state", "lima", baseBuildInstance)) {
+			s.setMessage("正在测试加密 DNS…")
+			if err := cage.CheckSetupDNSTransport(ctx, cfg); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return usererror.New("测试加密 DNS", "连接失败", "如果节点测速或出口验证正常，可改用 Quad9 等其他加密 DNS，再测试一次。", err)
+			}
+		}
 		s.setMessage("首次准备 Linux 环境与开发工具，可能需要数分钟…")
 		job := s.jobs.execution()
 		job.setSetupProgress(&SetupProgress{Phase: "image", System: linuxSystem, Label: "正在准备 " + guestProgressName(linuxSystem) + " 镜像"})
@@ -597,8 +648,8 @@ func (s *Server) stopEnvironment() (returned error) {
 		}
 	}()
 	s.setMessage("正在停止 Cage 环境…")
-	if (explicitStop || s.jobs.snapshot().Kind == "storage") && cage.InstanceJobID(filepath.Join(s.profile, "state"), "base-building") != "" {
-		if err := s.runCage("stop", "--keep-proxy", "base-building"); err != nil {
+	if (explicitStop || s.jobs.snapshot().Kind == "storage") && !containerenv.Configured(s.profile) {
+		if err := s.stopBaseBuild(); err != nil {
 			return err
 		}
 	}
@@ -619,6 +670,7 @@ func (s *Server) stopEnvironment() (returned error) {
 		}
 	}
 	s.mu.Unlock()
+	s.stopAgentAwake(true)
 	s.terminals.closeAll()
 	s.mobileCLI.stopAll()
 	s.desktopAppOps.cancelAll()
@@ -637,6 +689,49 @@ func (s *Server) stopEnvironment() (returned error) {
 	return nil
 }
 
+// baseBuildInstance is the reserved Lima instance a first setup builds in.
+// Only the trusted path under this profile's state is read.
+const baseBuildInstance = vmname.Building
+
+// The named stop keeps the image for a subsequent setup. Check the owner
+// again before reporting success or allowing the proxy to be stopped.
+func (s *Server) stopBaseBuild() error {
+	state := filepath.Join(s.profile, "state")
+	running, _, err := cage.InstanceOwnerRunning(state, baseBuildInstance)
+	if err != nil {
+		return fmt.Errorf("无法确认首次准备实例 %s 是否仍在运行：%w", baseBuildInstance, err)
+	}
+	if !running {
+		return nil
+	}
+	if err := s.runCage("stop", "--keep-proxy", baseBuildInstance); err != nil {
+		return fmt.Errorf("停止首次准备实例 %s 失败：%w", baseBuildInstance, err)
+	}
+	if running, _, err := cage.InstanceOwnerRunning(state, baseBuildInstance); err != nil {
+		return fmt.Errorf("无法确认首次准备实例 %s 已停止：%w", baseBuildInstance, err)
+	} else if running {
+		return fmt.Errorf("首次准备实例 %s 仍在运行，请重试停止环境", baseBuildInstance)
+	}
+	return nil
+}
+
+// untrackedBaseBuild describes a verified running base-building hostagent no
+// Workbench job owns, such as one left by a setup that exited after boot.
+// Unknown or job-owned states report nothing.
+func untrackedBaseBuild(profile string) map[string]string {
+	if containerenv.Configured(profile) {
+		return nil
+	}
+	running, jobID, err := cage.InstanceOwnerRunning(filepath.Join(profile, "state"), baseBuildInstance)
+	if err != nil || !running || jobID != "" {
+		return nil
+	}
+	return map[string]string{
+		"instance": baseBuildInstance,
+		"message":  "首次准备实例仍在后台运行，未由工作台作业追踪。可停止环境并保留磁盘，或继续准备。",
+	}
+}
+
 // proxyDNSOutdated reports whether the core was configured with other DNS
 // endpoints than the saved settings (the environment's DoH list and the node
 // resolvers).
@@ -649,36 +744,47 @@ var (
 	proxyCoreRunning    = managedproxy.Running
 )
 
-func needsBootstrapPreflight(old, candidate cage.Config, p managedproxy.Store) bool {
-	return !slices.Equal(old.BootstrapEndpoints(), candidate.BootstrapEndpoints()) ||
+func (s *Server) egressChanged(prefs Preferences) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return prefs.EgressInterface != s.preferences.EgressInterface
+}
+
+func (s *Server) needsProxyPreflight(old, candidate cage.Config, p managedproxy.Store, prefs Preferences) bool {
+	return s.egressChanged(prefs) || !slices.Equal(old.BootstrapEndpoints(), candidate.BootstrapEndpoints()) ||
 		(p.Selected != "" && !slices.Equal(p.NodeResolvers(), candidate.BootstrapEndpoints()))
 }
 
-// probeCandidateLocation probes exit IP and location for candidate settings.
-// When the effective node bootstrap DNS differs from the saved config or the
-// active core's resolvers, it validates through an isolated temporary core so
-// replacing a failing bootstrap resolver can recover without touching the
-// active proxy or guest gate (#748).
-func (s *Server) probeCandidateLocation(ctx context.Context, old, candidate cage.Config, prefs Preferences) (Location, bool, error) {
+// A changed uplink or resolver must be checked through the draft, even when
+// the previous core is unreachable. Keep the active core and its gate intact.
+func (s *Server) startCandidateProxy(ctx context.Context, p managedproxy.Store, candidate cage.Config, prefs Preferences) (*managedproxy.PreflightProxy, error) {
+	p.GuestDNS = candidate.DNSEndpoints()
+	p.BootstrapDNS = candidate.BootstrapEndpoints()
+	return startPreflightProxy(ctx, s.profile, p, prefs.EgressInterface)
+}
+
+func (s *Server) probeCandidateLocation(ctx context.Context, old, candidate cage.Config, prefs Preferences) (Location, *cage.GateStatus, error) {
 	p, err := managedproxy.Load(s.profile)
 	if err != nil {
-		return Location{}, false, err
+		return Location{}, nil, err
 	}
 	probeCfg := candidate
-	usedPreflight := false
-	if needsBootstrapPreflight(old, candidate, p) {
-		p.GuestDNS = candidate.DNSEndpoints()
-		p.BootstrapDNS = candidate.BootstrapEndpoints()
-		preflight, err := startPreflightProxy(ctx, s.profile, p)
+	var observed *cage.GateStatus
+	if s.needsProxyPreflight(old, candidate, p, prefs) {
+		preflight, err := s.startCandidateProxy(ctx, p, candidate, prefs)
 		if err != nil {
-			return Location{}, true, err
+			return Location{}, nil, err
 		}
 		defer preflight.Close()
 		probeCfg.ProxyURL = preflight.Endpoint
-		usedPreflight = true
+	} else if old.Fingerprint() == candidate.Fingerprint() {
+		observed, err = s.locationProbeGate(ctx)
+		if err != nil {
+			return Location{}, nil, err
+		}
 	}
 	loc, err := probeEnvironmentLocation(ctx, probeCfg, prefs)
-	return loc, usedPreflight, err
+	return loc, observed, err
 }
 
 type jobRecoveryError struct {
@@ -711,12 +817,24 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 	wasReady := vmAlive(s.profile, s.environmentDir())
 	s.mu.Unlock()
 	changed := old != v.Config || oldPrefs.AutoTimezone != v.Preferences.AutoTimezone || oldPrefs.AutoLanguage != v.Preferences.AutoLanguage
+	oldEgress := oldPrefs.EgressInterface
+	newEgress := v.Preferences.EgressInterface
+	if newEgress != "" && newEgress != oldEgress {
+		canonical, egressErr := managedproxy.ChooseEgressInterface(s.operationContext(), newEgress, physicalProxyInterface)
+		if egressErr != nil {
+			return egressErr
+		}
+		newEgress = canonical
+		v.Preferences.EgressInterface = canonical
+	}
+	egressChanged := oldEgress != newEgress
 	var pendingStaticDraftErr error
 	if changed && validate && old.RequireManagedProxy(s.profile) == nil {
 		s.setMessage("正在验证新出口，现有环境保持运行…")
-		loc, usedPreflight, e := s.probeCandidateLocation(s.operationContext(), old, v.Config, v.Preferences)
-		if !usedPreflight {
-			if err := s.finishLocationProbe(v.Config, loc, e); err != nil {
+		ctx := s.operationContext()
+		loc, observed, e := s.probeCandidateLocation(ctx, old, v.Config, v.Preferences)
+		if observed != nil {
+			if err := s.finishLocationProbe(ctx, observed, v.Config, loc, e); err != nil {
 				return err
 			}
 		}
@@ -791,16 +909,18 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 			return err
 		}
 	}
-	loginPrefsCommitted := false
-	if !changed && oldPrefs.ReuseClaudeLogin != v.Preferences.ReuseClaudeLogin && s.vmRunning() {
-		if err := s.syncLoginPreferences(s.operationContext(), v.Preferences.ReuseClaudeLogin); err != nil {
+	if egressChanged {
+		// Revoke before committing the preference, even if the new core
+		// subsequently fails validation or the saved draft stays offline.
+		if err := s.closeProxyGate("代理节点切换中，旧连接及检测授权已关闭"); err != nil {
 			return err
 		}
-		defer func() {
-			if !loginPrefsCommitted {
-				_ = s.syncLoginPreferences(s.operationContext(), oldPrefs.ReuseClaudeLogin)
+		s.invalidateProxyBindingCheck()
+		if pendingStaticDraftErr != nil {
+			if err := stopProxyCore(s.profile); err != nil {
+				return err
 			}
-		}()
+		}
 	}
 	if v.Config.RequireManagedProxy(s.profile) == nil {
 		err = s.saveExitPolicyConfig(v.Config)
@@ -822,19 +942,11 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 		_ = cage.SaveDNSOptions(s.configPath, old.DNS)
 		return err
 	}
-	loginPrefsCommitted = true
 	s.mu.Lock()
 	s.preferences = v.Preferences
 	token, ready := s.credentials.Token, s.ready
 	s.mu.Unlock()
 	s.jobs.execution().settingsSaved()
-	if !changed && ready && browserHomeURL(oldPrefs) != browserHomeURL(v.Preferences) {
-		ctx, cancel := s.controlContext()
-		defer cancel()
-		if err = s.setBrowserHome(ctx, token, browserHomeURL(v.Preferences)); err != nil {
-			return fmt.Errorf("设置已保存，但浏览器暂时未能应用默认网站，请恢复连接后重试：%w", err)
-		}
-	}
 	if changed && wasReady {
 		s.setMessage("正在重新连接客机…")
 		if err = s.startEnvironment(false); err != nil {
@@ -844,12 +956,31 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 			}
 			return fmt.Errorf("设置已保存，环境尚未恢复就绪。请核对客机状态后重试启动：%w", err)
 		}
+	} else if egressChanged && pendingStaticDraftErr == nil {
+		// A user change reuses the applied route and does not consume an
+		// automatic recovery attempt. Setup may not have a route yet.
+		p, err := managedproxy.Load(s.profile)
+		if err != nil {
+			return err
+		}
+		if p.Selected != "" && p.Endpoint() == v.Config.ProxyURL && p.Revision == v.Config.ProxyRevision {
+			if err := s.activateProxy(p, v.Config); err != nil {
+				return fmt.Errorf("设置已保存，但代理核心未能按所选出口网卡重新绑定，外网保持关闭：%w", err)
+			}
+		}
 	} else if changed && pendingStaticDraftErr == nil && v.Config.RequireManagedProxy(s.profile) == nil {
 		if p, loadErr := managedproxy.Load(s.profile); loadErr == nil && p.Selected != "" && p.Endpoint() == v.Config.ProxyURL && p.Revision == v.Config.ProxyRevision && proxyDNSOutdated(p, v.Config) && proxyCoreRunning(s.operationContext(), s.profile, p) {
 			s.setMessage("正在应用内置代理节点…")
 			if err = s.activateProxy(p, v.Config); err != nil {
 				return fmt.Errorf("设置已保存，但重启内置代理核心失败：%w", err)
 			}
+		}
+	}
+	if !changed && ready && browserHomeURL(oldPrefs) != browserHomeURL(v.Preferences) {
+		ctx, cancel := s.controlContext()
+		defer cancel()
+		if err = s.setBrowserHome(ctx, token, browserHomeURL(v.Preferences)); err != nil {
+			return fmt.Errorf("设置已保存，但浏览器暂时未能应用默认网站，请恢复连接后重试：%w", err)
 		}
 	}
 	if pendingStaticDraftErr != nil {
@@ -883,16 +1014,21 @@ func (s *Server) monitorNetworkTick(observed proxyInterfaceObservation, timing *
 }
 
 func (s *Server) monitorNetwork(ctx context.Context) {
-	runNetworkMonitor(ctx, func(skipped *int) { s.runNetworkMonitorTick(ctx, skipped) })
+	runMonitorRounds(ctx, func(skipped *int) { s.runNetworkMonitorTick(ctx, skipped) })
 }
 
-func runNetworkMonitor(ctx context.Context, tick func(*int)) {
+const monitorRoundInterval = 5 * time.Second
+
+// runMonitorRounds runs the first round immediately, then waits a full
+// monitorRoundInterval after each round completes before starting the next.
+// Used by both the environment and network monitors.
+func runMonitorRounds(ctx context.Context, tick func(*int)) {
 	skipped := 0
 	for ctx.Err() == nil {
 		tick(&skipped)
-		// Start the interval after the round finishes so a slow probe never
-		// causes another round to start immediately.
-		timer := time.NewTimer(5 * time.Second)
+		// Start the interval after the round finishes so a slow probe or
+		// attach never causes another round to start immediately.
+		timer := time.NewTimer(monitorRoundInterval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

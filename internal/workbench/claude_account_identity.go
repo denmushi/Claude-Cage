@@ -39,6 +39,19 @@ func (s *Server) verifiedCodeAccount(ctx context.Context, guest, routeID string)
 	if err != nil {
 		return empty, err
 	}
+	// A fresh terminal may have authenticated a known, usable identity.
+	// Continue in its original directory without transferring web data.
+	if routeID == "" {
+		if draft := list.find(guest); draft != nil && draft.browserDraft() {
+			if existing := list.bySubject(reading.subject()); existing != nil && existing.Status == "ready" && !existing.CodeUnlinked {
+				draft.Status = "duplicate"
+				if err := s.saveClaudeAccounts(list); err != nil {
+					return empty, err
+				}
+				return list.explicitCodeAccount(existing.ID)
+			}
+		}
+	}
 	return s.archiveCodeReading(ctx, &list, guest, reading)
 }
 
@@ -76,6 +89,9 @@ func (s *Server) archiveCodeReading(ctx context.Context, list *claudeAccountList
 		return empty, errors.New("尚未确认 Claude 账号身份")
 	}
 	dest := list.bySubject(subject)
+	if dest != nil && dest.BrowserProfile && dest.CodeUnlinked && guest != dest.guestID() {
+		return empty, errors.New("请在此账号浏览器中授权 Code，以保留独立登录资料")
+	}
 	if guest == "default" {
 		if err := s.archiveDefaultIfAvailable(ctx, list, reading, now, true); err != nil {
 			return empty, err
@@ -89,8 +105,14 @@ func (s *Server) archiveCodeReading(ctx context.Context, list *claudeAccountList
 	} else {
 		for i := range list.Accounts {
 			owner := &list.Accounts[i]
-			if owner.Source != "managed" || owner.guestID() != guest || owner == dest {
+			if owner.Source != "managed" || owner.guestID() != guest {
 				continue
+			}
+			if owner == dest {
+				continue
+			}
+			if owner.BrowserProfile && (owner.Email != "" || dest != nil) {
+				return empty, errAccountBrowserIdentity
 			}
 			if owner.Email == "" && dest == nil {
 				dest = owner
@@ -151,7 +173,7 @@ func (list *claudeAccountList) observeDefault(reading claudeGuestSnapshot, now t
 		a := list.bySubject(subject)
 		if a == nil {
 			list.Accounts = append(list.Accounts, claudeAccount{ID: randomToken()[:24], Label: reading.email(), Source: "default"})
-		} else if a.CodeUnlinked {
+		} else if a.CodeUnlinked && !a.BrowserProfile {
 			a.Source, a.ProfileID, a.CodeUnlinked = "default", "", false
 		}
 	}
@@ -166,6 +188,16 @@ func (list *claudeAccountList) observeDefault(reading claudeGuestSnapshot, now t
 	return nil
 }
 
+func (a claudeAccount) subject() string {
+	return (claudeGuestSnapshot{LoggedIn: true, Email: a.Email, Organization: a.Organization}).subject()
+}
+
+// signedInByDefault reports whether a verified reading of the environment's
+// default directory belongs to this account's subscription.
+func (a claudeAccount) signedInByDefault(defaultSubject string) bool {
+	return defaultSubject != "" && a.subject() == defaultSubject
+}
+
 // Preserve a file-backed default login in its own directory when first seen.
 // Platform keychains still belong to the official client; those identities keep
 // using the default slot, with a fresh subject check at terminal admission.
@@ -173,7 +205,7 @@ func (s *Server) archiveDefaultIfAvailable(ctx context.Context, list *claudeAcco
 	subject := reading.subject()
 	dismissed := subject != "" && slices.Contains(list.DismissedDefaults, subject)
 	previous := list.bySubject(subject)
-	archive := subject != "" && !dismissed && (previous == nil || previous.CodeUnlinked || retry && previous.Source == "default")
+	archive := subject != "" && !dismissed && (previous == nil || previous.CodeUnlinked && !previous.BrowserProfile || retry && previous.Source == "default")
 	if err := list.observeDefault(reading, now); err != nil {
 		return err
 	}
@@ -193,5 +225,5 @@ func (s *Server) archiveDefaultIfAvailable(ctx context.Context, list *claudeAcco
 }
 
 func (s *Server) archiveGuestLogin(ctx context.Context, source, target, subject string) (claudeGuestSnapshot, error) {
-	return s.readClaudeReportForSubject(ctx, source, subject, "exec /usr/local/bin/cage-claude-account archive-login "+target+" "+source+" "+subject)
+	return s.readClaudeReportForSubject(ctx, source, subject, "exec /usr/local/libexec/claude-account archive-login "+target+" "+source+" "+subject)
 }

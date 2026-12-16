@@ -14,7 +14,22 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
+
+// writeRecord writes a log file the way the store keeps its own: private to
+// the user. Windows grants inherited access to a plain os.WriteFile, which
+// the store rightly refuses to read.
+func writeRecord(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := host.ProtectFile(path); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func readEvents(t *testing.T, s *Store) []Event {
 	t.Helper()
@@ -256,18 +271,20 @@ func TestConcurrentProcessesShareOneLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var output [3]bytes.Buffer
 	var workers []*exec.Cmd
-	for i := 0; i < 3; i++ {
+	for i := range output {
 		cmd := exec.Command(exe, "-test.run=^TestConcurrentProcessesShareOneLog$")
 		cmd.Env = append(os.Environ(), flag+"="+profile)
+		cmd.Stdout, cmd.Stderr = &output[i], &output[i]
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
 		workers = append(workers, cmd)
 	}
-	for _, cmd := range workers {
+	for i, cmd := range workers {
 		if err := cmd.Wait(); err != nil {
-			t.Fatal(err)
+			t.Errorf("log writer %d: %v\n%s", i, err, output[i].Bytes())
 		}
 	}
 	if events := readEvents(t, New(profile)); len(events) != 60 {
@@ -306,9 +323,7 @@ func TestRotatedBirthCacheFollowsFileChanges(t *testing.T) {
 	line := func(at time.Time) []byte {
 		return []byte(fmt.Sprintf("{\"time\":%q,\"level\":\"info\",\"source\":\"t\",\"message\":\"m\",\"pid\":1}\n", at.Format(time.RFC3339Nano)))
 	}
-	if err := os.WriteFile(rotated, line(now.Add(-time.Hour)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeRecord(t, rotated, line(now.Add(-time.Hour)))
 	if err := s.Record("info", "test", "cached"); err != nil {
 		t.Fatal(err)
 	}
@@ -316,13 +331,48 @@ func TestRotatedBirthCacheFollowsFileChanges(t *testing.T) {
 		t.Fatal("recent rotated log removed")
 	}
 	// A replaced file with an expired first record must not keep its cached age.
-	if err := os.WriteFile(rotated, append(line(now.Add(-15*24*time.Hour)), line(now)...), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeRecord(t, rotated, append(line(now.Add(-15*24*time.Hour)), line(now)...))
 	if err := s.Record("info", "test", "changed"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(rotated); !os.IsNotExist(err) {
 		t.Fatal("expired rotated log retained from a stale cache entry")
+	}
+}
+
+func TestEventsSinceUsesRecordTimestampsAcrossRotation(t *testing.T) {
+	s := New(t.TempDir())
+	s.fileBytes = 1 // Rotate on each subsequent record.
+	start := time.Now().UTC()
+	at := start.Add(-time.Millisecond)
+	s.now = func() time.Time { return at }
+	for _, message := range []string{"before", "at start", "after"} {
+		if err := s.Record("warn", "proxy", message); err != nil {
+			t.Fatal(err)
+		}
+		at = at.Add(time.Millisecond)
+	}
+	files, err := s.files()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Linux can assign the same coarse mtime to all writes in one tick,
+	// even though the individual events have distinct wall-clock times.
+	tick := start.Add(-4 * time.Millisecond)
+	for _, file := range files {
+		if err := os.Chtimes(filepath.Join(s.dir, file.Name()), tick, tick); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := s.EventsSince(start, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, event := range events {
+		got[event.Message] = true
+	}
+	if len(events) != 2 || !got["at start"] || !got["after"] {
+		t.Fatalf("expected events from the boundary onward in rotated and active files, got %+v", events)
 	}
 }

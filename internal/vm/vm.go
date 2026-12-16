@@ -8,7 +8,7 @@ import (
 	"errors"
 	"io"
 
-	"github.com/sylvinus/agent-vm/internal/mounts/spec"
+	"github.com/Lee-xeo/Claude-Cage/internal/mounts/spec"
 )
 
 // ErrNotFound is returned for a VM that does not exist.
@@ -21,6 +21,10 @@ var ErrNameTooLong = errors.New("VM name too long")
 // ErrUnmountable is returned by Edit for a share the backend would read as
 // another path than the one given.
 var ErrUnmountable = errors.New("a share the backend cannot take as written")
+
+// DirectoryProbeFailure identifies an inconclusive guest probe in CLI output
+// consumed by the workbench.
+const DirectoryProbeFailure = "could not verify directory access in VM"
 
 // ErrLimaOverrides is returned while the backend's own config would add to
 // what agent-vm sets for every VM (Lima's _config/default.yaml and
@@ -57,6 +61,9 @@ type Instance struct {
 	// for tools that connect to the VM.
 	SSHConfig    string
 	VMType, Arch string
+	// DiskFormat is the format of the VM's disk ("qcow2", "raw", "asif"),
+	// from Get on a VM not running; empty before the backend made the disk.
+	DiskFormat string
 	// MountType is the backend's name for how the shares reach the guest,
 	// empty for its default.
 	MountType string
@@ -67,6 +74,26 @@ type Instance struct {
 	// that serves it (Lima's hostagent). Nothing reaches it; Stop ends it by
 	// force.
 	Orphaned bool
+}
+
+// DiskFromOtherDriver reports whether the VM's disk was made by another
+// driver than VMType, the one that would start it now. Lima's vz makes raw or
+// ASIF disks and takes no other; its QEMU keeps the qcow2 image the templates
+// download. The driver follows the build of agent-vm (the Intel one on Apple
+// Silicon runs QEMU, the Apple Silicon one vz), and the image's architecture
+// with it, so a disk the other driver made also has the other architecture
+// (#1653). The other drivers, and a VM without a disk yet, report false.
+func (i *Instance) DiskFromOtherDriver() bool {
+	if i.DiskFormat == "" {
+		return false
+	}
+	switch i.VMType {
+	case "vz":
+		return i.DiskFormat != "raw" && i.DiskFormat != "asif"
+	case "qemu":
+		return i.DiskFormat != "qcow2"
+	}
+	return false
 }
 
 // Mount is a host folder shared with the guest.
@@ -93,6 +120,8 @@ type Settings struct {
 
 	// noEphemeralPorts: see ephemeralPorts.
 	noEphemeralPorts bool
+	// noImplicitPortForwards leaves only explicit forwards on a Cage VM.
+	noImplicitPortForwards bool
 }
 
 // ephemeralPorts is the guest kernel's range for the ports a program gets

@@ -8,10 +8,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
 	"github.com/docker/go-units"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/host"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -67,18 +66,26 @@ func (s *Server) resourceStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	running := s.vmRunning()
-	var availableBytes uint64
+	// A running VM already holds its memory and commit; sampling the host
+	// again would count it twice.
+	var sample cage.HostMemory
 	if !running {
-		availableBytes = host.WindowsAvailableMemory()
+		sample = cage.SampleHostMemory()
 	}
-	memory, cpus, err := a.Limits(availableBytes)
+	memory, cpus, err := a.Limits(sample)
 	allocationError := ""
 	if err != nil {
 		allocationError = err.Error()
 		memory, cpus = a.MemoryGiB, a.CPUs
+	} else if a.Automatic && !running {
+		// The form still needs the minimum valid allocation. Show why it
+		// cannot start when even that minimum would consume the host reserve.
+		if short := sample.StartupShortfall(); short != nil {
+			allocationError = short.Error()
+		}
 	}
 	maxMemory, maxCPUs := cage.ResourceLimits()
-	recommendedMemory := cage.AutomaticMemoryGiB(maxMemory, availableBytes)
+	recommendedMemory := cage.AutomaticMemoryGiB(maxMemory, sample)
 	maximum, configuredCPUs, configuredDiskBytes := s.configuredInstanceResources()
 	var observation *cage.ResourceStatus
 	status, err := cage.ReadResourceStatus(s.instanceDir())
@@ -148,7 +155,7 @@ func (s *Server) applyResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if input.Allocation != nil {
-		if _, _, err := input.Allocation.Limits(0); err != nil {
+		if _, _, err := input.Allocation.Limits(cage.HostMemory{}); err != nil {
 			requestError(w, err)
 			return
 		}
@@ -195,7 +202,7 @@ func (s *Server) applyResources(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if _, _, err := allocation.Limits(0); err != nil {
+		if _, _, err := allocation.Limits(cage.HostMemory{}); err != nil {
 			return err
 		}
 		_, _, configuredDiskBytes := s.configuredInstanceResources()

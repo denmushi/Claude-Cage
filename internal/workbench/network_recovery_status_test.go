@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestFailedNetworkRecoveryShowsLatestCheckReason(t *testing.T) {
@@ -17,6 +17,21 @@ func TestFailedNetworkRecoveryShowsLatestCheckReason(t *testing.T) {
 	message := s.currentNetworkErrorLocked()
 	if err == nil || !strings.Contains(message, "浏览器没有收到检测结果") || !strings.Contains(message, "自动重检将在") || strings.Contains(message, "guest observation timed out") {
 		t.Fatalf("latest failure or next retry was hidden: %s error=%v", message, err)
+	}
+}
+
+func TestFreshGrantClearsStaleRecoveryPromise(t *testing.T) {
+	s := testServer(t)
+	closed := cage.GateStatus{RunID: "old-run", Epoch: 3, Configuration: "cfg-old", Mode: cage.GateClosed, Report: &cage.SafetyReport{ID: "r1"}}
+	s.publishGate(closed)
+	s.scheduleNetworkRecovery(closed)
+	if s.recovery.RunID != closed.RunID {
+		t.Fatal("closure did not schedule recovery")
+	}
+	fresh := cage.GateStatus{RunID: "new-run", Epoch: 4, Configuration: "cfg-old", Mode: cage.GateOpen, Report: &cage.SafetyReport{ID: "r2"}}
+	s.publishGate(fresh)
+	if s.recovery.RunID != "" {
+		t.Fatalf("fresh grant kept stale recovery: %+v", s.recovery)
 	}
 }
 

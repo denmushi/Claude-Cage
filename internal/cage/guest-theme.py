@@ -114,9 +114,9 @@ def update_json_dict(
 
 
 def synced_cli_theme(current, variant: str):
-    """The theme to store for variant, or None to leave the file alone."""
-    if current is None:
-        return variant
+    """Sync only explicit light/dark families. Leave defaults to Claude Code
+    since the caller's terminal may have a different background.
+    """
     if not isinstance(current, str):
         return None
     match = CLI_THEME_RE.fullmatch(current)
@@ -285,10 +285,10 @@ def rewrite_xsettings_file(
 
 
 def runtime_dirs() -> list[Path]:
-    override = os.environ.get("CAGE_THEME_RUNTIME_DIRS", "")
+    override = os.environ.get("THEME_RUNTIME_DIRS", "")
     if override.strip():
         return [Path(part) for part in override.split(os.pathsep) if part]
-    dirs = [Path("/run/cage-desktop")]
+    dirs = [Path("/run/desktop-session")]
     run_root = Path("/run")
     if run_root.is_dir():
         dirs.extend(sorted(run_root.glob("desktop-*")))
@@ -461,15 +461,15 @@ def update_claude_cli(home: Path, variant: str) -> None:
         keys["theme"] = target
         return True
 
-    update_json_dict(home / ".claude/settings.json", set_top_theme, create_if_missing=True)
+    update_json_dict(home / ".claude/settings.json", set_top_theme, create_if_missing=False)
     update_json_dict(home / ".claude.json", set_top_theme, create_if_missing=False)
     update_json_dict(
-        home / ".local/share/cage/claude-shared/settings.json",
+        home / ".local/share/workbench/claude-shared/settings.json",
         set_top_theme,
         create_if_missing=False,
     )
 
-    accounts_dir = home / ".local/share/cage/claude-accounts"
+    accounts_dir = home / ".local/share/workbench/claude-accounts"
     if accounts_dir.is_dir() and not accounts_dir.is_symlink():
         for entry in sorted(accounts_dir.iterdir()):
             if (
@@ -483,7 +483,7 @@ def update_claude_cli(home: Path, variant: str) -> None:
                 update_json_dict(
                     cfg_dir / "settings.json",
                     set_top_theme,
-                    create_if_missing=True,
+                    create_if_missing=False,
                 )
                 update_json_dict(
                     cfg_dir / ".claude.json",
@@ -510,7 +510,7 @@ def update_claude_cli(home: Path, variant: str) -> None:
                 update_json_dict(
                     code_dir / "settings.json",
                     set_top_theme,
-                    create_if_missing=True,
+                    create_if_missing=False,
                 )
                 update_json_dict(
                     code_dir / ".claude.json",
@@ -525,7 +525,7 @@ def apply_theme(variant: str, *, home: Path | None = None) -> list[str]:
         raise ValueError(f"unsupported theme variant: {variant!r}")
     root = home or Path.home()
     steps = (
-        ("variant", lambda: atomic_write_text(root / ".config/claude-cage/theme-variant", variant + "\n", mode=0o600)),
+        ("variant", lambda: atomic_write_text(root / ".config/workbench/theme-variant", variant + "\n", mode=0o600)),
         ("editor", lambda: update_code_server(root, variant)),
         ("gtk", lambda: update_gtk_configs(root, variant)),
         ("desktop", lambda: update_desktop_runtimes(variant)),
@@ -546,7 +546,7 @@ def apply_theme(variant: str, *, home: Path | None = None) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 1 or args[0] not in ("light", "dark"):
-        print("usage: cage-apply-theme <light|dark>", file=sys.stderr)
+        print("usage: apply-theme <light|dark>", file=sys.stderr)
         return 2
     return 1 if apply_theme(args[0]) else 0
 

@@ -186,7 +186,7 @@ export function platformMetadata(release, text) {
 
 export async function resolvePlatforms(releases, readChecksums = checksumText) {
   const platforms = {};
-  for (const release of releases) {
+  for await (const release of releases) {
     if (release.draft || !/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(release.tag_name)) continue;
     const version = release.tag_name.slice(1);
     const needed = Object.entries(platformSuffixes).some(([platform, suffix]) => !platforms[platform] && (
@@ -215,6 +215,14 @@ async function publishedReleases() {
     url = response.headers.get('link')?.match(/<([^>]+)>; rel="next"/)?.[1];
   }
   return releases.sort((a, b) => Date.parse(b.published_at || b.created_at) - Date.parse(a.published_at || a.created_at));
+}
+
+async function* taggedReleaseAndOlder(release) {
+  yield release;
+  // Only missing verified platforms require a history lookup.
+  const history = await publishedReleases();
+  const index = history.findIndex(item => item.tag_name === release.tag_name);
+  if (index >= 0) yield* history.slice(index + 1);
 }
 
 async function checksumText(release) {
@@ -258,11 +266,7 @@ async function main() {
   let releases;
   if (values.tag) {
     release = await (await request(`${apiURL}/tags/${encodeURIComponent(values.tag)}`)).json();
-    // Keep explicit-tag artifact verification independent of release discovery.
-    // Website builds still retain older packages for missing platforms.
-    releases = values['archive-directory'] ? [release] : await publishedReleases();
-    const index = releases.findIndex(item => item.tag_name === release.tag_name);
-    releases = index < 0 ? [release] : [release, ...releases.slice(index + 1)];
+    releases = values['archive-directory'] ? [release] : taggedReleaseAndOlder(release);
   } else {
     releases = await publishedReleases();
     release = releases.find(item => {

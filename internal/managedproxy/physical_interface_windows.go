@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"runtime"
 	"time"
 	"unsafe"
@@ -123,12 +124,15 @@ func hasPreferredWindowsIPv4(first *windows.IpAdapterUnicastAddress) bool {
 }
 
 func selectWindowsPhysicalInterface(adapters map[uint32]windowsPhysicalAdapter, routes []windows.MibIpForwardRow2) string {
-	var bestName string
-	var bestMetric uint64
-	var bestIndex uint32
+	// windowsUplinkAdapters kept only what counts as physical on this machine
+	// and carries IPv4.
+	candidates := map[uint32]*uplink{}
+	for index, adapter := range adapters {
+		candidates[index] = &uplink{Name: adapter.name, Physical: true, IPv4: true, Order: index}
+	}
 	for _, route := range routes {
-		adapter, ok := adapters[route.InterfaceIndex]
-		if !ok || route.DestinationPrefix.Prefix.Family != windows.AF_INET || route.DestinationPrefix.PrefixLength != 0 ||
+		c := candidates[route.InterfaceIndex]
+		if c == nil || route.DestinationPrefix.Prefix.Family != windows.AF_INET || route.DestinationPrefix.PrefixLength != 0 ||
 			route.NextHop.Family != windows.AF_INET || route.Loopback != 0 {
 			continue
 		}
@@ -136,10 +140,28 @@ func selectWindowsPhysicalInterface(adapters map[uint32]windowsPhysicalAdapter, 
 		if nextHop.Addr == [4]byte{} {
 			continue
 		}
-		metric := uint64(route.Metric) + uint64(adapter.metric)
-		if bestName == "" || metric < bestMetric || (metric == bestMetric && route.InterfaceIndex < bestIndex) {
-			bestName, bestMetric, bestIndex = adapter.name, metric, route.InterfaceIndex
+		metric := uint64(route.Metric) + uint64(adapters[route.InterfaceIndex].metric)
+		if !c.Routed || metric < c.Metric {
+			c.Routed, c.Metric = true, metric
 		}
 	}
-	return bestName
+	name, _ := bestUplink(candidates)
+	return name
+}
+
+// Manual selection is limited to hardware. The automatic Hyper-V fallback
+// remains subject to its original MAC and default-route checks.
+func physicalNames(ctx context.Context, ifaces []net.Interface) (map[string]bool, error) {
+	names := make(map[string]bool)
+	for _, iface := range ifaces {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		row := windows.MibIfRow2{InterfaceIndex: uint32(iface.Index)}
+		if windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, &row) == nil &&
+			row.InterfaceAndOperStatusFlags&windowsHardwareInterface != 0 {
+			names[iface.Name] = true
+		}
+	}
+	return names, nil
 }

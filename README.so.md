@@ -72,7 +72,7 @@ Claude Cage wuxuu terminalka, biraawsarka, tafatiraha, Claude Desktop-ka rasmiga
 U dir codsigan wakiilkaaga AI (codex, dsh, workbuddy - malaha maaha Claude Code 😁):
 
 ```markdown
-Soo qaado koodhkii ugu dambeeyay ee https://github.com/Lee-xeo/Claude-Cage, dhis, xirmo ka samee oo rakib. Cage ku soo geli habaynta node-ka aan ku dhoofiyay [jidka faylka]. Haddii aan isticmaalo silsilad proxy, marka hore habee node-ka dhexdhexaadka ah, ka dibna kan bixitaanka. Hubi in IP-ga guud ee bixitaanku yahay [IP-ga la filayo]. La soco hawsha oo dhan, si toos ah u sax dhibaatooyinka, haddii loo baahdana issue u gudbi mashruuca si loo wanaajiyo iswaafajinta.
+Ku rakib oo habee Cage adigoo raacaya https://claude-cage.com/agent.md. Marka hore ka raadi Cage CLI horay loo rakibay goobta caadiga ah ee madalkan, socodsii `agent capabilities`, kana hubi protocol iyo operations JSON-ka la soo celiyay. Haddii aanu jirin CLI la isticmaali karo, ku rakib ama ku cusboonaysii xirmo rasmi ah oo Release ah (adigoo hubinaya SHA256SUMS), kadibna mar kale hubi. Ka hor intaadan ka dhisin koodhka isha, ogolaanshahayga weydii. Cage ku soo geli habaynta node-ka aan ku dhoofiyay [jidka faylka]. Haddii aan isticmaalo silsilad proxy, marka hore habee node-ka dhexdhexaadka ah, ka dibna kan bixitaanka. Hubi in IP-ga guud ee bixitaanku yahay [IP-ga la filayo]. Ilaali xisaabaadka, mashaariicda iyo xogta mashiinka farsamada ee hadda jira. I weydii ka hor tallaabo kasta oo u baahan ogolaansho nidaam, ama ka hor intaadan issue u gudbin mashruuca; haddii dhibaato timaado, ii sheeg sababta iyo xalka la soo jeediyay.
 ```
 
 Cinwaanka maxalliga ah ee Clash/Mihomo ama sing-box ku qaabilo xiriirrada, sida `127.0.0.1:7890`, looma adeegsan karo node-ka sare. [U soo wareeji silsiladda proxy-ga](docs/guide/network.md#把原客户端的代理链迁到-cage)
@@ -81,7 +81,7 @@ Waxa kaliya ee aad u baahan tahay waa barta ugu dambeysa ee wakiil shabakad la i
 
 ## Soo deji oo rakib
 
-Cage wuxuu taageeraa macOS, Windows iyo Linux: Apple Silicon iyo Intel Mac oo leh macOS 14+, Windows 10 22H2 / 11 x64 iyo Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Windows ARM64 iyo Linux ARM64 weli lama taageero. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
+Cage wuxuu taageeraa macOS, Windows iyo Linux: Apple Silicon iyo Intel Mac oo leh macOS 14+, Windows 10 22H2 / 11 x64 iyo Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Ubuntu 24.04 ARM64, waxaad xirmada desktop-ka ka dhisi kartaa koodhka isha adigoo raacaya hagaha Linux. Windows ARM64 weli lama taageero. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
 
 1. Soo dejiso abka: [macOS / Windows / Linux](https://claude-cage.com/so/#download).
 2. macOS: Fur xirmada rakibaadda oo jiid **Cage** galay **Codsiyada**; ka dibna ka bilow Applications. Windows: [Hagaha rakibidda](docs/windows.md#安装并开始工作) · Linux: [Hagaha rakibidda](docs/linux.md#安装并开始工作).
@@ -133,9 +133,9 @@ Si aad u hesho tusmada buuxda, eeg [Tusmada dhokumentiyada](docs/README.md).
 
 Mashruucu si xawli ah ayuu u socdaa. Ku biir kooxda bulshada si aad ula wadaagto jawaab celinta; ilaaliyayaasha bulshada waa la soo dhawaynayaa.
 
-| QQ group · 782087179 | WeChat |
+| QQ group · 273237690 | WeChat |
 | :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
 
 [Telegram](https://t.me/claude_cage)
 

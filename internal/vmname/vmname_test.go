@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/bashref"
-	"github.com/sylvinus/agent-vm/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/bashref"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 )
 
 var dirs = []string{

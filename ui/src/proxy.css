@@ -880,6 +880,12 @@ button.proxy-delay-btn:disabled {
 .proxy-loading {
   padding: 20px 0;
 }
+/* The proxy block above them is much taller once loaded. Shown during the
+   load, the sections after it would flash at the top and then jump down.
+   A load error (role="alert") keeps them visible. */
+.settings-fields:has(> .proxy-loading[role="status"]) > :not(.proxy-loading) {
+  display: none;
+}
 .external-proxy {
   border-top: 1px solid var(--line);
   padding-top: 18px;
@@ -2170,4 +2176,8 @@ button.proxy-hop-chevron-btn {
 
 :root[data-preset="high-contrast"] .proxy-hop-box {
   background: var(--paper);
+}
+/* The host-download option follows the sources list it applies to. */
+.proxy-host-refresh {
+  margin-top: 10px;
 }

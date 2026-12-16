@@ -3,8 +3,8 @@ package workbench
 import (
 	"net/http"
 
-	"github.com/sylvinus/agent-vm/internal/appupdate"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 func (s *Server) appAbout(w http.ResponseWriter, r *http.Request) {

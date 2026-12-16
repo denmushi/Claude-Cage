@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/workbench"
+	"github.com/Lee-xeo/Claude-Cage/internal/workbench"
 )
 
 func TestRunFollowsCallerDirectoryUnlessWorkdirGiven(t *testing.T) {

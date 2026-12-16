@@ -10,15 +10,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/paths"
-	"github.com/sylvinus/agent-vm/internal/state"
-	"github.com/sylvinus/agent-vm/internal/vm"
-	"github.com/sylvinus/agent-vm/internal/vm/vmtest"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/state"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm/vmtest"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 // guest answers like a VM: the probe by its shares (lost when the test says
@@ -35,12 +36,14 @@ func (g *guest) shell(name string, o vm.ShellOpts) int {
 		b, _ := io.ReadAll(o.Stdin)
 		g.payloads = append(g.payloads, string(b))
 		fmt.Fprintln(o.Stdout, "env-ok")
-		if o.Args[6] != "" && !g.lost {
+		if o.Args[7] != "" && !g.lost {
 			fmt.Fprintln(o.Stdout, "share-ok")
 		}
 		v := g.fake.VMs[name]
 		if g.lost || v == nil || len(v.Mounts) == 0 && !strings.Contains(name, "scratch") || len(v.Mounts) > 0 && !v.Mounts[0].Writable {
-			return 1
+			fmt.Fprintln(o.Stdout, "probe-not-writable")
+		} else {
+			fmt.Fprintln(o.Stdout, "probe-writable")
 		}
 		return 0
 	}
@@ -627,17 +630,176 @@ func TestStartPreservesHostGitConfig(t *testing.T) {
 	}
 }
 
-func TestStartRepairsLostShare(t *testing.T) {
+func TestStartLeavesRunningVMWhenShareIsLost(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		answers []string
+	}{
+		{name: "no terminal"},
+		{name: "declined", answers: []string{"n\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			se := newStartEnv(t)
+			se.base()
+			if code := se.run("run", "true"); code != 0 {
+				t.Fatalf("initial start: %d %s", code, se.out())
+			}
+			se.g.lost = true
+			se.g.ran = nil
+			name := vmname.Name(se.proj)
+			ask := se
+			if tc.answers != nil {
+				ask = &startEnv{testEnv: newTestEnv(t, se.fake, tc.answers...), g: se.g, home: se.home, proj: se.proj}
+				ask.state = se.state
+			}
+			code := ask.run("run", "true")
+			if code == 0 || se.fake.VMs[name].Status != vm.Running || len(se.g.ran) != 0 {
+				t.Fatalf("lost share ran or stopped the VM: %d %s\n%s", code, ask.out(), se.fake.CallLog())
+			}
+			for _, op := range []string{"stop ", "edit ", "start ", "delete "} {
+				if strings.Contains("\n"+se.fake.CallLog(), "\n"+op) {
+					t.Fatalf("lost share changed the running VM: %s\n%s", ask.out(), se.fake.CallLog())
+				}
+			}
+			if !strings.Contains(ask.out(), "the project share is not mounted") || !strings.Contains(ask.out(), "still running") || !strings.Contains(ask.out(), "--repair") {
+				t.Fatalf("missing mount error: %s", ask.out())
+			}
+			if strings.Contains(ask.out(), "repairing...") {
+				t.Fatalf("refused repair still said it was repairing: %s", ask.out())
+			}
+		})
+	}
+}
+
+func TestEnvironmentStartRepairsLostShare(t *testing.T) {
 	se := newStartEnv(t)
 	se.base()
-	se.run("run", "true")
+	if code := se.run("run", "true"); code != 0 {
+		t.Fatalf("initial start: %d %s", code, se.out())
+	}
+	se.g.lost = true
+	se.g.ran = nil
+	args, err := StartArgs(nil)
+	if err != nil || !slices.Equal(args, []string{"--repair", "run", "true"}) {
+		t.Fatalf("vm-start args: %q %v", args, err)
+	}
+	name := vmname.Name(se.proj)
+	code := se.run(args...)
+	if code != 1 || !strings.Contains(se.out(), "did not mount") {
+		t.Fatalf("environment start did not try to remount: %d %s", code, se.out())
+	}
+	if strings.Count(se.fake.CallLog(), "\nstop "+name+"\n") != 1 || se.fake.VMs[name].Status != vm.Running {
+		t.Fatalf("expected one restart: %s\n%s", se.out(), se.fake.CallLog())
+	}
+}
+
+func TestCageRunNamesUnmountedShareWithoutRestarting(t *testing.T) {
+	se := newStartEnv(t)
+	se.base()
+	if code := se.run("run", "true"); code != 0 {
+		t.Fatalf("initial start: %d %s", code, se.out())
+	}
+	configPath := filepath.Join(se.home, "cage-config.json")
+	data, err := json.Marshal(cage.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(configPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CAGE_CONFIG", configPath)
+	se.g.lost = true
+	se.g.ran = nil
+	name := vmname.Name(se.proj)
+	code := se.run("run", "true")
+	if code == 0 || se.fake.VMs[name].Status != vm.Running || len(se.g.ran) != 0 {
+		t.Fatalf("cage run restarted or continued: %d %s\n%s", code, se.out(), se.fake.CallLog())
+	}
+	if strings.Contains("\n"+se.fake.CallLog(), "\nstop ") {
+		t.Fatalf("cage run stopped the VM: %s", se.fake.CallLog())
+	}
+	for _, part := range []string{"基础共享已脱挂", "仍在运行", "不会自动重启", "cage run --repair", "share.unmounted"} {
+		if !strings.Contains(se.out(), part) {
+			t.Fatalf("missing %q: %s", part, se.out())
+		}
+	}
+	if strings.Contains(se.out(), "Pass --repair") {
+		t.Fatalf("cage mode used the English hint: %s", se.out())
+	}
+}
+
+func TestStartRepairsLostShareWhenAsked(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		answers []string
+		args    []string
+	}{
+		{name: "confirmed", answers: []string{"y\n"}, args: []string{"run", "true"}},
+		{name: "repair flag", args: []string{"--repair", "run", "true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			se := newStartEnv(t)
+			se.base()
+			if code := se.run("run", "true"); code != 0 {
+				t.Fatalf("initial start: %d %s", code, se.out())
+			}
+			se.g.lost = true
+			se.g.ran = nil
+			name := vmname.Name(se.proj)
+			ask := se
+			if tc.answers != nil {
+				ask = &startEnv{testEnv: newTestEnv(t, se.fake, tc.answers...), g: se.g, home: se.home, proj: se.proj}
+				ask.state = se.state
+			}
+			code := ask.run(tc.args...)
+			if code != 1 || !strings.Contains(ask.out(), "the project share is not mounted") || !strings.Contains(ask.out(), "did not mount") {
+				t.Fatalf("lost, stays lost: %d %s", code, ask.out())
+			}
+			if strings.Count(se.fake.CallLog(), "\nstop "+name+"\n") != 1 || se.fake.VMs[name].Status != vm.Running {
+				t.Fatalf("expected one restart: %s\n%s", ask.out(), se.fake.CallLog())
+			}
+		})
+	}
+}
+
+func TestStartRepairsLostShareOnVMItJustStarted(t *testing.T) {
+	se := newStartEnv(t)
+	se.base()
+	if code := se.run("run", "true"); code != 0 {
+		t.Fatalf("initial start: %d %s", code, se.out())
+	}
+	name := vmname.Name(se.proj)
+	se.fake.VMs[name].Status = vm.Stopped
 	se.g.lost = true
 	code := se.run("run", "true")
-	if code != 1 || !strings.Contains(se.out(), "the project share is not mounted") || !strings.Contains(se.out(), "did not mount") {
-		t.Errorf("lost, stays lost: %d %s", code, se.out())
+	if code != 1 || !strings.Contains(se.out(), "repairing...") || !strings.Contains(se.out(), "did not mount") {
+		t.Fatalf("a VM this command started should still be repaired: %d %s", code, se.out())
 	}
-	if !strings.Contains(se.fake.CallLog(), "stop "+vmname.Name(se.proj)) {
-		t.Errorf("not restarted: %s", se.fake.CallLog())
+	if !strings.Contains(se.fake.CallLog(), "\nstop "+name+"\n") {
+		t.Fatalf("not restarted: %s", se.fake.CallLog())
+	}
+}
+
+func TestStartRepairFlagRemountsAndRuns(t *testing.T) {
+	se := newStartEnv(t)
+	se.base()
+	if code := se.run("run", "true"); code != 0 {
+		t.Fatalf("initial start: %d %s", code, se.out())
+	}
+	se.g.lost = true
+	se.g.ran = nil
+	name := vmname.Name(se.proj)
+	se.fake.ShellFunc = func(instance string, o vm.ShellOpts) int {
+		if len(o.Args) > 2 && o.Args[2] == probeScript && strings.Contains(se.fake.CallLog(), "\nstart "+name+"\n") {
+			se.g.lost = false
+		}
+		return se.g.shell(instance, o)
+	}
+	if code := se.run("--repair", "run", "true"); code != 0 || len(se.g.ran) == 0 {
+		t.Fatalf("command did not run after repair: %d %s", code, se.out())
+	}
+	if strings.Count(se.fake.CallLog(), "\nstop "+name+"\n") != 1 || se.fake.VMs[name].Status != vm.Running {
+		t.Fatalf("expected one restart: %s", se.fake.CallLog())
 	}
 }
 
@@ -796,5 +958,41 @@ func TestIsDirNoYAMLOtherStatError(t *testing.T) {
 	}
 	if isDirNoYAML(d) {
 		t.Error("an unreadable directory must not count as partial")
+	}
+}
+
+// VM selection and the guest command directory are independent of the real
+// host cwd observed by a terminal multiplexer during the command.
+func TestRunUsesVMDirectoryWithoutMovingCaller(t *testing.T) {
+	se := newStartEnv(t)
+	se.base()
+	caller := filepath.Join(se.home, "caller")
+	if err := os.Mkdir(caller, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(caller)
+	se.vmDir = se.proj
+	name := se.instanceName(se.proj)
+	se.fake.VMs[name] = &vm.Instance{Name: name, Status: vm.Running, MountType: "reverse-sshfs", Mounts: []vm.Mount{{Location: se.proj, MountPoint: paths.Guest(se.proj), Writable: true}}}
+	if err := se.state.Write(state.BuiltByOf+name, []byte("fixture")); err != nil {
+		t.Fatal(err)
+	}
+	const guestDir = "/workspace/subdir"
+	ran := false
+	se.fake.ShellFunc = func(name string, o vm.ShellOpts) int {
+		if len(o.Args) > 0 && o.Args[len(o.Args)-1] == "pwd" {
+			ran = true
+			cwd, err := os.Getwd()
+			if err != nil || !paths.Equal(paths.Host(cwd), paths.Host(caller)) {
+				t.Errorf("host cwd = %q, %v; want %q", cwd, err, caller)
+			}
+			if name != se.instanceName(se.proj) || o.Workdir != guestDir {
+				t.Errorf("VM = %q, guest cwd = %q; want %q, %q", name, o.Workdir, se.instanceName(se.proj), guestDir)
+			}
+		}
+		return se.g.shell(name, o)
+	}
+	if code := se.run("run", "--workdir", guestDir, "pwd"); code != 0 || !ran {
+		t.Fatalf("run: %d, reached guest: %t, %s", code, ran, se.out())
 	}
 }

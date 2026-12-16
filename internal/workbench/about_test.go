@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/appupdate"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 func TestAboutUsesLocalBuildAndAuthenticatedUpdateEgress(t *testing.T) {

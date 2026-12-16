@@ -10,13 +10,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
 func browserClientForTest(t *testing.T, s *Server, transport http.RoundTripper) *browserClient {
@@ -164,6 +165,32 @@ func TestBrowserSubscriptionCancellationKeepsClientUsable(t *testing.T) {
 	}
 }
 
+func TestBrowserClientLogsControllerAuthSeparately(t *testing.T) {
+	profile := t.TempDir()
+	previous := diagnostics.Default()
+	diagnostics.SetDefault(diagnostics.New(profile))
+	t.Cleanup(func() { diagnostics.SetDefault(previous) })
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "token rejected", http.StatusUnauthorized)
+	}))
+	defer guest.Close()
+	client := localBrowserClient(t, context.Background(), guest)
+	if _, err := client.request(context.Background(), "token", http.MethodGet, "/health?name=private-file.mov&token=secret-value", nil); err == nil {
+		t.Fatal("expected the controller to reject the token")
+	}
+	log, err := os.ReadFile(filepath.Join(profile, "logs", "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(log)
+	if !strings.Contains(text, "operation=/health stage=controller_auth http=401") {
+		t.Fatalf("controller auth was not named: %s", text)
+	}
+	if strings.Contains(text, "stage=ssh_handshake") || strings.Contains(text, "secret-value") || strings.Contains(text, "token rejected") || strings.Contains(text, "private-file.mov") {
+		t.Fatalf("controller auth was recorded as an SSH handshake or leaked the response: %s", text)
+	}
+}
+
 func TestBrowserClientLogsAllowlistedReasonOnly(t *testing.T) {
 	profile := t.TempDir()
 	previous := diagnostics.Default()
@@ -199,6 +226,10 @@ func TestBrowserClientLogsAllowlistedReasonOnly(t *testing.T) {
 	if _, err := client.request(context.Background(), "token", http.MethodPost, "/audit", []byte(`{}`)); err == nil {
 		t.Fatal("expected audit error for unknown reason")
 	}
+	guest.Close()
+	if _, err := client.request(t.Context(), "token", http.MethodGet, "/health?request=private-query-value", nil); err == nil {
+		t.Fatal("expected transport error after guest shutdown")
+	}
 
 	log, err := os.ReadFile(filepath.Join(profile, "logs", "events.jsonl"))
 	if err != nil {
@@ -208,7 +239,76 @@ func TestBrowserClientLogsAllowlistedReasonOnly(t *testing.T) {
 	if !strings.Contains(text, "operation=/audit http=400 reason=Failed to open new tab - no browser is open") {
 		t.Fatalf("missing allowlisted diagnostic reason: %s", text)
 	}
-	if strings.Contains(text, "private.example") || strings.Contains(text, "secret-token") {
-		t.Fatalf("unrecognized guest error leaked into diagnostics log: %s", text)
+	if !strings.Contains(text, "operation=/health transport=") {
+		t.Fatalf("missing transport diagnostic: %s", text)
+	}
+	if strings.Contains(text, "private.example") || strings.Contains(text, "secret-token") || strings.Contains(text, "private-query-value") {
+		t.Fatalf("guest error or request detail leaked into diagnostics log: %s", text)
+	}
+}
+
+func TestBrowserClientLogsAuditStageWithoutGuestText(t *testing.T) {
+	profile := t.TempDir()
+	previous := diagnostics.Default()
+	diagnostics.SetDefault(diagnostics.New(profile))
+	t.Cleanup(func() { diagnostics.SetDefault(previous) })
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"stage": "attach_target",
+			"code":  "cdp_timeout",
+			"error": "Browser command timed out: Target.attachToTarget /home/cage/secret-token",
+		})
+	}))
+	defer guest.Close()
+	client := localBrowserClient(t, context.Background(), guest)
+	_, err := client.request(context.Background(), "token", http.MethodPost, "/audit", []byte(`{}`))
+	var class classifiedBrowserError
+	if err == nil || !errors.As(err, &class) || class.stage != "attach_target" || class.code != "cdp_timeout" || !strings.Contains(err.Error(), "浏览器控制暂时无响应") {
+		t.Fatalf("audit failure was not classified: %v", err)
+	}
+	log, readErr := os.ReadFile(filepath.Join(profile, "logs", "events.jsonl"))
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	text := string(log)
+	if !strings.Contains(text, "operation=/audit http=500 stage=attach_target code=cdp_timeout") {
+		t.Fatalf("missing redacted audit stage: %s", text)
+	}
+	if strings.Contains(text, "secret-token") || strings.Contains(text, "/home/cage") || strings.Contains(text, "Target.attachToTarget") {
+		t.Fatalf("guest exception leaked into diagnostics log: %s", text)
+	}
+}
+
+func TestBrowserAuditStartupKeepsGuestStageAndControlCode(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("cross-language browser controller check needs Node.js")
+	}
+	data, err := exec.Command(node, "--input-type=module", "-e", `
+import {classifyAuditFailure} from "../cage/browser-audit.mjs";
+const {status, ...body} = classifyAuditFailure(new Error("Browser is starting"));
+console.log(JSON.stringify({status, body}));`).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Status int
+		Body   json.RawMessage
+	}
+	if err := json.Unmarshal(data, &result); err != nil || result.Status != http.StatusServiceUnavailable {
+		t.Fatalf("bad guest startup classification %s: %v", data, err)
+	}
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(result.Status)
+		_, _ = w.Write(result.Body)
+	}))
+	defer guest.Close()
+	client := localBrowserClient(t, t.Context(), guest)
+	_, err = client.request(t.Context(), "token", http.MethodPost, "/audit", nil)
+	detail := browserObservationFailureDetail(t.TempDir(), err)
+	if !strings.Contains(detail, "failure_stage=readiness failure_code=not_ready") || browserControlCode(err) != "browser.control.starting" {
+		t.Fatalf("lost startup context: %s: %v", detail, err)
 	}
 }

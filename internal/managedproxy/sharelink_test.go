@@ -91,6 +91,8 @@ func TestShareLinkRejectsAmbiguousEntries(t *testing.T) {
 		{"vless-kcp", "vless://u@h.example.com:443?type=kcp#K", "传输方式暂不支持"},
 		{"vless-encryption", "vless://u@h.example.com:443?encryption=mlkem768x25519plus#E", "encryption"},
 		{"vless-reality-no-key", "vless://u@h.example.com:443?security=reality#R", "公钥"},
+		{"vless-reality-invalid-exchange", "vless://u@h.example.com:443?security=reality&pbk=key&support-x25519mlkem768=maybe#R", "support-x25519mlkem768"},
+		{"vless-reality-duplicate-exchange", "vless://u@h.example.com:443?security=reality&pbk=key&support-x25519mlkem768=0&support-x25519mlkem768=1#R", "support-x25519mlkem768"},
 		{"trojan-http-header", "trojan://p@h.example.com:443?type=tcp&headerType=http#H", "伪装头"},
 		{"vmess-not-json", "vmess://not-base64!!", "v2rayN"},
 		{"vmess-quic", vmessLink(t, map[string]any{"add": "h.example.com", "port": 443, "id": "u", "net": "quic"}), "传输方式暂不支持"},
@@ -270,6 +272,13 @@ func TestShareLinkShadowrocketForms(t *testing.T) {
 		{"vmess-ws-tls", srLink("vmess", base64.StdEncoding, "chacha20-poly1305:"+srUUID+"@192.0.2.10:443", "remarks=VW&obfs=websocket&obfsParam=cdn.example.com&path=%2Fv&tls=1&peer=cdn.example.com&alterId=0"), map[string]any{
 			"name": "VW", "type": "vmess", "server": "192.0.2.10", "port": 443, "uuid": srUUID, "alterId": 0, "cipher": "chacha20-poly1305", "tls": true, "servername": "cdn.example.com",
 			"network": "ws", "ws-opts": map[string]any{"path": "/v", "headers": map[string]any{"Host": "cdn.example.com"}}}},
+		// The synthetic REALITY link from #1273.
+		{"vless-reality-issue-1273", "vless://YXV0bzowMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDBAZXhhbXBsZS5jb206NDQz?remarks=repro&tls=1&peer=example.com&udp=1&pbk=CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef", map[string]any{
+			"name": "repro", "type": "vless", "server": "example.com", "port": 443, "uuid": "00000000-0000-4000-8000-000000000000", "tls": true, "servername": "example.com",
+			"reality-opts": map[string]any{"public-key": "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "short-id": "0123456789abcdef"}}},
+		{"vless-reality-vision", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=RV&tls=1&peer=www.example.org&pbk=PUBKEY&sid=6ba85179&xtls=2&fp=safari"), map[string]any{
+			"name": "RV", "type": "vless", "server": "192.0.2.10", "port": 443, "uuid": srUUID, "tls": true, "servername": "www.example.org",
+			"client-fingerprint": "safari", "flow": "xtls-rprx-vision", "reality-opts": map[string]any{"public-key": "PUBKEY", "short-id": "6ba85179"}}},
 		{"vless-fragment-only", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "") + "#a@b", map[string]any{
 			"name": "a@b", "type": "vless", "server": "192.0.2.10", "port": 443, "uuid": srUUID}},
 		{"vmess-no-query-ipv6", srLink("vmess", base64.RawStdEncoding, "none:"+srUUID+"@[2001:db8::1]:8443", ""), map[string]any{
@@ -287,7 +296,13 @@ func TestShareLinkShadowrocketForms(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, link, reason string }{
 		{"vless-unknown-param", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&obfs=grpc&tls=1&keepalive=1"), "参数"},
-		{"vless-xtls", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&tls=1&xtls=2"), "参数"},
+		{"vless-xtls-direct", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&tls=1&xtls=1"), "参数"},
+		{"vless-xtls-true", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&tls=1&xtls=true"), "参数"},
+		{"vless-xtls-without-tls", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&xtls=2"), "参数"},
+		{"vless-reality-without-tls", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&pbk=PUBKEY"), "参数"},
+		{"vless-reality-without-key", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&tls=1&sid=6ba85179"), "公钥"},
+		{"vmess-xtls-vision", srLink("vmess", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&tls=1&xtls=2"), "参数"},
+		{"vmess-reality", srLink("vmess", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&tls=1&pbk=PUBKEY"), "参数"},
 		{"vless-duplicate-param", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&path=a&path=b"), "参数"},
 		{"vless-bad-bool", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&tls=maybe"), "参数"},
 		{"vless-http-obfs", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=X&obfs=http"), "传输方式暂不支持"},
@@ -333,5 +348,20 @@ func TestShareLinkShadowrocketImport(t *testing.T) {
 	report, _ := json.Marshal(skipped)
 	if !strings.Contains(string(report), "Skipped") || strings.Contains(string(report), srUUID) || strings.Contains(string(report), "192.0.2.10") {
 		t.Fatalf("skip report = %s", report)
+	}
+}
+
+func TestShadowrocketFingerprintAlias(t *testing.T) {
+	for _, scheme := range []string{"vless", "vmess"} {
+		link := srLink(scheme, base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=SR&tls=1&fingerprint=safari")
+		for _, extra := range []string{"", "&fp=safari", "&fp="} {
+			nodes, err := Parse([]byte(link+extra), "snapshot")
+			if err != nil || len(nodes) != 1 || nodes[0].Config["client-fingerprint"] != "safari" {
+				t.Errorf("%s %s: %v %v", scheme, extra, nodes, err)
+			}
+		}
+		if nodes, err := Parse([]byte(link+"&fp=chrome"), "snapshot"); err == nil || len(nodes) > 0 || !strings.Contains(err.Error(), "fp/fingerprint") {
+			t.Errorf("%s: expected rejection with conflicting parameter names, got %v", scheme, err)
+		}
 	}
 }

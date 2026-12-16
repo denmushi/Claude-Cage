@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/sylvinus/agent-vm/internal/desktop"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
 )
 
 func TestHostApprovalsNeverAlwaysEnforcesPerCallConfirmation(t *testing.T) {
@@ -79,7 +79,7 @@ func TestWorkspaceControlBridgeSecurityAndEndToEndMCP(t *testing.T) {
 			ProjectFileCache: true,
 		},
 	}
-	s.ensureDefaultPlugins()
+	s.bundledPlugins().ensure()
 
 	bridge, err := s.startWorkspaceControlBridge()
 	if err != nil {

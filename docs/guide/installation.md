@@ -15,7 +15,7 @@ keywords: 下载 安装 环境 macOS Windows Linux Debian Apple Silicon WHPX KVM
 | Windows | Windows 10 22H2 / 11、x64。运行 `.exe` 安装器，启用“Windows 虚拟机监控程序平台”，并在系统要求时重启。未签名预览包会明确标注。 |
 | Linux | Debian 12 / Ubuntu 22.04 / 24.04、x86_64。需要 KVM 与当前用户的访问权限。执行 `sudo apt install ./Cage-<版本>-linux-amd64.deb` 补齐应用依赖，再从应用菜单打开。 |
 
-Windows ARM64 和 Linux ARM64 暂不支持。平台依赖详情见 [Windows 指南](https://github.com/Lee-xeo/Claude-Cage/blob/main/docs/windows.md)与 [Linux 指南](https://github.com/Lee-xeo/Claude-Cage/blob/main/docs/linux.md)。
+Ubuntu 24.04 ARM64 可按 Linux 指南在本机从源码构建并安装 `.deb`，本机环境需要 KVM。Windows ARM64 暂不支持。平台依赖详情见 [Windows 指南](https://github.com/Lee-xeo/Claude-Cage/blob/main/docs/windows.md)与 [Linux 指南](https://github.com/Lee-xeo/Claude-Cage/blob/main/docs/linux.md)。
 
 这里选择的是运行 Cage 的电脑平台。三个平台上的环境都是 Debian 13，无需另外选择系统，见[Debian 环境](guest-systems.md)。
 

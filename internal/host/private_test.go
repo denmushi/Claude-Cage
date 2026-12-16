@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/durable"
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 )
 
 func TestPrivateStorageProtectsNewAndReplacedRecords(t *testing.T) {

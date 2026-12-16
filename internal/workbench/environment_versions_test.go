@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -126,7 +126,7 @@ func TestGuestConnectionSnapshotDetectsInterruptedStart(t *testing.T) {
 	for _, state := range []string{"current", "missing", "outdated", "interrupted", "interrupted-during-read"} {
 		t.Run(state, func(t *testing.T) {
 			dir := filepath.ToSlash(t.TempDir())
-			if err := os.MkdirAll(filepath.Join(dir, ".config", "claude-cage"), 0700); err != nil {
+			if err := os.MkdirAll(filepath.Join(dir, ".config", "workbench"), 0700); err != nil {
 				t.Fatal(err)
 			}
 			manifest := cage.RequiredGuestManifest()
@@ -135,8 +135,8 @@ func TestGuestConnectionSnapshotDetectsInterruptedStart(t *testing.T) {
 			}
 			encoded, _ := json.Marshal(manifest)
 			files := map[string][]byte{
-				"browser-control.json":                 []byte(`{"token":"fixture"}`),
-				".config/claude-cage/browser-password": []byte("password"),
+				"browser-control.json":               []byte(`{"token":"fixture"}`),
+				".config/workbench/browser-password": []byte("password"),
 			}
 			if state != "missing" {
 				files["components.json"] = encoded
@@ -158,7 +158,7 @@ func TestGuestConnectionSnapshotDetectsInterruptedStart(t *testing.T) {
  return "$status"
 }
 `
-			cmd := exec.Command("bash", "-c", prelude+strings.ReplaceAll(guestConnectionSnapshot, "/etc/claude-cage", dir))
+			cmd := exec.Command("bash", "-c", prelude+strings.NewReplacer("/etc/workbench", dir, "/etc/claude-cage", filepath.Join(dir, "legacy-etc")).Replace(guestConnectionSnapshot))
 			cmd.Env = append(os.Environ(), "HOME="+dir, "MANIFEST_DIR="+dir, "STATE="+state)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
@@ -193,6 +193,65 @@ func grantedToolUpdateServer(t *testing.T) (*Server, *cage.EgressGate) {
 	s.setJobForTest(Job{ID: "tools", Kind: "environment-tools", Running: true})
 	s.publishGate(gate.Status())
 	return s, gate
+}
+
+func TestGuestConnectionRecoversAfterLegacyUpdateWasInterrupted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the guest update script runs on Linux")
+	}
+	root := t.TempDir()
+	current, legacy := filepath.Join(root, "workbench"), filepath.Join(root, "claude-cage")
+	legacyUser := filepath.Join(root, ".config", "claude-cage")
+	for _, dir := range []string{legacy, legacyUser} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := cage.RequiredGuestManifest()
+	manifest.Revision = "previous"
+	old, _ := json.Marshal(manifest)
+	pending := filepath.Join(legacy, "components.updating")
+	for path, data := range map[string][]byte{
+		filepath.Join(legacy, "components.json"):      old,
+		filepath.Join(legacy, "browser-control.json"): []byte(`{"token":"guest-fixture"}`),
+		filepath.Join(legacyUser, "browser-password"): []byte("fixture\n"),
+		pending: nil,
+	} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(script string) []byte {
+		t.Helper()
+		paths := strings.NewReplacer("/etc/workbench", current, "/etc/claude-cage", legacy)
+		cmd := exec.Command("bash", "-c", "sudo() { \"$@\"; }\n"+paths.Replace(script))
+		cmd.Env = append(os.Environ(), "HOME="+root)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("guest script: %v\n%s", err, out)
+		}
+		return out
+	}
+	if _, _, err := parseGuestConnection(run(guestConnectionSnapshot)); !errors.Is(err, errGuestRecoveryRequired) {
+		t.Fatalf("legacy marker did not require recovery: %v", err)
+	}
+	start := cage.DefaultConfig().StartScript()
+	const begin = "CAGE_COMPONENT_UPDATE\n(\n"
+	const end = "\n)\nsudo python3 - <<'CAGE_COMPONENT_MANIFEST'"
+	bodyStart, bodyEnd := strings.Index(start, begin), strings.LastIndex(start, end)
+	if bodyStart < 0 || bodyEnd < bodyStart+len(begin) {
+		t.Fatal("guest start did not contain the component update")
+	}
+	// Run the real manifest lifecycle without replacing system services.
+	run(start[:bodyStart+len(begin)] + ":" + start[bodyEnd:])
+	if _, err := os.Stat(pending); !os.IsNotExist(err) {
+		t.Fatal("successful upgrade retained the legacy marker", err)
+	}
+	for range 2 {
+		if _, got, err := parseGuestConnection(run(guestConnectionSnapshot)); err != nil || got == nil || !got.Current() {
+			t.Fatalf("startup after successful recovery: manifest=%v, err=%v", got, err)
+		}
+	}
 }
 
 func grantTestGate(t *testing.T, gate *cage.EgressGate) {

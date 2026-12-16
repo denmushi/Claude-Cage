@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shlex
 import stat
@@ -15,8 +16,13 @@ import uuid
 import threading
 
 _KEYS = ("CAGE_CLI_STATE_ROOT", "CAGE_CLI_ACCOUNT_ROOT", "CAGE_CLI_SHARED_ROOT",
-         "CAGE_CLI_ACCOUNT_HELPER", "CAGE_CLI_BINARY", "CAGE_CLAUDE_SUBJECT", "CAGE_REMOTE_APP_CONTAINER",
-         "CAGE_LOGIN_OWNER", "CAGE_ACCOUNT_BROWSER")
+         "CAGE_CLI_ACCOUNT_HELPER", "CAGE_CLI_BINARY", "ACCOUNT_SUBJECT", "CAGE_REMOTE_APP_CONTAINER",
+         "LOGIN_OWNER", "ACCOUNT_BROWSER")
+
+# Variables the workbench sets for its own helpers. They describe the
+# controller, not the program being started, and are never passed on.
+CONTROLLER_VARIABLES = frozenset((*_KEYS, "ACCOUNT_PROFILE_ID", "LOGIN_ID", "LOGIN_CONNECTION",
+                                  "WORKBENCH_TERMINAL", "TERMINAL_COMMAND"))
 
 _context = {**os.environ, **globals().get("_controller_context", {})}
 _remote_windows = os.name == "nt" and _context.get("CAGE_REMOTE_APP_CONTAINER") == "1"
@@ -25,10 +31,76 @@ _remote_windows = os.name == "nt" and _context.get("CAGE_REMOTE_APP_CONTAINER") 
 PRIVATE_MODE = 0o777 if _remote_windows else 0o700
 
 
+def recovered_transcript(home, path, *, hardlink_folder=None):
+    """Resolve only a relocation link for the same account and transcript."""
+    if os.name != "posix":
+        return None
+    try:
+        share = (home / ".local/share").resolve(strict=True)
+        workbench = (share / "workbench").resolve(strict=True)
+        relative = (path.parent.resolve(strict=True) / path.name).relative_to(workbench)
+        parts = relative.parts
+        if (len(parts) not in (6, 8) or parts[0] != "claude-accounts" or not re.fullmatch(r"[0-9a-f]{24}", parts[1])
+                or parts[2:4] != ("config", "projects") or path.suffix != ".jsonl"
+                or (len(parts) == 8 and parts[-2] != "subagents")):
+            return None
+        target = path.readlink() if hardlink_folder is None else hardlink_folder / "cage" / relative
+        archived = target.relative_to(share).parts
+        if not archived or archived[1:] != ("cage", *parts):
+            return None
+        if not re.fullmatch(r"workbench\.recovered-[a-zA-Z0-9_-]{1,64}", archived[0]):
+            return None
+        folder = (share / archived[0]).lstat()
+        if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid() or folder.st_mode & 0o077:
+            return None
+        info = target.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_uid == folder.st_uid and target.resolve(strict=True) == target:
+            if hardlink_folder is None or os.path.samestat(info, path.lstat()):
+                return target
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+# The environment's URL opener. Only it records which terminal started an
+# official sign-in, so only it is wrapped by a launcher.
+OPENER = "/usr/local/bin/xdg-open"
+
+
 class RuntimePathConflict(ValueError):
     def __init__(self, alias, target):
         super().__init__("Runtime path is already in use")
         self.alias, self.target = alias, target
+
+
+class LauncherNotExecutable(ValueError):
+    """The browser launcher was written where the system refuses to run it."""
+    def __init__(self):
+        super().__init__("Runtime launcher cannot be executed")
+
+
+# cage_install_tool claude holds this lock while it installs or updates Claude
+# Code. The kernel drops it when that step exits, is killed or the guest restarts.
+CLAUDE_INSTALL_LOCK = ".cache/workbench/claude-install"
+
+
+def claude_installing():
+    if os.name == "nt":
+        return False
+    import fcntl
+    try:
+        lock = os.open(Path.home() / CLAUDE_INSTALL_LOCK, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(lock)
 
 
 def login_marker(config):
@@ -104,9 +176,14 @@ def changed_prompt_login(state):
     return bool(state.get("login_identity")) and state["login_identity"] != expected
 
 
-def root():
+def root(*, executable=False):
     owner = hashlib.sha256(str(Path.home()).encode()).hexdigest()[:16]
     temporary = Path.home() / "Temp" if _remote_windows else Path(tempfile.gettempdir())
+    if executable and os.name != "nt" and os.statvfs(temporary).f_flag & getattr(os, "ST_NOEXEC", 0):
+        # Containers mount /tmp noexec by default; a launcher there cannot be
+        # run as BROWSER, so keep executables in the user's own cache (#1652).
+        temporary = Path.home() / ".cache/workbench"
+        temporary.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = temporary / ("runtime-" + owner)
     directory.mkdir(mode=PRIVATE_MODE, exist_ok=True)
     info = directory.lstat()
@@ -115,12 +192,12 @@ def root():
     return directory
 
 
-def path(value):
+def path(value, *, always=False):
     """Alias an existing owned integration path without moving its contents."""
     target = Path(value)
     if _remote_windows:
         return str(target)
-    if "cage" not in str(target).lower():
+    if not always and "cage" not in str(target).lower():
         return str(target)
     if not target.exists():
         return str(Path(path(target.parent)) / target.name) if target.parent != target else str(target)
@@ -159,12 +236,12 @@ def launcher(script, *, executable=False, arguments=(), login_config=None):
             ("os.execv(" + repr(target) + ", [" + repr(target) + ", *" + repr(list(arguments)) + ", *sys.argv[1:]])\n" if executable else
              "sys.argv[0]=" + repr(target) + "\nrunpy.run_path(" + repr(target) +
              ",run_name='__main__',init_globals={'_controller_context':" + repr(internal) + "})\n"))
-    connection = os.environ.get("CAGE_LOGIN_CONNECTION", "")
+    connection = os.environ.get("LOGIN_CONNECTION", "")
     if executable and login_config and connection and os.name != "nt":
         invoke = ("runpy.run_path(" + repr(str(Path(__file__).resolve())) + ")['record_login_open']("
                   + repr(str(login_config)) + "," + repr(connection) + ",sys.argv[1:])\n")
         body = body.replace("os.execv(", invoke + "os.execv(", 1)
-    destination = root() / (hashlib.sha256(body.encode()).hexdigest() + ".py")
+    destination = root(executable=executable) / (hashlib.sha256(body.encode()).hexdigest() + ".py")
     if not destination.exists():
         with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
             stream.write(body.encode())
@@ -173,6 +250,8 @@ def launcher(script, *, executable=False, arguments=(), login_config=None):
         os.replace(temporary, destination)
     elif destination.is_symlink() or destination.read_text() != body:
         raise ValueError("Runtime launcher is already in use")
+    if executable and not os.access(destination, os.X_OK):
+        raise LauncherNotExecutable()
     return str(destination)
 
 
@@ -186,17 +265,18 @@ def command_text(script, args=()):
 
 
 def environment(values):
-    clean = {key: value for key, value in values.items() if not key.upper().startswith("CAGE_")}
+    clean = {key: value for key, value in values.items()
+             if key.upper() not in CONTROLLER_VARIABLES and not key.upper().startswith(("CAGE_", "CLAUDE_CAGE_"))}
     if "PATH" in clean:
         clean["PATH"] = os.pathsep.join(path(entry) if entry else entry for entry in clean["PATH"].split(os.pathsep))
     for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH", "XDG_RUNTIME_DIR", "XAUTHORITY"):
         if clean.get(key):
             clean[key] = path(clean[key])
     browser = clean.get("BROWSER", "")
-    connection = values.get("CAGE_LOGIN_CONNECTION")
+    connection = values.get("LOGIN_CONNECTION")
     if connection and not browser and os.name != "nt":
-        browser = "/usr/local/libexec/cage-cli/bin/cage-open" if sys.platform == "darwin" else "/usr/local/bin/cage-open"
-    if browser and (connection or "cage" in browser.lower()) and Path(browser).is_file():
+        browser = OPENER
+    if browser and (connection or browser == OPENER) and Path(browser).is_file():
         clean["BROWSER"] = launcher(browser, executable=True, login_config=clean.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     for key, prefix in (("PULSE_SERVER", "unix:"), ("IBUS_ADDRESS", "unix:path=")):
         value = clean.get(key, "")

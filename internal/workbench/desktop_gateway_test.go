@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 )
 
 type gatewayLocalFixture struct {

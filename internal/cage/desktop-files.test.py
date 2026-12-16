@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 from pathlib import Path
 import shutil
 import socket
@@ -36,6 +37,15 @@ class FileBrokerTests(unittest.TestCase):
         self.assertEqual(Path(paths[0]).read_bytes(), bytes(range(256)) * 32768)
         self.assertEqual(Path(paths[1]).read_bytes(), b'')
         self.assertEqual(self.broker.snapshot()['uploads'], [])
+
+    def test_late_cancel_keeps_files_already_delivered_to_a_chooser(self):
+        key = self.broker.start('chooser')['id']
+        self.broker.receive(key, 'sample.txt', [b'content'])
+        self.broker.finish(key)
+        # A stale dialog or lost finish response can send a late cancellation.
+        self.assertEqual(self.broker.cancel(key), {'ok': True})
+        self.assertEqual(len(self.delivered), 1)
+        self.assertEqual(Path(self.delivered[0][1][0]).read_bytes(), b'content')
 
     def test_single_selection_invalid_names_and_cancel_midstream(self):
         key = self.broker.start('chooser', multiple=False)['id']
@@ -122,6 +132,23 @@ class FileBrokerTests(unittest.TestCase):
             with self.assertRaises((ValueError, OSError)):
                 self.broker.open_path(path)
 
+    def test_claim_open_forwards_download_metadata(self):
+        document = Path(self.temp.name) / '汇报.pptx'
+        document.write_bytes(b'ppt')
+        class StubDownloads:
+            def resolve_open(self, path):
+                return {'path': '/shared/Downloads/汇报.pptx', 'download_id': '11111111-1111-1111-1111-111111111111', 'directory': True}
+        broker = files.Broker(Path(self.temp.name) / 'with-dl', downloads=StubDownloads())
+        key = broker.open_path(str(document), 'reveal')['id']
+        claimed = broker.claim_open(key)
+        self.assertEqual(claimed, {
+            'id': key,
+            'path': '/shared/Downloads/汇报.pptx',
+            'action': 'reveal',
+            'download_id': '11111111-1111-1111-1111-111111111111',
+            'directory': True,
+        })
+
     def test_portal_failure_timeout_and_close_release_requests(self):
         chooser = self.broker.start('chooser')['id']
         self.broker.complete_open(chooser)
@@ -151,9 +178,9 @@ class DesktopFileDBusTests(unittest.TestCase):
             document.write_bytes(b'generated document')
             theme_file = root / 'theme-variant'
             theme_file.write_text('dark\n', encoding='utf-8')
-            old_theme_env = os.environ.get('CAGE_THEME_VARIANT_FILE')
-            os.environ['CAGE_THEME_VARIANT_FILE'] = str(theme_file)
-            self.addCleanup(lambda: os.environ.__setitem__('CAGE_THEME_VARIANT_FILE', old_theme_env) if old_theme_env is not None else os.environ.pop('CAGE_THEME_VARIANT_FILE', None))
+            old_theme_env = os.environ.get('THEME_VARIANT_FILE')
+            os.environ['THEME_VARIANT_FILE'] = str(theme_file)
+            self.addCleanup(lambda: os.environ.__setitem__('THEME_VARIANT_FILE', old_theme_env) if old_theme_env is not None else os.environ.pop('THEME_VARIANT_FILE', None))
             broker = files.Broker(root / 'uploads')
             portal = files.Portal(broker)
             broker.deliver = portal.deliver
@@ -234,8 +261,14 @@ class DesktopFileDBusTests(unittest.TestCase):
             old_runtime = os.environ.get('XDG_RUNTIME_DIR')
             os.environ['XDG_RUNTIME_DIR'] = str(root)
             try:
+                guest_open = root / 'guest-open.sh'
+                local_files = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).with_name('desktop-files.py').resolve()))}"
+                guest_open.write_text(
+                    Path(__file__).with_name('guest-open.sh').read_text(encoding='utf-8').replace('/usr/local/libexec/desktop-files', local_files),
+                    encoding='utf-8',
+                )
                 for argument, want in ((document.as_uri(), str(document)), ('.', str(root))):
-                    subprocess.run(['sh', str(Path(__file__).with_name('guest-open.sh').resolve()), argument],
+                    subprocess.run(['sh', str(guest_open), argument],
                                    cwd=root, check=True, timeout=10)
                     key = broker.snapshot()['opens'][0]['id']
                     self.assertEqual(broker.claim_open(key)['path'], want)
@@ -282,7 +315,7 @@ class DesktopFileDBusTests(unittest.TestCase):
             os.environ['XDG_RUNTIME_DIR'] = str(root)
             self.assertEqual(files.open_socket_path(), str(sock_path))
             os.environ['XDG_RUNTIME_DIR'] = str(root / 'empty')
-            self.assertEqual(files.open_socket_path(), '/run/cage-desktop/files.sock')
+            self.assertEqual(files.open_socket_path(), '/run/desktop-session/files.sock')
         finally:
             srv.close()
             if old_runtime is None:

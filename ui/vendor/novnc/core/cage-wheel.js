@@ -29,6 +29,19 @@ export function cageWheelNotched(event) {
     return Math.abs(steps) >= 120 && steps % 120 === 0;
 }
 
+// Convert accumulated wheel delta into discrete VNC button steps without
+// discarding fast-spin velocity or page-scroll distance.
+export function cageStepWheelCount(accumulated, stepSize, maxSteps = 8) {
+    if (!(stepSize > 0) || Math.abs(accumulated) < stepSize) {
+        return { steps: 0, direction: 0, remainder: accumulated };
+    }
+    const direction = Math.sign(accumulated);
+    const rawSteps = Math.trunc(Math.abs(accumulated) / stepSize);
+    const steps = Math.min(maxSteps, rawSteps);
+    const remainder = rawSteps > maxSteps ? 0 : accumulated - direction * steps * stepSize;
+    return { steps, direction, remainder };
+}
+
 // A trackpad reports many small distances, and each message is a round trip
 // to the guest. The first goes out at once; later ones are added up and sent
 // once per frame. Distance beyond the limit of one message stays for the next.

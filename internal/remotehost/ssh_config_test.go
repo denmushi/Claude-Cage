@@ -21,6 +21,7 @@ func TestSSHConfigAliasesDefaultsAndLocalAgent(t *testing.T) {
   User "remote user"
   Port = 2222
   IdentityFile "C:\Users\person\.ssh\DO_NOT_COPY"
+  UseKeychain yes
   IdentityAgent " ` + socket + ` "
 Host DEV
   Port 9999
@@ -33,6 +34,7 @@ Host ipv6
   HostName ::1
 Host *
   User default
+  UseKeychain no
 `
 	p, err := parseSSHConfig(strings.NewReader(config), "local")
 	if err != nil || len(p.Hosts) != 3 || len(p.Skipped) != 0 {

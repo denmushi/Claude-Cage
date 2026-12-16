@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestExitProbeTimeoutKeepsLiveTunnelUntilManualPause(t *testing.T) {
@@ -78,11 +78,15 @@ func TestExitProbeTimeoutKeepsLiveTunnelUntilManualPause(t *testing.T) {
 		}
 	}
 	echo("before timeout")
-	s.monitorSafetyWithProbe(func(context.Context, cage.Config) (string, error) { return "", context.DeadlineExceeded })
+	s.monitorSafetyWithProbe(func(context.Context, cage.Config) (string, error) { return "", cage.ErrExitProbeTimeout })
 	if after := gate.Status(); after.Mode != cage.GateOpen || !after.Until.Equal(before.Until) || after.Epoch != before.Epoch {
 		t.Fatalf("sampling timeout changed permission: before=%+v after=%+v", before, after)
 	}
 	echo("after timeout")
+	if err = s.finishLocationProbe(t.Context(), &before, cfg, Location{}, cage.ErrExitProbeTimeout); err != nil {
+		t.Fatal(err)
+	}
+	echo("after settings timeout")
 	if !strings.Contains(s.currentNetworkErrorLocked(), "超时") {
 		t.Fatal("sampling timeout was not visible")
 	}

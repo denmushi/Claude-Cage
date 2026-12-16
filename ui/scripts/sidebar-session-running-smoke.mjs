@@ -62,6 +62,11 @@ for (const platform of ["darwin", "windows", "linux"]) {
     await owned.getByRole("img",{name:"会话正在运行",exact:true}).waitFor();
     await desktopIcon.hover();
     await page.getByRole("tooltip",{name:/Claude Desktop 占用中/}).waitFor();
+    // The archive action used to appear under the pointer instead of the hint.
+    const archive = desktopRow.getByRole("button",{name:"归档",exact:true});
+    await archive.click({trial:true});
+    const actionBox = await archive.boundingBox(), ownerBox = await desktopIcon.boundingBox();
+    assert.ok(actionBox.x + actionBox.width <= ownerBox.x, "archive covers the session ownership indicator");
     await page.mouse.move(1200,10);
     await desktopIcon.focus();
     await page.getByRole("tooltip",{name:/Claude Desktop 占用中/}).waitFor();

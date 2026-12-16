@@ -31,7 +31,7 @@ func subscriptionNodeDNS(data []byte) ([]string, error) {
 	var input struct {
 		DNS yaml.Node `yaml:"dns"`
 	}
-	if yaml.Unmarshal(data, &input) != nil || input.DNS.Kind != yaml.MappingNode {
+	if UnmarshalClashConfig(data, &input) != nil || input.DNS.Kind != yaml.MappingNode {
 		return nil, nil // Share-link lists have no DNS configuration.
 	}
 	var dns struct {
@@ -156,20 +156,21 @@ func (s Store) sourceDNSPolicies(blocked map[string]string) (map[string][]string
 			if blocked[node.ID] != "" {
 				continue
 			}
-			host, _ := node.Config["server"].(string)
-			host = strings.ToLower(strings.TrimSuffix(host, "."))
-			if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
-				continue
-			}
-			if previous, ok := owners[host]; ok && !sameServers(previous, servers) {
-				return nil, errors.New("多个来源对同一节点域名指定了不同 DNS，无法隔离解析；请统一这些来源的节点 DNS 或移除冲突来源，原配置已保留")
-			}
-			owners[host] = servers
-			if custom {
-				if !exactDNSHost(host) {
-					return nil, errors.New("使用订阅节点 DNS 时，节点服务器必须是具体域名或 IP，不能包含通配符或匹配规则")
+			for _, host := range nodeServers(node.Config) {
+				host = strings.ToLower(strings.TrimSuffix(host, "."))
+				if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+					continue
 				}
-				policies[host] = servers
+				if previous, ok := owners[host]; ok && !sameServers(previous, servers) {
+					return nil, errors.New("多个来源对同一节点域名指定了不同 DNS，无法隔离解析；请统一这些来源的节点 DNS 或移除冲突来源，原配置已保留")
+				}
+				owners[host] = servers
+				if custom {
+					if !exactDNSHost(host) {
+						return nil, errors.New("使用订阅节点 DNS 时，节点服务器必须是具体域名或 IP，不能包含通配符或匹配规则")
+					}
+					policies[host] = servers
+				}
 			}
 		}
 	}

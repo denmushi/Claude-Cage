@@ -3,6 +3,7 @@ package managedproxy
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -103,9 +104,19 @@ func (s Store) findSource(id string) (Source, bool) {
 	return Source{}, false
 }
 
+func (s Store) importedRelay(id string) *RelayGroup {
+	if strings.HasPrefix(id, "relay-") {
+		for _, src := range s.Sources {
+			if relay := src.Relays[id]; relay != nil {
+				return relay
+			}
+		}
+	}
+	return nil
+}
+
 // ResolveRoute returns the validated structured hop list from entry to exit.
-// Legacy single-node, imported dialer-proxy chains, and fixed Store.Chain routes
-// are normalized into fixed ResolvedHop entries.
+// Imported dialers and explicit routes share the same entry-to-exit order.
 func (s Store) ResolveRoute() ([]ResolvedHop, error) {
 	return s.resolveRoute(s.BlockedNodes(), 1)
 }
@@ -118,7 +129,11 @@ func (s Store) resolveRoute(blocked map[string]string, minRelayNodes int) ([]Res
 		}
 		out := make([]ResolvedHop, len(ids))
 		for i, id := range ids {
-			out[i] = ResolvedHop{NodeID: id}
+			if relay := s.importedRelay(id); relay != nil {
+				out[i] = ResolvedHop{GroupName: id, Relay: relay, Candidates: relay.NodeIDs, CandidateCount: len(relay.NodeIDs)}
+			} else {
+				out[i] = ResolvedHop{NodeID: id}
+			}
 		}
 		return out, nil
 	}
@@ -134,15 +149,19 @@ func (s Store) resolveRoute(blocked map[string]string, minRelayNodes int) ([]Res
 	}
 	fixedNodes := map[string]bool{}
 	fixedList := make([]string, 0, len(s.RouteHops))
-	for _, hop := range s.RouteHops {
+	for i, hop := range s.RouteHops {
 		hasNode := hop.NodeID != ""
 		hasRelay := hop.Relay != nil
 		if hasNode == hasRelay {
 			return nil, errors.New("代理链配置无效，请重新配置代理")
 		}
 		if hasNode {
-			if _, ok := s.Find(hop.NodeID); !ok {
+			n, ok := s.Find(hop.NodeID)
+			if !ok {
 				return nil, errors.New("代理链中的节点已被移除，请重新选择；原配置已保留")
+			}
+			if i == 0 && n.NeedsRelay() {
+				return nil, ErrRelayRequired
 			}
 			if fixedNodes[hop.NodeID] {
 				return nil, errors.New("代理链不能重复使用同一个节点")
@@ -183,7 +202,7 @@ func (s Store) resolveRoute(blocked map[string]string, minRelayNodes int) ([]Res
 				return nil, errors.New("自动切换中转组引用的来源已被移除，请重新选择；原配置已保留")
 			}
 			for _, n := range src.Nodes {
-				if blocked[n.ID] != "" || fixedNodes[n.ID] {
+				if blocked[n.ID] != "" || fixedNodes[n.ID] || (i == 0 && n.NeedsRelay()) {
 					continue
 				}
 				if relayClaimed[n.ID] {
@@ -216,8 +235,12 @@ func (s Store) resolveRoute(blocked map[string]string, minRelayNodes int) ([]Res
 					return nil, errors.New("自动切换中转组不能包含重复节点")
 				}
 				seen[id] = true
-				if _, ok := s.Find(id); !ok {
+				n, ok := s.Find(id)
+				if !ok {
 					return nil, errors.New("自动切换中转组中的节点已被移除，请重新选择；原配置已保留")
+				}
+				if i == 0 && n.NeedsRelay() {
+					return nil, ErrRelayRequired
 				}
 				if _, err := s.checkRouteNodes([]string{id}, blocked); err != nil {
 					return nil, err
@@ -330,20 +353,24 @@ func (s Store) UsesSource(sourceID string) bool {
 			}
 		}
 	}
-	return false
+	return nodeIDs[s.Selected] && s.HasRelayGroups()
 }
 
 // HasRelayGroups reports whether the saved route uses any auto-switching relay group.
 func (s Store) HasRelayGroups() bool {
-	for _, hop := range s.RouteHops {
-		if hop.Relay != nil {
-			return true
+	if len(s.RouteHops) != 0 || len(s.Chain) != 0 {
+		return slices.ContainsFunc(s.RouteHops, func(h RouteHop) bool { return h.Relay != nil })
+	}
+	for _, src := range s.Sources {
+		if len(src.Relays) > 0 {
+			ids, _ := s.routeLegacy(nil)
+			return len(ids) > 0 && s.importedRelay(ids[0]) != nil
 		}
 	}
 	return false
 }
 
-func (s Store) relayProxyGroups(hops []ResolvedHop) []any {
+func (s Store) relayProxyGroups(hops []ResolvedHop, blocked map[string]string, accountTarget func(string) string) []any {
 	groups := make([]any, 0, len(hops))
 	groups = append(groups, map[string]any{
 		"name":    Group,
@@ -351,24 +378,37 @@ func (s Store) relayProxyGroups(hops []ResolvedHop) []any {
 		"proxies": []string{s.Selected},
 	})
 	for _, hop := range hops {
-		if hop.Relay == nil {
-			continue
+		if hop.Relay != nil && s.importedRelay(hop.GroupName) == nil {
+			groups = append(groups, relayProxyGroup(hop.GroupName, hop.Relay.Strategy, hop.Candidates, false))
 		}
-		pg := map[string]any{
-			"name":     hop.GroupName,
-			"type":     hop.Relay.Strategy,
-			"proxies":  append([]string(nil), hop.Candidates...),
-			"url":      relayProbeURL,
-			"interval": relayProbeIntervalSec,
-			"timeout":  relayProbeTimeoutMs,
-			"lazy":     false,
+	}
+	// Imported groups use their candidates' original account routes even if
+	// the environment explicitly reassigns one of those nodes to another hop.
+	for _, src := range s.Sources {
+		for _, id := range slices.Sorted(maps.Keys(src.Relays)) {
+			if blocked[id] != "" {
+				continue
+			}
+			relay := src.Relays[id]
+			members := make([]string, len(relay.NodeIDs))
+			for i, member := range relay.NodeIDs {
+				members[i] = accountTarget(member)
+			}
+			groups = append(groups, relayProxyGroup(id, relay.Strategy, members, hops[0].GroupName != id))
 		}
-		if hop.Relay.Strategy == RelayStrategyURLTest {
-			pg["tolerance"] = relayURLTestTolerance
-		}
-		groups = append(groups, pg)
 	}
 	return groups
+}
+
+func relayProxyGroup(name, strategy string, members []string, lazy bool) map[string]any {
+	group := map[string]any{
+		"name": name, "type": strategy, "proxies": members,
+		"url": relayProbeURL, "interval": relayProbeIntervalSec, "timeout": relayProbeTimeoutMs, "lazy": lazy,
+	}
+	if strategy == RelayStrategyURLTest {
+		group["tolerance"] = relayURLTestTolerance
+	}
+	return group
 }
 
 func hopDialers(hops []ResolvedHop, explicit bool) map[string]string {
@@ -427,7 +467,7 @@ func (s *Store) refreshRouteHopsForSource(sourceIndex int, updated Source) ([]Ro
 					break
 				}
 			}
-			return nil, 0, fmt.Errorf("订阅更新移除或跳过了当前出口或中转节点 %q：%s；原配置已保留，请先应用其他节点再更新", old.Name, reason)
+			return nil, 0, &RouteRemovedError{fmt.Sprintf("订阅更新移除或跳过了当前出口或中转节点 %q：%s；原配置已保留，请先应用其他节点再更新", old.Name, reason)}
 		}
 	}
 	nextHops := cloneRouteHops(s.RouteHops)
@@ -446,7 +486,7 @@ func (s *Store) refreshRouteHopsForSource(sourceIndex int, updated Source) ([]Ro
 			kept = append(kept, id)
 		}
 		if len(kept) == 0 {
-			return nil, 0, errors.New("订阅更新移除了当前自动切换中转组中的全部可用节点；原配置已保留，请先调整代理链再更新")
+			return nil, 0, &RouteRemovedError{"订阅更新移除了当前自动切换中转组中的全部可用节点；原配置已保留，请先调整代理链再更新"}
 		}
 		relay.NodeIDs = kept
 	}
@@ -458,7 +498,7 @@ func (s *Store) refreshRouteHopsForSource(sourceIndex int, updated Source) ([]Ro
 		if errors.Is(err, ErrLocalProxyNode) {
 			return nil, 0, err
 		}
-		return nil, 0, errors.New("订阅更新后当前自动切换中转组无可用节点；原配置已保留，请先调整代理链再更新")
+		return nil, 0, &RouteRemovedError{"订阅更新后当前自动切换中转组无可用节点；原配置已保留，请先调整代理链再更新"}
 	}
 	return nextHops, pruned, nil
 }

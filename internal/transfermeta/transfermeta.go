@@ -204,7 +204,7 @@ func detectFormat(name string, head []byte) format {
 	if bytes.HasPrefix(head, []byte("fLaC")) {
 		return formatFLAC
 	}
-	if id3v2Header(head) {
+	if id3v2Header(head) || mpeg1Layer3FrameSize(head) != 0 {
 		return formatMP3
 	}
 	if len(head) >= 8 {

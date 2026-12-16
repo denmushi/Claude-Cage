@@ -18,6 +18,11 @@ type unixTerminal struct {
 	waitErr error
 }
 
+// macOS and Linux do not select a console host. This function opens a POSIX
+// PTY, and the master forwards mouse-tracking sequences and SGR wheel reports
+// unchanged. Only Windows inserts ConPTY, and only its inbox conhost before
+// build 20348 drops those sequences. These platforms have no second console
+// host to choose, so they do not ship runtime/conpty.
 func startTerminal(cmd *exec.Cmd, cols, rows uint16) (terminalPTY, error) {
 	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
 	if err != nil {

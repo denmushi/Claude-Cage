@@ -220,10 +220,22 @@ func TestClaudeProjectAffinityYieldsToAvailabilityAndLoad(t *testing.T) {
 
 func TestClaudeDraftCancellationRespectsAdmissionsAndBoundIdentities(t *testing.T) {
 	s := testServer(t)
-	draft := strings.Repeat("a", 24)
-	list := claudeAccountList{Accounts: []claudeAccount{{ID: draft, Label: "新账号", Status: "pending", Enabled: true}}}
+	draft, guest := strings.Repeat("a", 24), strings.Repeat("b", 24)
+	list := claudeAccountList{Accounts: []claudeAccount{{ID: draft, ProfileID: guest, Label: "新账号", Status: "pending", Enabled: true}}}
 	if err := s.saveClaudeAccounts(list); err != nil {
 		t.Fatal(err)
+	}
+	var discarded []string
+	s.claudeAccounts.discardProfile = func(_ context.Context, id string) error {
+		for _, lock := range []*sync.Mutex{&s.op, &s.claudeAccounts.mu} {
+			if !lock.TryLock() {
+				t.Error("the guest call ran while cancellation still held its locks")
+				continue
+			}
+			lock.Unlock()
+		}
+		discarded = append(discarded, id)
+		return errors.New("guest unavailable")
 	}
 	cancel := func(want int) {
 		t.Helper()
@@ -246,6 +258,9 @@ func TestClaudeDraftCancellationRespectsAdmissionsAndBoundIdentities(t *testing.
 	s.claudeAccounts.finish(draft, poll, nil)
 	cancel(200)
 	cancel(200)
+	if len(discarded) != 1 || discarded[0] != guest {
+		t.Fatal("cancelled draft did not discard its login directory once", discarded)
+	}
 	if id, err := s.selectClaudeAccount("", false, ""); err != nil || id.ID != "" {
 		t.Fatalf("cancelling the last draft did not restore existing behavior: %q %v", id, err)
 	}
@@ -256,7 +271,7 @@ func TestClaudeDraftCancellationRespectsAdmissionsAndBoundIdentities(t *testing.
 	}
 	cancel(409)
 	kept, _ := s.loadClaudeAccounts()
-	if kept.find(draft) == nil {
+	if kept.find(draft) == nil || len(discarded) != 1 {
 		t.Fatal("cancellation removed a previously bound identity")
 	}
 }

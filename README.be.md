@@ -72,7 +72,7 @@ Claude Cage аб’ядноўвае тэрмінал, браўзер, рэдак
 Адпраўце гэты запыт свайму агенту штучнага інтэлекту (codex, dsh, workbuddy — верагодна, не Claude Code 😁):
 
 ```markdown
-Атрымай апошні зыходны код https://github.com/Lee-xeo/Claude-Cage, збяры пакет і ўсталюй яго. Імпартуй у Cage канфігурацыю вузла з майго файла [шлях]. Калі выкарыстоўваецца ланцужок проксі, наладзь спачатку прамежкавы вузел, затым выхадны. Правер, што публічны IP-адрас на выхадзе супадае з [чаканы IP]. Сачы за ўсім працэсам, адразу выпраўляй праблемы і пры неабходнасці ствары issue ў праекце, каб палепшыць сумяшчальнасць.
+Усталюй і наладзь Cage паводле інструкцыі https://claude-cage.com/agent.md. Спачатку знайдзі ўжо ўсталяваны Cage CLI у стандартным месцы для гэтай платформы, выканай `agent capabilities` і правер protocol і operations у вернутым JSON. Калі працоўнага CLI няма, усталюй або абнаві Cage афіцыйным пакетам з Release (з праверкай SHA256SUMS), потым правер яшчэ раз. Перад зборкай з зыходнага кода спытай маёй згоды. Імпартуй у Cage канфігурацыю вузла з майго файла [шлях]. Калі выкарыстоўваецца ланцужок проксі, наладзь спачатку прамежкавы вузел, затым выхадны. Правер, што публічны IP-адрас на выхадзе супадае з [чаканы IP]. Захавай існуючыя ўліковыя запісы, праекты і даныя віртуальнай машыны. Калі патрэбны сістэмныя дазволы або ты хочаш стварыць issue ў праекце, спачатку спытай мяне; пры праблемах паведамі прычыну і прапанаванае рашэнне.
 ```
 
 Лакальны адрас, на якім Clash/Mihomo або sing-box прымае злучэнні, напрыклад `127.0.0.1:7890`, нельга выкарыстоўваць як вузел проксі. [Перанос ланцужка проксі](docs/guide/network.md#把原客户端的代理链迁到-cage)
@@ -81,7 +81,7 @@ Claude Cage аб’ядноўвае тэрмінал, браўзер, рэдак
 
 ## Спампоўка і ўстаноўка
 
-Cage падтрымлівае macOS, Windows і Linux: Apple Silicon і Intel Mac з macOS 14+, Windows 10 22H2 / 11 x64 і Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Windows ARM64 і Linux ARM64 пакуль не падтрымліваюцца. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
+Cage падтрымлівае macOS, Windows і Linux: Apple Silicon і Intel Mac з macOS 14+, Windows 10 22H2 / 11 x64 і Debian 12 / Ubuntu 22.04 / 24.04 x86_64. У Ubuntu 24.04 ARM64 пакет для працоўнага стала можна сабраць з зыходнага кода паводле інструкцыі для Linux. Windows ARM64 пакуль не падтрымліваецца. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
 
 1. Спампаваць праграму: [macOS / Windows / Linux](https://claude-cage.com/be/#download).
 2. macOS: Адкрыйце ўсталявальны пакет і перацягнуць **Cage** у **Прыкладанні**; затым запусціце яго з праграм. Windows: [Інструкцыя па ўсталяванні](docs/windows.md#安装并开始工作) · Linux: [Інструкцыя па ўсталяванні](docs/linux.md#安装并开始工作).
@@ -133,9 +133,9 @@ macOS і падпісаныя версіі Windows абнаўляюцца пра
 
 Праект імкліва развіваецца. Далучайцеся да групы супольнасці, каб падзяліцца водгукамі; вітаюцца супрацоўнікі супольнасці.
 
-| QQ group · 782087179 | WeChat |
+| QQ group · 273237690 | WeChat |
 | :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
 
 [Telegram](https://t.me/claude_cage)
 

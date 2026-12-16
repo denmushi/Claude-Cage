@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/bashref"
+	"github.com/Lee-xeo/Claude-Cage/internal/bashref"
 )
 
 const para = "An agent could write .git/config or .git/hooks in your projects, and git on this machine would run them, even when your editor or shell prompt calls git.\n\n  brew unlink lima 2>/dev/null; brew install sylvinus/tap/lima-sylvinus with a long command line that must stay whole\nshort\n" +

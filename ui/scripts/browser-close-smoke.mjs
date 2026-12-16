@@ -41,6 +41,16 @@ try {
   await open.click();
   await close.waitFor();
   assert.equal(await close.count(), 1);
+  // A temporary download tab can disappear while Chromium is still
+  // attaching its page session. Older controllers send its late focus.
+  const original = page.getByRole('tab', { name: '网页一', exact: true });
+  await original.waitFor();
+  await send({ active: 'closed-download', focus: true,
+    downloads: [{ id: 'export', name: 'report.txt', state: 'saving' }] });
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  assert.equal(await home.isVisible(), false, 'late download focus must not dismiss the active page');
+  assert.equal(await original.getAttribute('aria-selected'), 'true');
+  checks.push('a closing download popup leaves the original browser page selected');
   const address = await page.locator('.navigation-row').boundingBox();
   const x = await close.boundingBox();
   assert.ok(x.y < address.y && x.x > address.x + address.width * 0.85, 'X sits at the top right');
@@ -176,9 +186,15 @@ try {
   checks.push('last-tab keyboard close restores the terminal; a destruction event before the close response restores Claude Desktop');
 
   await singlePage();
-  await page.route('**/api/browser/close', route => route.fulfill({ status: 400, body: '标签尚未关闭，请重试' }));
+  const stop = page.locator('.status-bar').getByRole('button', { name: '停止环境', exact: true });
+  const beforeError = await stop.boundingBox();
+  await page.route('**/api/browser/close', route => route.fulfill({ status: 400, contentType: 'text/plain; charset=utf-8', body: '标签尚未关闭，请重试' }));
   await page.getByRole('button', { name: '关闭 最后一页', exact: true }).click();
   await page.getByText('标签尚未关闭，请重试', { exact: true }).waitFor();
+  const afterError = await stop.boundingBox();
+  assert.deepEqual(afterError, beforeError, 'close failure must not move the stop button');
+  assert.ok(afterError.x + afterError.width <= 820, 'stop button must fit in a narrow workbench');
+  await shot('compact-close-error');
   assert.equal(await close.count(), 1, 'failed close preserves the browser');
   await page.unroute('**/api/browser/close');
   state.tabs = []; state.active = '';

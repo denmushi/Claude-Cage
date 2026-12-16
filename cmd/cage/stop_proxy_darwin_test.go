@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestStopProxyLifecycle(t *testing.T) {

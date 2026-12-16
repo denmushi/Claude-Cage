@@ -45,7 +45,6 @@ import androidx.webkit.WebViewFeature;
 import androidx.webkit.ScriptHandler;
 
 public final class MainActivity extends Activity {
-    private static final int PICK_INVITATION = 41;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private SharedPreferences trust;
     private HostCredentials credentials;
@@ -62,13 +61,16 @@ public final class MainActivity extends Activity {
     private static final class ConnectedDevice {
         final String id;
         final String hostKey;
+        final String relay;
+        final String pin;
         final Client client;
         final Uri launch;
         WebView view;
         ScriptHandler script;
         String name;
-        ConnectedDevice(String hostKey, Client client, Uri launch, String name) {
-            this.id=java.util.UUID.randomUUID().toString(); this.hostKey=hostKey;
+        ConnectedDevice(String relay, String pin, Client client, Uri launch, String name) {
+            this.id=java.util.UUID.randomUUID().toString();
+            this.relay=relay; this.pin=pin; this.hostKey=relay + "\n" + pin;
             this.client=client; this.launch=launch; this.name=name;
         }
     }
@@ -87,10 +89,9 @@ public final class MainActivity extends Activity {
     private int generation;
     private boolean didBackground;
     private int lifecycleGeneration;
+    private int workspaceRevision;
     private MobileTheme palette;
     private SharedPreferences appearance;
-    private static final int SCAN = 42;
-    private static final int PICK_WEB_MEDIA = 43;
     private ValueCallback<Uri[]> webFileChooser;
 
     private void clearWebFileChooser() {
@@ -309,6 +310,7 @@ public final class MainActivity extends Activity {
         return img;
     }
     private void showSetup() {
+        workspaceRevision++;
         viewingWorkspace = false;
         if (browser != null) browser.onPause();
         layout(Page.HOME);
@@ -397,7 +399,7 @@ public final class MainActivity extends Activity {
         if (!code) {
             form.addView(image("pair_devices"), -1, dp(112));
             label(getString(R.string.pair_on_computer), 14);
-            button(form, getString(R.string.scan_to_connect), true, v -> startActivityForResult(new Intent(this, ScanActivity.class), SCAN));
+            button(form, getString(R.string.scan_to_connect), true, v -> startActivityForResult(new Intent(this, ScanActivity.class), RequestCodes.SCAN));
             button(form, getString(R.string.use_pair_code), false, v -> showPair(true));
         } else {
             label(getString(R.string.paste_code_hint), 15);
@@ -550,7 +552,7 @@ public final class MainActivity extends Activity {
             credentials.saved() ? getString(R.string.host_already_saved) : getString(R.string.import_connection_hint), 14);
         button(form, getString(R.string.import_connection), false, v -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
-            startActivityForResult(intent, PICK_INVITATION);
+            startActivityForResult(intent, RequestCodes.PICK_INVITATION);
         });
         connect = button(form, credentials.saved() ? getString(R.string.reconnect) : getString(R.string.connect_workspace), false, v -> connect());
         statusView();
@@ -590,12 +592,12 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
         if (updates.onResult(code, result)) return;
-        if (code == SCAN) {
+        if (code == RequestCodes.SCAN) {
             if(result==RESULT_OK && data!=null) pairScan(data.getStringExtra("code"));
             else if(data!=null && data.hasExtra("error"))status.setText(data.getStringExtra("error"));
             return;
         }
-        if (code == PICK_WEB_MEDIA) {
+        if (code == RequestCodes.PICK_WEB_MEDIA) {
             ValueCallback<Uri[]> callback = webFileChooser;
             webFileChooser = null;
             if (callback == null) return;
@@ -613,7 +615,7 @@ public final class MainActivity extends Activity {
             callback.onReceiveValue(uris);
             return;
         }
-        if (code != PICK_INVITATION || result != RESULT_OK || data == null || data.getData() == null) return;
+        if (code != RequestCodes.PICK_INVITATION || result != RESULT_OK || data == null || data.getData() == null) return;
         Uri file = data.getData();
         if (!"content".equals(file.getScheme())) { status.setText(getString(R.string.pick_invitation_file)); return; }
         int attempt = ++generation;
@@ -641,14 +643,22 @@ public final class MainActivity extends Activity {
         connect(false);
     }
     private void connect(boolean archivedEntry) {
+        connect(archivedEntry, null);
+    }
+    private void connect(boolean archivedEntry, ConnectedDevice restoring) {
         if (busy) return;
         openArchivedAfterConnect = archivedEntry;
         final String relay, pin;
-        try {
-            relay = page == Page.HOST ? selectedRelay() : trust.getString("relay", preferredRelay());
-            pin = Invitation.pin(page == Page.HOST ? pinField.getText().toString() : trust.getString("pin", ""));
-        } catch (Exception e) { status.setText(getString(R.string.save_fingerprint_in_settings)); return; }
-        if ((page == Page.HOST && imported != null) || !credentials.matches(relay,pin)) { status.setText(getString(R.string.verify_and_save_host)); return; }
+        if (restoring != null) {
+            relay = restoring.relay;
+            pin = restoring.pin;
+        } else {
+            try {
+                relay = page == Page.HOST ? selectedRelay() : trust.getString("relay", preferredRelay());
+                pin = Invitation.pin(page == Page.HOST ? pinField.getText().toString() : trust.getString("pin", ""));
+            } catch (Exception e) { status.setText(getString(R.string.save_fingerprint_in_settings)); return; }
+            if ((page == Page.HOST && imported != null) || !credentials.matches(relay,pin)) { status.setText(getString(R.string.verify_and_save_host)); return; }
+        }
         ConnectedDevice existing = connections.get(relay + "\n" + pin);
         if (existing != null) {
             enterDevice(existing);
@@ -659,11 +669,15 @@ public final class MainActivity extends Activity {
             return;
         }
         if (device == null) { status.setText(getString(R.string.device_key_loading)); return; }
-        Invitation item = page == Page.HOST ? invitation : null;
-        if (item == null && !credentials.saved()) { status.setText(getString(R.string.invitation_required)); return; }
+        Invitation item = (restoring == null && page == Page.HOST) ? invitation : null;
+        if (item == null && !credentials.saved(relay, pin)) {
+            status.setText(restoring == null ? R.string.invitation_required : R.string.some_connections_expired);
+            return;
+        }
         if (item != null && !item.expiry.isAfter(Instant.now())) { invitation=null; status.setText(getString(R.string.invitation_expired)); return; }
-        invitation = null;
+        if (restoring == null) invitation = null;
         if (item != null) inviteStatus.setText(getString(R.string.invitation_used));
+        final int workspace = workspaceRevision;
         int attempt = ++generation; setConnecting(true); status.setText(getString(R.string.verifying_computer));
         worker.execute(() -> {
             Client opened = null;
@@ -680,8 +694,12 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (attempt != generation || isDestroyed()) { close(connected); return; }
                     setConnecting(false);
+                    if (restoring != null && workspace != workspaceRevision) {
+                        worker.execute(() -> close(connected));
+                        return;
+                    }
                     if (didBackground) worker.execute(connected::suspend);
-                    ConnectedDevice next = new ConnectedDevice(relay + "\n" + pin, connected, url,
+                    ConnectedDevice next = new ConnectedDevice(relay, pin, connected, url,
                         getString(R.string.computer_numbered, connections.size() + 1));
                     connections.put(next.hostKey, next);
                     createBrowser(next);
@@ -691,7 +709,9 @@ public final class MainActivity extends Activity {
             } catch (Exception e) {
                 close(opened);
                 runOnUiThread(() -> { if (attempt == generation) {
-                    setConnecting(false); if (page == Page.HOST) connect.setText(credentials.saved() ? getString(R.string.reconnect) : getString(R.string.connect_workspace));
+                    setConnecting(false);
+                    if (restoring != null && workspace != workspaceRevision) return;
+                    if (page == Page.HOST) connect.setText(credentials.saved() ? getString(R.string.reconnect) : getString(R.string.connect_workspace));
                     status.setText(item == null ? getString(R.string.reconnect_failed) : getString(R.string.invitation_connect_failed));
                 } });
             }
@@ -802,7 +822,7 @@ public final class MainActivity extends Activity {
                     intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 }
                 try {
-                    startActivityForResult(Intent.createChooser(intent, getString(R.string.pick_image)), PICK_WEB_MEDIA);
+                    startActivityForResult(Intent.createChooser(intent, getString(R.string.pick_image)), RequestCodes.PICK_WEB_MEDIA);
                     return true;
                 } catch (Exception e) {
                     clearWebFileChooser();
@@ -843,6 +863,7 @@ public final class MainActivity extends Activity {
     }
     private void enterDevice(ConnectedDevice selected) {
         if (!connections.containsValue(selected)) return;
+        workspaceRevision++;
         if (browser != null && browser != selected.view) browser.onPause();
         activeDevice = selected; browser = selected.view; viewingWorkspace = true;
         LinearLayout pane = column();
@@ -913,27 +934,38 @@ public final class MainActivity extends Activity {
         if (!didBackground) return;
         didBackground = false;
         final int lifecycle = ++lifecycleGeneration;
+        final ConnectedDevice originallyActive = viewingWorkspace ? activeDevice : null;
         java.util.List<ConnectedDevice> snapshot = new java.util.ArrayList<>(connections.values());
         if (snapshot.isEmpty()) return;
         worker.execute(() -> {
+            final java.util.List<ConnectedDevice> resumed = new java.util.ArrayList<>();
+            final java.util.List<ConnectedDevice> expired = new java.util.ArrayList<>();
             for (ConnectedDevice connected : snapshot) {
-                boolean ok = connected.client.resume();
-                runOnUiThread(() -> {
-                    if (isDestroyed() || lifecycleGeneration != lifecycle || didBackground) return;
-                    if (connections.get(connected.hostKey) != connected) return;
-                    if (ok) {
-                        connected.view.evaluateJavascript("window.dispatchEvent(new Event('online'))", null);
-                    } else {
-                        boolean wasActive = viewingWorkspace && activeDevice == connected;
-                        disconnectDevice(connected);
-                        if (wasActive && credentials.saved()) {
-                            connect();
-                        } else if (status != null) {
-                            status.setText(R.string.some_connections_expired);
-                        }
-                    }
-                });
+                if (connected.client.resume()) resumed.add(connected);
+                else expired.add(connected);
             }
+            runOnUiThread(() -> {
+                if (isDestroyed() || lifecycleGeneration != lifecycle || didBackground) return;
+                for (ConnectedDevice connected : resumed) {
+                    if (connections.get(connected.hostKey) == connected) {
+                        connected.view.evaluateJavascript("window.dispatchEvent(new Event('online'))", null);
+                    }
+                }
+                final boolean stillSelected = viewingWorkspace && activeDevice == originallyActive;
+                boolean reconnectActive = false, anyExpired = false;
+                for (ConnectedDevice connected : expired) {
+                    if (connections.get(connected.hostKey) != connected) continue;
+                    anyExpired = true;
+                    if (stillSelected && originallyActive == connected) reconnectActive = true;
+                    disconnectDevice(connected);
+                }
+                if (busy) return;
+                if (reconnectActive) {
+                    connect(false, originallyActive);
+                } else if (anyExpired && status != null) {
+                    status.setText(R.string.some_connections_expired);
+                }
+            });
         });
     }
     @Override protected void onPause() {

@@ -138,6 +138,39 @@ func readCgroupLimits(path string) (cgroupLimits, error) {
 	return cgroupLimits{memory: values[0], cpu: values[1], pids: values[2]}, nil
 }
 
+// userScopes exposes only unit property reads and a single-unit stop job.
+type userScopes struct{ *systemd.Conn }
+
+func openScopes(ctx context.Context) (containerScopes, error) {
+	connection, err := userSystemd(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return userScopes{connection}, nil
+}
+
+func (s userScopes) Properties(ctx context.Context, unit string) (map[string]any, error) {
+	return s.GetAllPropertiesContext(ctx, unit)
+}
+
+// Stop queues a stop job in "fail" mode, so it never replaces another pending
+// job, and waits for systemd to finish stopping the unit's own cgroup.
+func (s userScopes) Stop(ctx context.Context, unit string) error {
+	result := make(chan string, 1)
+	if _, err := s.StopUnitContext(ctx, unit, "fail", result); err != nil {
+		return err
+	}
+	select {
+	case state := <-result:
+		if state != "done" {
+			return fmt.Errorf("systemd 停止作业结果为 %s", state)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (r *Runtime) verifyHostResources(ctx context.Context, containerID string) (resourceEvidence, error) {
 	connection, err := userSystemd(ctx)
 	if err != nil {

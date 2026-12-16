@@ -4,7 +4,22 @@ import {
   autoSelectionUnavailable,
   defaultTerminalAccount,
   reconcileTerminalAccount,
+  terminalWorktreeNameValid,
+  terminalWorktreeRequest,
 } from "./terminal-menu-state.mjs";
+
+test("worktree option sends one typed field and accepts only plain local names", () => {
+  assert.equal(terminalWorktreeRequest(false, "feature-a"), undefined);
+  assert.equal(terminalWorktreeRequest(true, ""), "");
+  assert.equal(terminalWorktreeRequest(true, "  feature-a  "), "feature-a");
+  for (const name of ["", "   ", "feature-a", "Fix_42", "x".repeat(64)]) {
+    assert.equal(terminalWorktreeNameValid(name), true, name);
+  }
+  for (const name of ["-x", "--help", "#12", "12", "https://github.com/o/r/pull/1", "a/b", "a\\b", "../x", "..", "a.b",
+    "a b", "a;b", "$(id)", "`id`", "a'b", "ünicode", "x".repeat(65)]) {
+    assert.equal(terminalWorktreeNameValid(name), false, name);
+  }
+});
 
 test("defaultTerminalAccount switches away from auto when refreshed accounts have no assignable candidates", () => {
   assert.equal(defaultTerminalAccount(null), "auto");

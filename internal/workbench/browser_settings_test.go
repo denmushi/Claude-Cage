@@ -3,6 +3,7 @@ package workbench
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -130,6 +131,28 @@ func TestImportedExtensionStates(t *testing.T) {
 		actual, known := importedExtensionState(tc.state, json.RawMessage(tc.reasons))
 		if actual != tc.enabled || known != tc.known {
 			t.Fatalf("state %v reasons %q = %v,%v", tc.state, tc.reasons, actual, known)
+		}
+	}
+}
+
+func TestHomepageDiskFullHasRecoveryAdvice(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		full   bool
+	}{
+		{400, `{"error":"ENOSPC: no space left on device, open '/private/sample'"}`, true},
+		{507, `{"code":"disk_full"}`, true},
+		{400, `{"error":"invalid homepage"}`, false},
+	} {
+		s := testServer(t)
+		s.ready = true
+		s.browserControl = browserClientForTest(t, s, browserTransport(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+		}))
+		err := s.setBrowserHome(context.Background(), "token", "https://example.test/")
+		if err == nil || strings.Contains(err.Error(), "/private/") || strings.Contains(err.Error(), "客机磁盘空间不足") != tc.full {
+			t.Fatalf("status=%d: %v", tc.status, err)
 		}
 	}
 }

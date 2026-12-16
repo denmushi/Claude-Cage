@@ -82,7 +82,7 @@ export function connectDisplay(stage, update, id, start, tool, initialURL, optio
   let waitingSince = 0, homeNotice = "";
   const base = "/" + id;
   let alive = true, visible = true, opened = false, opening = true, writing = false;
-  let frame = null, read, timer, paused = false, mayExist = false;
+  let frame = null, read, timer, paused = null, mayExist = false;
   let generation = 0, actionFrame = false, quietReads = 0, writeType = "";
   let pixelRatioSupported = false, frameTagSupported = false, qualitySupported = false;
   let quality = desktop && options?.quality === "smooth" ? "smooth" : "standard";
@@ -122,12 +122,16 @@ export function connectDisplay(stage, update, id, start, tool, initialURL, optio
   function failure(error, operation) {
     discardAddress(); cancelScroll();
     frame = null;
-    paused = true;
     if (!desktop && operation === "frame" && error.status === 503) opened = mayExist = false;
     const reopen = !opened || [401, 404, 410, 423].includes(error.status) || (error.status === 403 && operation !== "action");
     const message = error.status === 404 && !opened ? mobileText("这台电脑尚不支持{0}，请更新电脑端 Cage。", toolName) :
       error.message;
-    publish({error: message, uncertain: operation === "action" && !error.status, reopen});
+    // A foreground notification may retry a frame, never an open or input.
+    // Preserve expired-session and uncertain-write notices across pagehide.
+    const retryFrame = opened && !reopen && operation === "frame" &&
+      (!error.status || [408, 502, 503, 504].includes(error.status));
+    paused = {retryFrame, notice: {error: message, uncertain: operation === "action" && !error.status, reopen}};
+    publish(paused.notice);
   }
   const sameSurface = (first, second) => first && second && first.document === second.document &&
     first.width === second.width && first.height === second.height &&
@@ -222,6 +226,15 @@ export function connectDisplay(stage, update, id, start, tool, initialURL, optio
     } finally {
       if (read === controller) read = null;
     }
+  }
+  function refresh() {
+    if (!opened || !alive || !visible || paused?.notice.reopen) return;
+    paused = null; waitingSince = 0;
+    publish({});
+    void readFrame();
+  }
+  function online() {
+    if (paused?.retryFrame) refresh();
   }
   function canSend(expected, focus) {
     return alive && visible && !writing && !paused && frame && expected &&
@@ -348,16 +361,11 @@ export function connectDisplay(stage, update, id, start, tool, initialURL, optio
       return send({type: "navigate", url}, frame);
     },
     offline() {
-      if (!alive) return;
+      if (!alive || paused) return;
       generation++; cancelRead(); clearTimeout(resizeTimer);
       failure(new Error(mobileText("网络已断开，恢复后请重新读取画面。")), writing && writeType !== "resize" ? "action" : "frame");
     },
-    refresh() {
-      if (!opened || !alive || !visible) return;
-      paused = false; waitingSince = 0;
-      publish({});
-      void readFrame();
-    },
+    refresh, online,
     nudge() {
       if (!opened || !alive || !visible || paused || writing) return;
       quietReads = 0;
@@ -372,8 +380,9 @@ export function connectDisplay(stage, update, id, start, tool, initialURL, optio
         cancelRead(); clearTimeout(resizeTimer); frame = null;
         if (alive) update({});
       } else if (alive) {
-        if (!opened && !opening) publish({error: mobileText("远程画面未连接。"), reopen: true});
-        else if (paused) publish({error: mobileText("请重新读取远程画面。"), reopen: !opened});
+        if (paused?.retryFrame) refresh();
+        else if (paused) publish(paused.notice);
+        else if (!opened && !opening) publish({error: mobileText("远程画面未连接。"), reopen: true});
         else void readFrame();
       }
     },

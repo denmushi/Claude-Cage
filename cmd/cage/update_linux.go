@@ -13,8 +13,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/sylvinus/agent-vm/internal/appupdate"
-	"github.com/sylvinus/agent-vm/internal/appupdate/catalog"
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate"
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate/catalog"
 	"golang.org/x/mod/semver"
 	"golang.org/x/sys/unix"
 )

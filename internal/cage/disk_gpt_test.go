@@ -19,6 +19,11 @@ func buildTestGPTImage(t *testing.T, path string, totalBytes int64, partitions [
 		t.Fatal(err)
 	}
 	defer f.Close()
+	// NTFS fills a non-sparse file with zeros up to the backup GPT written
+	// near its end: 20 GiB of writes. Unix files are sparse already.
+	if err := sparseStorageFile(f); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.Truncate(totalBytes); err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +77,51 @@ func buildTestGPTImage(t *testing.T, path string, totalBytes int64, partitions [
 	}
 	if _, err := f.WriteAt(backup, int64(backupHdrLBA)*gptSectorSize); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestValidateGPTShrinkIsReadOnlyBeforeClone(t *testing.T) {
+	dir := t.TempDir()
+	diskPath := filepath.Join(dir, "disk")
+	const origBytes = 20 << 30
+	const targetBytes = 16 << 30
+	safeEnd := uint64(targetBytes/512) - 4096
+	buildTestGPTImage(t, diskPath, origBytes, [][2]uint64{{2048, 262143}, {262144, safeEnd}})
+
+	f, err := os.Open(diskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	primaryBefore := make([]byte, gptSectorSize)
+	if _, err := f.ReadAt(primaryBefore, gptSectorSize); err != nil {
+		t.Fatal(err)
+	}
+
+	// A partition beyond the target is rejected without writing anything, so
+	// the caller can abort before spending a full-image clone.
+	tooSmall := safeEnd + 4096
+	if _, err := validateGPTShrink(f, int64(uint64(targetBytes)-(tooSmall-safeEnd)*512)); err == nil {
+		t.Fatal("expected overflow rejection")
+	}
+	if _, err := validateGPTShrink(f, 10<<30); err == nil {
+		t.Fatal("expected layout rejection")
+	}
+	primaryAfter := make([]byte, gptSectorSize)
+	if _, err := f.ReadAt(primaryAfter, gptSectorSize); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(primaryBefore, primaryAfter) {
+		t.Fatal("read-only validation modified the GPT")
+	}
+
+	// A valid check produces a layout that can be applied later.
+	layout, err := validateGPTShrink(f, targetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(layout.primary) != gptSectorSize || len(layout.backup) != gptSectorSize || len(layout.entries) == 0 {
+		t.Fatalf("incomplete layout: %+v", layout)
 	}
 }
 

@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 func (s *Server) lifetimeContextLocked() context.Context {
@@ -38,7 +38,7 @@ func (s *Server) startMonitors() {
 	s.mu.Unlock()
 	go func() {
 		defer s.monitors.Done()
-		s.monitorTokenUsage(ctx)
+		s.usage().watch(ctx, s.busy, func() (context.Context, bool) { return s.account.access() })
 	}()
 	go func() { defer s.monitors.Done(); s.monitorDesktopCodex(ctx) }()
 	go func() { defer s.monitors.Done(); s.monitorTerminalNotifications(ctx) }()
@@ -131,6 +131,7 @@ func (s *Server) closeService() error {
 		// Closing PTYs first releases handlers blocked writing terminal input.
 		// The manager also rejects a terminal created by an already-admitted call.
 		s.terminals.close()
+		s.uiApprovals.close()
 		s.remoteApprovals.close()
 		s.clientBridge.close()
 		s.desktopAppOps.close()
@@ -150,7 +151,7 @@ func (s *Server) closeService() error {
 		if browser != nil {
 			browser.close()
 		}
-		s.controlSession.close()
+		s.link().session.close()
 		s.closeErr = s.closeProxyGate("控制服务正在退出，外网保持关闭")
 		s.closeErr = errors.Join(s.closeErr, managedproxy.Stop(s.profile))
 		if s.controlPublished {
@@ -164,4 +165,8 @@ func (s *Server) closeService() error {
 
 func (s *Server) controlContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(s.lifetimeContext(), 5*time.Second)
+}
+
+func (s *Server) attachContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(s.lifetimeContext(), 15*time.Second)
 }

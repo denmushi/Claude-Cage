@@ -11,6 +11,8 @@ function size(bytes) {
 
 export function EnvironmentCache({ status, onConfirm }) {
   const tr = useTranslation();
+  const [disk, setDisk] = useState(null);
+  const [diskError, setDiskError] = useState("");
   const [inventory, setInventory] = useState(null);
   const [selected, setSelected] = useState([]);
   const [working, setWorking] = useState(false);
@@ -24,11 +26,35 @@ export function EnvironmentCache({ status, onConfirm }) {
     setSelected([]);
   }
 
+  async function readDisk(input) {
+    setDiskError("");
+    try {
+      setDisk(await api("/environment/disk-space", input));
+    } catch (failure) {
+      setDisk(null);
+      setDiskError(failure.message);
+    }
+  }
+
+  async function cleanPackages() {
+    setWorking(true);
+    try {
+      if (await onConfirm({
+        title: "清理 APT 安装包缓存",
+        body: "将移除可重新下载的 APT 安装包缓存。",
+        confirm: "清理 APT 安装包缓存",
+      })) await readDisk({ action: "clean-packages", plan_id: disk.plan_id });
+    } finally { setWorking(false); }
+  }
+
   async function refresh() {
     setWorking(true);
     setError("");
     setResult(null);
-    try { await inspect(); }
+    try {
+      if (status.vm_running) await readDisk({ action: "inspect" });
+      if (status.ready) await inspect();
+    }
     catch (failure) { setInventory(null); setSelected([]); setError(failure.message); }
     finally { setWorking(false); }
   }
@@ -64,10 +90,18 @@ export function EnvironmentCache({ status, onConfirm }) {
     <h4>{tr("环境清理")}</h4>
     <p className="field-help">{tr("手动盘点当前环境的缓存和受保护资料。清理仅移动允许清单中的缓存，保留登录、会话、项目、设置和持久磁盘。")}</p>
     <div className="environment-version-actions">
-      <button disabled={disabled} onClick={refresh}>{working ? tr("正在处理…") : inventory ? tr("重新盘点") : tr("只读盘点")}</button>
+      {(status.vm_running || status.ready) && <button disabled={working || status.job?.running} onClick={refresh}>
+        {working ? tr("正在处理…") : disk || inventory ? tr("重新盘点") : status.ready ? tr("只读盘点") : tr("查看客机磁盘用量")}
+      </button>}
+      {status.vm_running && disk?.plan_id && <button disabled={working || status.job?.running} onClick={cleanPackages}>{tr("清理 APT 安装包缓存")}</button>}
       {inventory && <button disabled={disabled || !selected.length} onClick={() => mutate("clean")}>{tr("清理所选缓存")}{selected.length ? `（${selected.length}）` : ""}</button>}
     </div>
-    {!status.ready && <p className="field-help">{tr("请先启动当前环境。此操作不会扫描本机其他应用的数据。")}</p>}
+    {status.vm_running && disk && <div role="status" className="cache-result">
+      {disk.available < Math.min(disk.total * 0.05, 1024 ** 3) && <strong>{tr("客机磁盘空间不足")}</strong>}
+      <p>{tr("可用空间 {0} / {1}；APT 安装包缓存 {2}", size(disk.available), size(disk.total), size(disk.packages))}</p>
+    </div>}
+    {diskError && <p role="alert" className="error-message">{tr(diskError)}</p>}
+    {!status.ready && !status.vm_running && <p className="field-help">{tr("请先启动当前环境。此操作不会扫描本机其他应用的数据。")}</p>}
     {error && <p role="alert" className="error-message">{tr(error)}</p>}
     {result && <div role="status" className="cache-result">
       <strong>{result.status === "partial" ? tr("部分项目未完成，请查看原因") : result.action === "clean" ? tr("缓存清理完成，恢复副本已保留") : tr("缓存恢复完成")}</strong>

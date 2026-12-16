@@ -1,0 +1,45 @@
+Issue #1397: on Windows, pip's notice about scripts outside PATH inspects
+every PATH entry, and one that cannot be resolved (WinError 649 on the
+reporter's host) aborts configure. ensurepip clears all PIP_* variables, so
+no pip setting reaches the venv bootstrap. Remove only the entries whose
+Path.resolve() raises OSError from the mkvenv process environment, which
+create (venv, ensurepip, post_init) and ensuregroup (pip) inherit.
+
+--- a/python/scripts/mkvenv.py
++++ b/python/scripts/mkvenv.py
+@@ -926,6 +926,26 @@
+     )
+
+
++def _drop_unresolvable_path_entries() -> None:
++    """
++    On Windows, keep the PATH entries that resolve, unchanged and in order.
++    pip resolves each entry for its scripts-location notice, and a single
++    unresolvable entry would abort the venv bootstrap or a package install.
++    """
++    path = os.environ.get("PATH")
++    if os.name != "nt" or not path:
++        return
++    kept = []
++    for entry in path.split(os.pathsep):
++        try:
++            Path(entry).resolve()
++        except OSError as exc:
++            logger.debug("ignoring unresolvable PATH entry %r: %s", entry, exc)
++            continue
++        kept.append(entry)
++    os.environ["PATH"] = os.pathsep.join(kept)
++
++
+ def main() -> int:
+     """CLI interface to make_qemu_venv. See module docstring."""
+     if os.environ.get("DEBUG") or os.environ.get("GITLAB_CI"):
+@@ -935,6 +955,8 @@
+         if os.environ.get("V"):
+             logging.basicConfig(level=logging.INFO)
+
++    _drop_unresolvable_path_entries()
++
+     parser = argparse.ArgumentParser(
+         prog="mkvenv",
+         description="QEMU pyvenv bootstrapping utility",

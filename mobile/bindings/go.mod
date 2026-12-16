@@ -1,8 +1,8 @@
-module github.com/sylvinus/agent-vm/mobile/bindings
+module github.com/Lee-xeo/Claude-Cage/mobile/bindings
 
 go 1.26.10
 
-require github.com/sylvinus/agent-vm v0.0.0
+require github.com/Lee-xeo/Claude-Cage v0.0.0
 
 require (
 	github.com/gorilla/websocket v1.5.3 // indirect
@@ -14,7 +14,7 @@ require (
 	golang.org/x/tools v0.52.0 // indirect
 )
 
-replace github.com/sylvinus/agent-vm => ../..
+replace github.com/Lee-xeo/Claude-Cage => ../..
 
 tool (
 	golang.org/x/mobile/cmd/gobind

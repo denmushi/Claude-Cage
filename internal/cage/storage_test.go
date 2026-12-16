@@ -3,6 +3,7 @@ package cage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -305,5 +306,196 @@ func TestResetBrokenStorageForRebuildDetachesLinkAndPreservesExistingData(t *tes
 		if _, err := os.Stat(filepath.Join(archives[0], name)); err != nil {
 			t.Fatalf("expected %s to be archived in %s: %v", name, archives[0], err)
 		}
+	}
+}
+
+func TestRealAnchorIsNotTreatedAsDeletedStorage(t *testing.T) {
+	profile, root := newStorageFixture(t)
+	external := filepath.Join(root, "CageData")
+	writeStorageFixture(t, filepath.Join(profile, "state", "lima", "instance", "disk"), []byte("local-disk"))
+	writeStorageFixture(t, filepath.Join(profile, locationFile), []byte(`{"directory":"`+filepath.ToSlash(external)+`","id":"0123456789abcdef0123456789abcdef"}`))
+	loc, err := GetStorageLocation(profile)
+	if errors.Is(err, ErrStorageMissing) || loc.Missing {
+		t.Fatalf("local state was offered as a deleted directory: %+v %v", loc, err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "重新连接原磁盘") {
+		t.Fatalf("expected the reconnect error, got %+v %v", loc, err)
+	}
+}
+
+// The registered storage is intact, but the profile link reaches it through a
+// hop this caller cannot follow (#1565). This is a link/access-context failure,
+// not an unplugged disk or deleted storage, and must not allow replacement.
+func TestUnresolvableAnchorWithIntactStorageIsNotReconnectOrMissing(t *testing.T) {
+	profile, root := newStorageFixture(t)
+	dir := filepath.Join(root, "CageData")
+	if _, err := MoveStorage(context.Background(), profile, dir, storageExpectation(t, profile), nil); err != nil {
+		t.Fatal(err)
+	}
+	disk := filepath.Join(dir, "state", "lima", "vm", "disk")
+	writeStorageFixture(t, disk, []byte("user-disk"))
+	record, err := os.ReadFile(filepath.Join(profile, locationFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Re-point profile/state through an intermediate real link (a junction on
+	// Windows), which must still pass every normal check.
+	anchor := storageAnchor(profile)
+	hop := filepath.Join(root, "hop")
+	if err = linkStorage(hop, filepath.Join(dir, "state")); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(anchor); err != nil {
+		t.Fatal(err)
+	}
+	if err = linkStorage(anchor, hop); err != nil {
+		t.Fatal(err)
+	}
+	if loc, err := GetStorageLocation(profile); err != nil || !loc.HasEnvironment || !sameStoragePath(loc.Directory, dir) {
+		t.Fatalf("chained link before removal: %+v %v", loc, err)
+	}
+	expected := storageExpectation(t, profile)
+	// Remove only the hop: the anchor link still reads, but cannot resolve.
+	if err = os.Remove(hop); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Readlink(anchor); err != nil {
+		t.Fatalf("anchor link should remain readable: %v", err)
+	}
+	loc, err := GetStorageLocation(profile)
+	if !errors.Is(err, ErrStorageAnchorUnresolved) {
+		t.Fatalf("expected unresolved anchor error, got %+v %v", loc, err)
+	}
+	if errors.Is(err, ErrStorageMissing) || loc.Missing || strings.Contains(err.Error(), "重新连接原磁盘") {
+		t.Fatalf("intact storage reported as missing or disconnected: %+v %v", loc, err)
+	}
+	if !loc.Custom || !sameStoragePath(loc.Directory, dir) {
+		t.Fatalf("unexpected location: %+v", loc)
+	}
+	if _, _, err := AcquireStorageUse(profile); !errors.Is(err, ErrStorageAnchorUnresolved) {
+		t.Fatalf("started through an unresolvable anchor: %v", err)
+	}
+	// Neither the previous nor a missing-style expectation admits new storage.
+	next := filepath.Join(root, "Next")
+	for _, exp := range []StorageLocation{expected, {Directory: dir, Custom: true, Missing: true}} {
+		if _, err := MoveStorage(context.Background(), profile, next, exp, nil); err == nil {
+			t.Fatalf("replaced intact storage with %+v", exp)
+		}
+	}
+	if _, err := os.Lstat(next); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("new storage was created: %v", err)
+	}
+	// Nothing was rebound or rewritten.
+	assertStorageFile(t, filepath.Join(profile, locationFile), record)
+	assertStorageFile(t, disk, []byte("user-disk"))
+	if target, err := os.Readlink(anchor); err != nil || !sameStoragePath(target, hop) {
+		t.Fatalf("anchor was rebound: %q %v", target, err)
+	}
+	// A wrong storage ID keeps the stricter reconnect error.
+	if err = os.WriteFile(filepath.Join(dir, storageMarker), []byte("ffffffffffffffffffffffffffffffff"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = GetStorageLocation(profile); errors.Is(err, ErrStorageAnchorUnresolved) || err == nil || !strings.Contains(err.Error(), "重新连接原磁盘") {
+		t.Fatalf("foreign storage ID must not be reported as a link problem: %v", err)
+	}
+}
+
+// A storage directory the user deleted can come back empty, for example made
+// again by hand. Holding no file, it is reported as missing, so a new location
+// can be chosen instead of the settings page failing (#453). A directory with
+// any file in it, such as a different disk in its place, stays unavailable.
+func TestStorageDeletedAndRecreatedEmptyIsMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		recover func(t *testing.T, dir string)
+		missing bool
+	}{
+		{"deleted", func(*testing.T, string) {}, true},
+		{"empty directory", func(t *testing.T, dir string) {
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"empty folders only", func(t *testing.T, dir string) {
+			if err := os.MkdirAll(filepath.Join(dir, "state", "lima"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"a file left", func(t *testing.T, dir string) {
+			writeStorageFixture(t, filepath.Join(dir, "state", "lima", "base", "disk"), []byte("data"))
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile, root := newStorageFixture(t)
+			dir := filepath.Join(root, "Cage", "CageData")
+			if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := MoveStorage(context.Background(), profile, dir, storageExpectation(t, profile), nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+			tc.recover(t, dir)
+			loc, err := GetStorageLocation(profile)
+			if got := errors.Is(err, ErrStorageMissing) && loc.Missing; got != tc.missing {
+				t.Fatalf("missing = %v, want %v: %+v %v", got, tc.missing, loc, err)
+			}
+			if err == nil {
+				t.Fatal("unavailable storage reported as usable")
+			}
+			if !tc.missing {
+				return
+			}
+			// The missing location can be replaced by a new, empty one.
+			next := filepath.Join(root, "Next")
+			moved, err := MoveStorage(context.Background(), profile, next, loc, nil)
+			if err != nil || !sameStoragePath(moved.Directory, next) {
+				t.Fatalf("replace missing storage: %+v %v", moved, err)
+			}
+			if loc, err = GetStorageLocation(profile); err != nil || !sameStoragePath(loc.Directory, next) {
+				t.Fatalf("after replacement: %+v %v", loc, err)
+			}
+		})
+	}
+}
+
+// #1649: if the parent of a missing directory was directly on a live
+// volume, the user can explicitly replace the location. Never write to
+// the volume in this test, only register an absent path in a test profile.
+func TestStorageParentRemovedFromMountedRoot(t *testing.T) {
+	profile, root := newStorageFixture(t)
+	base := os.Getenv("CAGE_TEST_STORAGE_VOLUME")
+	if base == "" && runtime.GOOS == "windows" {
+		base = filepath.VolumeName(profile) + string(filepath.Separator)
+	}
+	if mounted, err := storageMountRoot(base); base == "" || err != nil || !mounted {
+		t.Skip("set CAGE_TEST_STORAGE_VOLUME to a mounted volume root")
+	}
+	gone := filepath.Join(base, filepath.Base(filepath.Dir(root))+"-gone", "CageData")
+	if _, err := os.Lstat(filepath.Dir(gone)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture parent must be absent: %v", err)
+	}
+	record := storageRecord{Directory: gone, ID: strings.Repeat("a", 32)}
+	if err := writeStorageJSON(filepath.Join(profile, locationFile), record); err != nil {
+		t.Fatal(err)
+	}
+	if err := linkStorage(storageAnchor(profile), filepath.Join(gone, "state")); err != nil {
+		t.Fatal(err)
+	}
+
+	loc, err := GetStorageLocation(profile)
+	if !errors.Is(err, ErrStorageMissing) || !loc.Missing || loc.Directory != gone {
+		t.Fatalf("mounted volume was treated as offline: %+v %v", loc, err)
+	}
+	next := filepath.Join(root, "next")
+	unconfirmed := loc
+	unconfirmed.Missing = false
+	if _, err := MoveStorage(t.Context(), profile, next, unconfirmed, nil); err == nil {
+		t.Fatal("replaced storage without confirmation")
+	}
+	if moved, err := MoveStorage(t.Context(), profile, next, loc, nil); err != nil || !sameStoragePath(moved.Directory, next) {
+		t.Fatalf("explicit replacement failed: %+v %v", moved, err)
 	}
 }

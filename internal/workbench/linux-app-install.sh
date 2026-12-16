@@ -296,7 +296,7 @@ if [[ -n $app_schemes ]]; then
   mimes=""
   for scheme in $app_schemes; do mimes+="x-scheme-handler/$scheme;"; done
   sudo install -d -m 0755 /usr/local/share/applications
-  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Sign-in' 'NoDisplay=true' 'Exec=/usr/local/bin/cage-open %u' "MimeType=$mimes" | sudo tee "/usr/local/share/applications/desktop-app-$app_id.desktop" >/dev/null
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Sign-in' 'NoDisplay=true' 'Exec=/usr/local/bin/xdg-open %u' "MimeType=$mimes" | sudo tee "/usr/local/share/applications/desktop-app-$app_id.desktop" >/dev/null
   # The browser's account reads it whatever the caller's umask.
   sudo chmod 0644 "/usr/local/share/applications/desktop-app-$app_id.desktop"
   for scheme in $app_schemes; do

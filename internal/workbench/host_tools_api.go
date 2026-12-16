@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,10 +15,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
-	"github.com/sylvinus/agent-vm/internal/hostproxy"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 // hostPluginView is one plugin as the plugin page shows it.
@@ -31,7 +32,7 @@ type hostPluginView struct {
 	// Categories are the plugin's market sections this application knows.
 	Categories []string `json:"categories,omitempty"`
 	// Kind is host or guest: where the plugin's programs run.
-	Kind        string               `json:"kind,omitempty"`
+	Kind          string               `json:"kind,omitempty"`
 	Contributes   *hostContributesView `json:"contributes,omitempty"`
 	BuiltIn       bool                 `json:"built_in,omitempty"`
 	Default       bool                 `json:"default,omitempty"`
@@ -150,10 +151,10 @@ func hostPluginUnavailable(reason string) string {
 
 type hostToolsView struct {
 	// Available is false where the tools cannot run at all.
-	Available bool `json:"available"`
-	Enabled   bool `json:"enabled"`
-	Running   bool `json:"running"`
-	Headless  bool `json:"headless,omitempty"`
+	Available bool   `json:"available"`
+	Enabled   bool   `json:"enabled"`
+	Running   bool   `json:"running"`
+	Headless  bool   `json:"headless,omitempty"`
 	Platform  string `json:"platform,omitempty"`
 	// Directory is where the user puts plugin folders.
 	Directory    string                 `json:"directory"`
@@ -217,11 +218,20 @@ func (s *Server) hostToolsView() hostToolsView {
 			}
 		}
 	}
-	view.Plugins = []hostPluginView{{Name: hostCommandsPlugin, BuiltIn: true, Supported: true, Enabled: !slices.Contains(off, hostCommandsPlugin),
-		AlwaysProjects: s.hostGrantStore().projects(),
-		Loaded:         tools != nil && tools.serving && !slices.Contains(off, hostCommandsPlugin), Permissions: []string{"commands"},
-		Tools:   []hostbridge.ToolInfo{{Name: "run_command"}, {Name: "command_job"}},
-		Prompts: (hostbridge.Command{}).PromptList()}}
+	grants := s.hostGrantStore()
+	view.Plugins = []hostPluginView{{
+		Name:           hostCommandsPlugin,
+		BuiltIn:        true,
+		Kind:           hostbridge.KindHost,
+		Supported:      true,
+		Enabled:        !slices.Contains(off, hostCommandsPlugin),
+		Always:         grants.allowed(hostGrantPlugin+hostCommandsPlugin, hostCommandsPermissions),
+		AlwaysProjects: grants.projects(),
+		Loaded:         tools != nil && tools.serving && !slices.Contains(off, hostCommandsPlugin),
+		Permissions:    hostCommandsPermissions,
+		Tools:          hostbridge.CommandToolInfos(true, true),
+		Prompts:        (hostbridge.Command{AllowAnyDir: true}).PromptList(),
+	}}
 	entries, _ := os.ReadDir(view.Directory)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	var installedNames []string
@@ -243,7 +253,7 @@ func (s *Server) hostToolsView() hostToolsView {
 			I18n:        hostbridge.LoadI18n(filepath.Join(view.Directory, entry.Name())),
 			Categories:  hostbridge.ShownCategories(manifest.Categories),
 			Permissions: manifest.Permissions, Kind: manifest.Kind, Contributes: hostContributes(manifest.Contributes),
-			Default: isDefault, DefaultUpdate: s.defaultPluginUpdateVersion(manifest.Name, manifest.Version),
+			Default: isDefault, DefaultUpdate: defaultPluginUpdateVersion(manifest.Name, manifest.Version),
 			Supported: manifest.Supported() && unavailable == "", Icon: manifest.Icon != "", Enabled: !slices.Contains(off, entry.Name())}
 		if manifest.Name == entry.Name() {
 			installedNames = append(installedNames, manifest.Name)
@@ -278,7 +288,7 @@ func (s *Server) hostToolsView() hostToolsView {
 	// The market is the one place plugins are offered: a copy shipped with
 	// the application would fall behind it and be installed in its place.
 	view.Catalog = []hostCatalogView{}
-	view.DismissedDefaults = s.dismissedDefaultPluginViews(installedNames)
+	view.DismissedDefaults = s.bundledPlugins().dismissedViews(installedNames)
 	return view
 }
 
@@ -342,25 +352,27 @@ func (s *Server) setHostPluginAlways(name, project string, always bool) error {
 	grants := s.hostGrantStore()
 	if name == hostCommandsPlugin {
 		if always {
-			// Commands are allowed for good one project at a time, here as in
-			// the dialog; Windows's dialog has no such choice, so this is the
-			// way there.
+			if project == "" {
+				return grants.grant(hostGrantPlugin+hostCommandsPlugin, hostCommandsPermissions)
+			}
+			// Legacy per-project grant path remains supported when a specific
+			// open project folder is passed.
 			real, ok := s.hostToolProject(project)
 			if !ok {
 				return errors.New("请选择一个已打开的项目")
 			}
 			return grants.grant(hostGrantProject+real, []string{"commands"})
 		}
+		s.closeHostTools()
 		var err error
 		if project == "" {
-			err = grants.revokeProjects()
+			err = errors.Join(grants.revokePlugin(hostCommandsPlugin), grants.revokeProjects())
 		} else {
 			err = grants.revoke(hostGrantProject + project)
 		}
 		if err != nil {
 			return err
 		}
-		s.closeHostTools()
 		return nil
 	}
 	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
@@ -384,16 +396,11 @@ func (s *Server) recordHostPluginOn(name string, on bool) error {
 	s.mu.Lock()
 	next := s.preferences
 	s.mu.Unlock()
-	off := hostPluginsOff(next)
-	if on && !slices.Contains(off, name) {
+	updated := pluginOffList(next, name, on)
+	if next.HostPluginsOff == updated {
 		return nil
 	}
-	off = slices.DeleteFunc(off, func(other string) bool { return other == name })
-	if !on {
-		off = append(off, name)
-		sort.Strings(off)
-	}
-	next.HostPluginsOff = strings.Join(off, ",")
+	next.HostPluginsOff = updated
 	if err := writePrivate(filepath.Join(s.profile, "workbench.json"), next); err != nil {
 		return err
 	}
@@ -401,6 +408,15 @@ func (s *Server) recordHostPluginOn(name string, on bool) error {
 	s.preferences.HostPluginsOff = next.HostPluginsOff
 	s.mu.Unlock()
 	return nil
+}
+
+func pluginOffList(p Preferences, name string, on bool) string {
+	off := slices.DeleteFunc(hostPluginsOff(p), func(other string) bool { return other == name })
+	if !on {
+		off = append(off, name)
+		sort.Strings(off)
+	}
+	return strings.Join(off, ",")
 }
 
 func (s *Server) getHostTools(w http.ResponseWriter, r *http.Request) {
@@ -412,8 +428,8 @@ func (s *Server) getHostTools(w http.ResponseWriter, r *http.Request) {
 // Only this computer's own window may: the tools act on this computer.
 func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Enabled *bool  `json:"enabled"`
-		Reload  bool   `json:"reload"`
+		Enabled        *bool  `json:"enabled"`
+		Reload         bool   `json:"reload"`
 		Install        string `json:"install"`
 		RestoreDefault string `json:"restore_default"`
 		Remove         string `json:"remove"`
@@ -426,8 +442,7 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 		Plugin string `json:"plugin"`
 		On     *bool  `json:"on"`
 		// Always, with Plugin, allows that plugin's tools without asking, or
-		// takes that back. For "commands" it can only be taken back: for
-		// every project, or for the one in Project.
+		// takes that back. Project selects a legacy per-project command grant.
 		Always  *bool  `json:"always"`
 		Project string `json:"project"`
 		// Settings, with Plugin, are values to keep for the plugin, by
@@ -459,25 +474,46 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "服务正在关闭", http.StatusServiceUnavailable)
 		return
 	}
-	if body.Enabled != nil && *body.Enabled != previous.HostTools {
-		next := previous
+	commandsSwitch := body.Plugin == hostCommandsPlugin && body.On != nil
+	if body.Plugin == hostCommandsPlugin && body.Always != nil && *body.Always &&
+		(commandsSwitch && !*body.On || body.Enabled != nil && !*body.Enabled) {
+		http.Error(w, "无法在停用主机模式的同时授予权限", http.StatusBadRequest)
+		return
+	}
+	next := previous
+	if body.Enabled != nil {
 		next.HostTools = *body.Enabled
+		if !next.HostTools {
+			next.HostPluginsOff = pluginOffList(next, hostCommandsPlugin, false)
+		}
+	}
+	if commandsSwitch {
+		next.HostPluginsOff = pluginOffList(next, hostCommandsPlugin, *body.On)
+	}
+	if commandsSwitch && !*body.On || body.Enabled != nil && !*body.Enabled {
+		if err := s.setHostPluginAlways(hostCommandsPlugin, "", false); err != nil {
+			requestError(w, err)
+			return
+		}
+	}
+	if next != previous {
 		if err := writePrivate(filepath.Join(s.profile, "workbench.json"), next); err != nil {
 			requestError(w, err)
 			return
 		}
 		s.mu.Lock()
-		s.preferences.HostTools = next.HostTools
+		s.preferences.HostTools, s.preferences.HostPluginsOff = next.HostTools, next.HostPluginsOff
 		s.mu.Unlock()
 	}
-	if body.Plugin != "" && body.Always != nil {
-		if err := s.setHostPluginAlways(body.Plugin, body.Project, *body.Always); err != nil {
+	if body.Plugin != "" && body.On != nil && !commandsSwitch {
+		if err := s.setHostPluginOn(body.Plugin, *body.On); err != nil {
 			requestError(w, err)
 			return
 		}
 	}
-	if body.Plugin != "" && body.On != nil {
-		if err := s.setHostPluginOn(body.Plugin, *body.On); err != nil {
+	grantAfterStart := body.Plugin == hostCommandsPlugin && body.Always != nil && *body.Always
+	if body.Plugin != "" && body.Always != nil && !grantAfterStart {
+		if err := s.setHostPluginAlways(body.Plugin, body.Project, *body.Always); err != nil {
 			requestError(w, err)
 			return
 		}
@@ -498,7 +534,7 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.RestoreDefault != "" {
-		if err := s.restoreDefaultPlugin(body.RestoreDefault, body.Replace); err != nil {
+		if err := s.bundledPlugins().restore(body.RestoreDefault, body.Replace); err != nil {
 			if ready || !s.hostToolsView().Enabled {
 				s.ensureHostTools()
 			}
@@ -520,14 +556,32 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 		_ = s.recordHostPluginOn(body.Remove, true)
 		_ = s.hostGrantStore().revokePlugin(body.Remove)
 		s.forgetPluginSettings(body.Remove)
-		s.markDefaultPluginDismissed(body.Remove, true)
+		s.bundledPlugins().markDismissed(body.Remove, true)
 	}
 	// New settings reach a program only when it starts again.
 	if body.Reload || body.Install != "" || body.RestoreDefault != "" || body.Plugin != "" && (body.On != nil || body.Settings != nil) {
 		s.closeHostTools()
 	}
+	var applyErr error
 	if ready || !s.hostToolsView().Enabled {
-		s.ensureHostTools()
+		applyErr = s.ensureHostTools()
+	}
+	if grantAfterStart {
+		if applyErr == nil {
+			applyErr = s.setHostPluginAlways(body.Plugin, body.Project, true)
+		}
+		if applyErr != nil && next != previous {
+			s.closeHostTools()
+			rollbackErr := writePrivate(filepath.Join(s.profile, "workbench.json"), previous)
+			s.mu.Lock()
+			s.preferences.HostTools, s.preferences.HostPluginsOff = previous.HostTools, previous.HostPluginsOff
+			s.mu.Unlock()
+			applyErr = errors.Join(applyErr, rollbackErr)
+		}
+	}
+	if applyErr != nil {
+		requestError(w, applyErr)
+		return
 	}
 	jsonReply(w, s.hostToolsView())
 }
@@ -538,6 +592,73 @@ type hostMarketCache struct {
 	entries []hostbridge.MarketEntry
 	fetched time.Time
 	err     error
+}
+
+type marketStatsCall struct {
+	done    chan struct{}
+	counts  map[string]int64
+	fetched time.Time
+	err     error
+}
+
+// hostMarketStatsCache holds optional download counts independently from
+// hostMarketCache and never holds mu across network I/O.
+type hostMarketStatsCache struct {
+	mu       sync.Mutex
+	counts   map[string]int64
+	fetched  time.Time
+	err      error
+	inFlight *marketStatsCall
+}
+
+func (c *hostMarketStatsCache) snapshot() map[string]int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.counts)
+}
+
+func (s *Server) hostMarketStatsEntries(ctx context.Context, refresh bool) (map[string]int64, time.Time, error) {
+	cache := &s.hostMarketStats
+	cache.mu.Lock()
+	if !refresh && !cache.fetched.IsZero() && time.Since(cache.fetched) < hostMarketMaxAge {
+		counts, fetched, err := maps.Clone(cache.counts), cache.fetched, cache.err
+		cache.mu.Unlock()
+		return counts, fetched, err
+	}
+	if !refresh && cache.inFlight != nil {
+		call, counts, fetched := cache.inFlight, maps.Clone(cache.counts), cache.fetched
+		cache.mu.Unlock()
+		select {
+		case <-call.done:
+			return maps.Clone(call.counts), call.fetched, call.err
+		case <-ctx.Done():
+			return counts, fetched, ctx.Err()
+		}
+	}
+	call := &marketStatsCall{done: make(chan struct{})}
+	cache.inFlight = call
+	cache.mu.Unlock()
+
+	// Every caller shares this read and its cached result: the request that
+	// happened to start it going away must not end it. FetchStats has its
+	// own timeout.
+	counts, err := hostbridge.CommunityMarket.FetchStats(context.WithoutCancel(ctx), hostMarketClient())
+
+	cache.mu.Lock()
+	if err == nil {
+		cache.counts = counts
+	}
+	cache.err = err
+	cache.fetched = time.Now()
+	call.counts = maps.Clone(cache.counts)
+	call.fetched = cache.fetched
+	call.err = err
+	if cache.inFlight == call {
+		cache.inFlight = nil
+	}
+	close(call.done)
+	cache.mu.Unlock()
+	return maps.Clone(call.counts), call.fetched, call.err
 }
 
 const hostMarketMaxAge = 5 * time.Minute
@@ -577,9 +698,9 @@ type hostMarketEntryView struct {
 	Author      *hostbridge.MarketAuthor            `json:"author,omitempty"`
 	I18n        map[string]hostbridge.LocalizedText `json:"i18n,omitempty"`
 	Permissions []string                            `json:"permissions"`
-	Categories  []string                 `json:"categories,omitempty"`
-	Kind        string                   `json:"kind,omitempty"`
-	Contributes *hostContributesView     `json:"contributes,omitempty"`
+	Categories  []string                            `json:"categories,omitempty"`
+	Kind        string                              `json:"kind,omitempty"`
+	Contributes *hostContributesView                `json:"contributes,omitempty"`
 	// Problem is why the plugin cannot be used with this application.
 	Problem   string `json:"problem,omitempty"`
 	Supported bool   `json:"supported"`
@@ -595,6 +716,8 @@ type hostMarketEntryView struct {
 	Platforms []string `json:"platforms,omitempty"`
 	// Source is the open-source project the plugin is built on.
 	Source *hostbridge.Source `json:"source,omitempty"`
+	// Downloads is the cumulative download count from the market stats table.
+	Downloads int64 `json:"downloads,omitempty"`
 }
 
 const (
@@ -640,6 +763,7 @@ func (s *Server) hostPluginIcon(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getHostMarket(w http.ResponseWriter, r *http.Request) {
 	entries, fetched, err := s.hostMarketEntries(r.Context(), r.URL.Query().Get("refresh") == "1")
+	downloads := s.hostMarketStats.snapshot()
 	view := struct {
 		Source  string `json:"source"`
 		Fetched string `json:"fetched"`
@@ -664,7 +788,7 @@ func (s *Server) getHostMarket(w http.ResponseWriter, r *http.Request) {
 		item := hostMarketEntryView{Name: entry.Name, DisplayName: entry.DisplayName, Version: entry.Version, Description: entry.Description, Author: entry.Author, I18n: entry.I18n,
 			Permissions: entry.Permissions, Categories: hostbridge.ShownCategories(entry.Categories), Kind: entry.Kind, Contributes: hostContributes(entry.Contributes), Problem: hostPluginUnavailable(unavailable),
 			Supported: entry.Supported() && unavailable == "", Bytes: entry.Bytes, Icon: entry.Icon != "",
-			Runtime: entry.Runtime, Platforms: platforms, Source: entry.Source}
+			Runtime: entry.Runtime, Platforms: platforms, Source: entry.Source, Downloads: downloads[entry.Name]}
 		if manifest, err := hostbridge.LoadManifest(filepath.Join(s.hostPluginDir(), entry.Name)); err == nil {
 			item.InstalledVersion = manifest.Version
 			item.Update = manifest.Version != entry.Version
@@ -678,6 +802,24 @@ func (s *Server) getHostMarket(w http.ResponseWriter, r *http.Request) {
 		s.refreshGuestMarketCatalogAsync()
 	}
 	jsonReply(w, view)
+}
+
+func (s *Server) getHostMarketStats(w http.ResponseWriter, r *http.Request) {
+	counts, fetched, err := s.hostMarketStatsEntries(r.Context(), r.URL.Query().Get("refresh") == "1")
+	if err != nil {
+		diagnostics.Log("warn", "host-tools", fmt.Sprintf("market stats error=%v", err))
+	}
+	if counts == nil {
+		counts = map[string]int64{}
+	}
+	reply := struct {
+		Fetched   string           `json:"fetched,omitempty"`
+		Downloads map[string]int64 `json:"downloads"`
+	}{Downloads: counts}
+	if !fetched.IsZero() {
+		reply.Fetched = fetched.UTC().Format(time.RFC3339)
+	}
+	jsonReply(w, reply)
 }
 
 // installFromMarket installs the named plugin from the community list. With

@@ -17,15 +17,15 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 	"github.com/lima-vm/sshocker/pkg/reversesshfs"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/paths"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
-const guestHelper = "/usr/local/lib/cage-runtime"
+const guestHelper = "/usr/local/lib/container-runtime"
 
 type networkRecord struct {
 	ContainerID     string `json:"container_id"`
@@ -126,7 +126,7 @@ func (r *Runtime) Start(ctx context.Context, configPath string, log io.Writer) e
 		if err := r.updateResources(ctx, inspection.State.ContainerID); err != nil {
 			return err
 		}
-		if _, err := r.output(ctx, "start", inspection.State.ContainerID); err != nil {
+		if err := r.startExisting(ctx, inspection.State.ContainerID, log); err != nil {
 			return err
 		}
 	}

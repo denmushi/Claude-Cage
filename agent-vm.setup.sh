@@ -129,66 +129,106 @@ HAS_CLAUDE=0 HAS_OPENCODE=0 HAS_CODEX=0 HAS_VIBE=0
 # is not on PATH, which ~/.zshenv only sets for the next ones.
 export PATH="$HOME/.local/bin:$PATH"
 
-# Behind a proxy: Lima copies the host's proxy settings into /etc/environment,
-# which ssh sessions (this script, `agent-vm shell`) load. sudo drops them
-# (env_reset), and Debian's sudo does not read that file, so every `sudo
-# apt-get` below went out without the proxy and failed (#25). Keeping them
-# through sudo covers this script and every VM cloned from this base. Checked
-# with visudo before it is installed: a broken sudoers file breaks sudo.
-printf 'Defaults env_keep += "http_proxy https_proxy ftp_proxy no_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY"\n' \
-  > /tmp/agent-vm-proxy.sudoers
-sudo visudo -cqf /tmp/agent-vm-proxy.sudoers
-sudo install -m 0440 -o root -g root /tmp/agent-vm-proxy.sudoers /etc/sudoers.d/10-agent-vm-proxy
-rm -f /tmp/agent-vm-proxy.sudoers
-
-# Disable needrestart's interactive prompts
-sudo mkdir -p /etc/needrestart/conf.d
-echo '$nrconf{restart} = '"'"'a'"'"';' | sudo tee /etc/needrestart/conf.d/no-prompt.conf > /dev/null
-
-# Base packages always installed: core CLI tools plus the dev libraries needed
-# to compile Ruby/Python/Node versions via mise (kept here so that toggling a
-# language off doesn't strip the libs the user may still want to build with).
-# sshfs: the project VMs use Lima's reverse-sshfs when it can keep .git
-# read-only. Lima would install it on each clone's first boot otherwise.
-#
-# Every install passes --no-install-recommends. Recommends pulled in hundreds
-# of MB nobody uses here (Chromium alone brought printer config, Samba,
-# avahi-daemon, upower, Vulkan drivers), some of them running daemons. The
-# recommended packages that are used are listed by name instead.
-echo "Installing base packages..."
-if [[ "${CLAUDE_CAGE:-}" == 1 ]]; then
-  # This runs in the guest, through its configured DNS and proxy-only route.
-  package_host=$(. /etc/os-release; if [ "$ID" = ubuntu ]; then printf '%s' archive.ubuntu.com; else printf '%s' deb.debian.org; fi)
-  echo "Checking guest DNS for system packages..."
-  if ! timeout 15 getent ahostsv4 mirrors.nju.edu.cn >/dev/null &&
-     ! timeout 15 getent ahostsv4 mirrors.ustc.edu.cn >/dev/null &&
-     ! timeout 15 getent ahostsv4 "$package_host" >/dev/null; then
-    echo 'Guest DNS could not resolve the system download sources. Check Cage Network & Proxy / DNS settings, apply and retry.' >&2
-    exit 1
+# Only the resumable build supplies a revision. The file is data, never
+# sourced. Keep it on the unfinished disk so a different disk starts clean.
+setup_progress="$HOME/.cache/workbench/package-setup"
+setup_steps=""
+if [[ -n "${setup_revision:-}" ]]; then
+  mkdir -p "${setup_progress%/*}"
+  if [[ -f "$setup_progress" ]] && read -r saved_revision saved_steps < "$setup_progress" && [[ "$saved_revision" == "$setup_revision" ]]; then
+    setup_steps="$saved_steps"
   fi
 fi
-apt_get update
-apt_get install -y --no-install-recommends \
-  git curl jq zsh \
-  wget build-essential pkgconf patch \
-  ripgrep fd-find htop \
-  unzip zip \
-  ca-certificates sshfs \
-  libssl-dev libreadline-dev zlib1g-dev libyaml-dev libffi-dev
 
-# Cage's download inactivity monitor needs Python even when an optional
-# language preinstall is disabled. Keep standalone agent-vm choices intact.
-if [[ "${CLAUDE_CAGE:-}" == 1 ]]; then
-  apt_get install -y --no-install-recommends python3
-fi
+setup_done() {
+  local tool
+  [[ -n "${setup_revision:-}" && " $setup_steps " == *" $1 "* ]] || return 1
+  # A previous stage can have completed just before the build lost power.
+  # Check the installed programs as well as the record of success.
+  case "$1" in
+    base)
+      for tool in git curl jq python3; do command -v "$tool" >/dev/null || return 1; done
+      ;;
+    python) command -v python3 >/dev/null && command -v pip3 >/dev/null ;;
+    shell) [[ -s "$HOME/.zshenv" && -s "$HOME/.zshrc" ]] ;;
+    mise) MISE_DISABLE_UPDATE_WARNING=1 "$HOME/.local/bin/mise" --version </dev/null >/dev/null ;;
+    node) node --version </dev/null | grep -q '^v24\.' && command -v npm >/dev/null ;;
+    chromium) [[ -x /usr/bin/chromium ]] && dpkg-query -W -f='${Status}' chromium-l10n | grep -qx 'install ok installed' ;;
+    gh) gh --version </dev/null >/dev/null ;;
+    claude) DISABLE_AUTOUPDATER=1 "$HOME/.local/bin/claude" --version </dev/null >/dev/null ;;
+    editor) code-server --version --config /dev/null </dev/null >/dev/null && [[ -s "$HOME/.local/share/code-server/Machine/settings.json" ]] ;;
+    *) return 1 ;;
+  esac
+}
 
-# sshfs 3.7.6 (and Debian's 3.7.3-1.2~deb13u1) refuses symlinks whose target
-# is absolute or contains "..", with EPERM: contain_symlinks, on by default
-# (CVE-2026-47187). That breaks every node_modules/.bin link in a share. It
-# protects a client from a rogue SFTP server; here the server is the user's
-# own host, and a link followed in the VM only reaches the VM's files. Lima
-# runs `sshfs` from PATH and takes no extra option, so the wrapper adds it.
-sudo tee /usr/local/bin/sshfs > /dev/null <<'EOF'
+setup_finished() {
+  [[ -n "${setup_revision:-}" ]] || return 0
+  if [[ " $setup_steps " != *" $1 "* ]]; then setup_steps="${setup_steps:+$setup_steps }$1"; fi
+  printf '%s %s\n' "$setup_revision" "$setup_steps" > "$setup_progress.new"
+  mv -f "$setup_progress.new" "$setup_progress"
+}
+
+if ! setup_done base; then
+  # Behind a proxy: Lima copies the host's proxy settings into /etc/environment,
+  # which ssh sessions (this script, `agent-vm shell`) load. sudo drops them
+  # (env_reset), and Debian's sudo does not read that file, so every `sudo
+  # apt-get` below went out without the proxy and failed (#25). Keeping them
+  # through sudo covers this script and every VM cloned from this base. Checked
+  # with visudo before it is installed: a broken sudoers file breaks sudo.
+  printf 'Defaults env_keep += "http_proxy https_proxy ftp_proxy no_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY"\n' \
+    > /tmp/agent-vm-proxy.sudoers
+  sudo visudo -cqf /tmp/agent-vm-proxy.sudoers
+  sudo install -m 0440 -o root -g root /tmp/agent-vm-proxy.sudoers /etc/sudoers.d/10-agent-vm-proxy
+  rm -f /tmp/agent-vm-proxy.sudoers
+
+  # Disable needrestart's interactive prompts
+  sudo mkdir -p /etc/needrestart/conf.d
+  echo '$nrconf{restart} = '"'"'a'"'"';' | sudo tee /etc/needrestart/conf.d/no-prompt.conf > /dev/null
+
+  # Base packages always installed: core CLI tools plus the dev libraries needed
+  # to compile Ruby/Python/Node versions via mise (kept here so that toggling a
+  # language off doesn't strip the libs the user may still want to build with).
+  # sshfs: the project VMs use Lima's reverse-sshfs when it can keep .git
+  # read-only. Lima would install it on each clone's first boot otherwise.
+  #
+  # Every install passes --no-install-recommends. Recommends pulled in hundreds
+  # of MB nobody uses here (Chromium alone brought printer config, Samba,
+  # avahi-daemon, upower, Vulkan drivers), some of them running daemons. The
+  # recommended packages that are used are listed by name instead.
+  echo "Installing base packages..."
+  if [[ "${CLAUDE_CAGE:-}" == 1 ]]; then
+    # This runs in the guest, through its configured DNS and proxy-only route.
+    package_host=$(. /etc/os-release; if [ "$ID" = ubuntu ]; then printf '%s' archive.ubuntu.com; else printf '%s' deb.debian.org; fi)
+    echo "Checking guest DNS for system packages..."
+    if ! timeout 15 getent ahostsv4 mirrors.nju.edu.cn >/dev/null &&
+       ! timeout 15 getent ahostsv4 mirrors.ustc.edu.cn >/dev/null &&
+       ! timeout 15 getent ahostsv4 "$package_host" >/dev/null; then
+      echo 'Guest DNS could not resolve the system download sources. Check Cage Network & Proxy / DNS settings, apply and retry.' >&2
+      exit 1
+    fi
+  fi
+  apt_get update
+  apt_get install -y --no-install-recommends \
+    git curl jq zsh \
+    wget build-essential pkgconf patch \
+    ripgrep fd-find htop \
+    unzip zip \
+    ca-certificates sshfs \
+    libssl-dev libreadline-dev zlib1g-dev libyaml-dev libffi-dev
+
+  # Cage's download inactivity monitor needs Python even when an optional
+  # language preinstall is disabled. Keep standalone agent-vm choices intact.
+  if [[ "${CLAUDE_CAGE:-}" == 1 ]]; then
+    apt_get install -y --no-install-recommends python3
+  fi
+
+  # sshfs 3.7.6 (and Debian's 3.7.3-1.2~deb13u1) refuses symlinks whose target
+  # is absolute or contains "..", with EPERM: contain_symlinks, on by default
+  # (CVE-2026-47187). That breaks every node_modules/.bin link in a share. It
+  # protects a client from a rogue SFTP server; here the server is the user's
+  # own host, and a link followed in the VM only reaches the VM's files. Lima
+  # runs `sshfs` from PATH and takes no extra option, so the wrapper adds it.
+  sudo tee /usr/local/bin/sshfs > /dev/null <<'EOF'
 #!/bin/sh
 # Installed by agent-vm: see agent-vm.setup.sh.
 if /usr/bin/sshfs -h 2>&1 | grep -q no_contain_symlinks; then
@@ -196,12 +236,15 @@ if /usr/bin/sshfs -h 2>&1 | grep -q no_contain_symlinks; then
 fi
 exec /usr/bin/sshfs "$@"
 EOF
-sudo chmod 755 /usr/local/bin/sshfs
+  sudo chmod 755 /usr/local/bin/sshfs
+  setup_finished base
+fi
 
-if [[ "$INSTALL_PYTHON" == "1" ]]; then
+if [[ "$INSTALL_PYTHON" == "1" ]] && ! setup_done python; then
   echo "Installing Python 3..."
   # python3-dev: headers for pip builds of C extensions.
   apt_get install -y --no-install-recommends python3 python3-pip python3-venv python3-dev
+  setup_finished python
 fi
 
 if [[ "$INSTALL_RUBY" == "1" ]]; then
@@ -222,43 +265,49 @@ if [[ "$INSTALL_RUST" == "1" ]]; then
   echo 'export PATH=$HOME/.cargo/bin:$PATH' >> ~/.zshenv
 fi
 
-# Set zsh as default shell
-sudo chsh -s /usr/bin/zsh "$(whoami)"
+if ! setup_done shell; then
+  # Set zsh as default shell
+  sudo chsh -s /usr/bin/zsh "$(whoami)"
 
-# Always set the VM prompt and put ~/.local/bin on PATH (mise installs there;
-# Vibe's installer puts `vibe`/`vibe-acp` there too).
-#
-# PATH additions go in ~/.zshenv only: every zsh reads it, and nothing in
-# Debian 13's /etc/zsh/{zprofile,zshrc} resets PATH afterwards.
-echo 'export PS1="%1~%% "' >> ~/.zshrc
+  # Always set the VM prompt and put ~/.local/bin on PATH (mise installs there;
+  # Vibe's installer puts `vibe`/`vibe-acp` there too).
+  #
+  # PATH additions go in ~/.zshenv only: every zsh reads it, and nothing in
+  # Debian 13's /etc/zsh/{zprofile,zshrc} resets PATH afterwards.
+  echo 'export PS1="%1~%% "' >> ~/.zshrc
 
-# Shell history, kept across sessions and restarts: zsh saves none unless told
-# where (#20). It lives on the VM's disk, where the agent can read it, like
-# everything else there. A command started with a space is left out of it.
-cat >> ~/.zshrc <<'ZSHRC'
+  # Shell history, kept across sessions and restarts: zsh saves none unless told
+  # where (#20). It lives on the VM's disk, where the agent can read it, like
+  # everything else there. A command started with a space is left out of it.
+  cat >> ~/.zshrc <<'ZSHRC'
 HISTFILE=~/.zsh_history
 HISTSIZE=10000
 SAVEHIST=10000
 setopt INC_APPEND_HISTORY HIST_IGNORE_DUPS HIST_IGNORE_SPACE
 ZSHRC
-echo 'export PATH=$HOME/.local/bin:$PATH' >> ~/.zshenv
+  echo 'export PATH=$HOME/.local/bin:$PATH' >> ~/.zshenv
 
-# Auto-source ~/.agent-vm.env if present. The host pushes ~/.agent-vm/env into
-# this path on every `agent-vm` invocation (see _agent_vm_ensure_running), so
-# tokens/API keys defined there propagate to every shell in the VM. `set -a`
-# auto-exports each KEY=value line, so the file content stays a plain dotenv.
-echo '[ -f "$HOME/.agent-vm.env" ] && { set -a; . "$HOME/.agent-vm.env"; set +a; }' >> ~/.zshenv
-
-# Install mise (polyglot version manager for Ruby, Python, Node, etc.).
-# Always installed so users can `mise install ruby@latest`, etc., even when
-# they've opted out of preinstalled Node.
-echo "Installing mise..."
-if [[ "${CLAUDE_CAGE:-}" == "1" ]]; then
-  cage_install_tool mise
-else
-  curl -fsSL https://mise.run | sh
+  # Auto-source ~/.agent-vm.env if present. The host pushes ~/.agent-vm/env into
+  # this path on every `agent-vm` invocation (see _agent_vm_ensure_running), so
+  # tokens/API keys defined there propagate to every shell in the VM. `set -a`
+  # auto-exports each KEY=value line, so the file content stays a plain dotenv.
+  echo '[ -f "$HOME/.agent-vm.env" ] && { set -a; . "$HOME/.agent-vm.env"; set +a; }' >> ~/.zshenv
+  setup_finished shell
 fi
-echo 'eval "$(~/.local/bin/mise activate zsh)"' >> ~/.zshenv
+
+if ! setup_done mise; then
+  # Install mise (polyglot version manager for Ruby, Python, Node, etc.).
+  # Always installed so users can `mise install ruby@latest`, etc., even when
+  # they've opted out of preinstalled Node.
+  echo "Installing mise..."
+  if [[ "${CLAUDE_CAGE:-}" == "1" ]]; then
+    cage_install_tool mise
+  else
+    curl -fsSL https://mise.run | sh
+  fi
+  echo 'eval "$(~/.local/bin/mise activate zsh)"' >> ~/.zshenv
+  setup_finished mise
+fi
 
 if [[ "$INSTALL_DOCKER" == "1" ]]; then
   # Install Docker from official repo (includes docker compose)
@@ -278,7 +327,7 @@ if [[ "$INSTALL_DOCKER" == "1" ]]; then
   sudo usermod -aG docker "$(whoami)"
 fi
 
-if [[ "$INSTALL_NODE" == "1" ]]; then
+if [[ "$INSTALL_NODE" == "1" ]] && ! setup_done node; then
   # Install Node.js 24 LTS (needed for MCP servers and Codex CLI)
   # The NodeSource repo is set up by hand, as their setup_24.x script does,
   # rather than piping that script to a root shell: it also installs gnupg
@@ -292,9 +341,10 @@ if [[ "$INSTALL_NODE" == "1" ]]; then
   printf 'Package: nodejs\nPin: origin deb.nodesource.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/nodejs > /dev/null
   apt_get update
   apt_get install -y --no-install-recommends nodejs
+  setup_finished node
 fi
 
-if [[ "$INSTALL_CHROMIUM" == "1" ]]; then
+if [[ "$INSTALL_CHROMIUM" == "1" ]] && ! setup_done chromium; then
   # Install Chromium and dependencies for headless browsing
   echo "Installing Chromium..."
   # xauth: xvfb-run needs it, and it is only a Recommends of xvfb.
@@ -302,7 +352,6 @@ if [[ "$INSTALL_CHROMIUM" == "1" ]]; then
   # sans-serif and serif to Liberation Mono.
   # Disposable browser contexts use the application locale's language defaults.
   # Debian ships the non-English locale resources in this separate package.
-  chromium_binary=/usr/bin/chromium
   chromium_packages=(chromium chromium-l10n fonts-liberation fonts-dejavu-core xvfb xauth)
   if [[ "${CLAUDE_CAGE:-}" == 1 ]]; then
     cage_cache_chromium --no-install-recommends "${chromium_packages[@]}"
@@ -311,12 +360,13 @@ if [[ "$INSTALL_CHROMIUM" == "1" ]]; then
   sudo mkdir -p /opt/google/chrome
   for alias in /usr/bin/google-chrome /usr/bin/google-chrome-stable /opt/google/chrome/chrome; do
     if [[ ! -e $alias && ! -L $alias ]]; then
-      sudo ln -s "$chromium_binary" "$alias"
+      sudo ln -s /usr/bin/chromium "$alias"
     fi
   done
+  setup_finished chromium
 fi
 
-if [[ "$INSTALL_GH" == "1" ]]; then
+if [[ "$INSTALL_GH" == "1" ]] && ! setup_done gh; then
   # Announce the stage before downloading so a download failure is not
   # attributed to the previous component.
   echo "Installing GitHub CLI..."
@@ -331,9 +381,10 @@ if [[ "$INSTALL_GH" == "1" ]]; then
     apt_get update
     apt_get install -y --no-install-recommends gh
   fi
+  setup_finished gh
 fi
 
-if [[ "$INSTALL_CLAUDE" == "1" ]]; then
+if [[ "$INSTALL_CLAUDE" == "1" ]] && ! setup_done claude; then
   echo "Installing Claude Code..."
   if [[ "${CLAUDE_CAGE:-}" == "1" ]]; then
     # Resolve the official npm latest version when the guest installs it.
@@ -343,6 +394,7 @@ if [[ "$INSTALL_CLAUDE" == "1" ]]; then
     curl -fsSL https://claude.ai/install.sh | bash
   fi
   echo 'export PATH=$HOME/.claude/local/bin:$PATH' >> ~/.zshenv
+  setup_finished claude
 fi
 
 if [[ "$HAS_CLAUDE" == "1" ]]; then
@@ -493,9 +545,11 @@ code_server_schemas() {
       seen[$u]=1
       n=$((n + 1))
       urls[$n]="$u"
-      # Fetched where json.schemastore.org redirects to, stored under the URL
-      # the editor asks for.
-      fetch+=(-o "$dir/$n.json" "${u/#https:\/\/json.schemastore.org\//https://www.schemastore.org/}")
+      # Fetched where json.schemastore.org, and json-schema.org's plain HTTP
+      # (the draft-07 meta-schema), redirect to, stored under the URL the
+      # editor asks for.
+      f="${u/#https:\/\/json.schemastore.org\//https://www.schemastore.org/}"
+      fetch+=(-o "$dir/$n.json" "${f/#http:\/\/json-schema.org\//https://json-schema.org/}")
     done
     # Each file checked below: one failed download fails curl as a whole.
     [[ ${#fetch[@]} -eq 0 ]] || curl -fsSL --max-time 30 --parallel --parallel-max 8 "${fetch[@]}" </dev/null || true
@@ -521,7 +575,7 @@ code_server_schemas() {
   rm -rf "$dir"
 }
 
-if [[ "$INSTALL_CODE_SERVER" == "1" ]]; then
+if [[ "$INSTALL_CODE_SERVER" == "1" ]] && ! setup_done editor; then
   # The editor of `agent-vm code` (internal/cli/code.go). No password here: every VM
   # is a copy of this disk, so each one makes its own on first use.
   echo "Installing code-server..."
@@ -611,6 +665,7 @@ if [[ "$INSTALL_CODE_SERVER" == "1" ]]; then
   fi
   # Written by code-server on its first run, with a password of its own.
   rm -rf "$HOME/.config/code-server"
+  setup_finished editor
 fi
 
 # Wire one stdio MCP server into every installed agent's config. Each agent
@@ -727,7 +782,7 @@ if [[ "$INSTALL_MCP_PLAYWRIGHT" == "1" ]] && any_agent_installed; then
   if [[ "$INSTALL_NODE" == "1" && "$INSTALL_CHROMIUM" == "1" ]]; then
     configure_mcp playwright env PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
       npx -y @playwright/mcp@latest --headless --isolated \
-      --executable-path "$chromium_binary"
+      --executable-path /usr/bin/chromium
   else
     echo "Skipping Playwright MCP config: requires Node.js and Chromium." >&2
   fi

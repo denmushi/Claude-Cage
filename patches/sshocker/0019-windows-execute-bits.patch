@@ -1,0 +1,607 @@
+diff --git a/pkg/reversesshfs/guestlink_nonwindows.go b/pkg/reversesshfs/guestlink_nonwindows.go
+index de30c8fd..d9cb00c8 100644
+--- a/pkg/reversesshfs/guestlink_nonwindows.go
++++ b/pkg/reversesshfs/guestlink_nonwindows.go
+@@ -4,10 +4,12 @@ package reversesshfs
+ 
+ import "os"
+ 
+-func (h *rootedHandlers) guestLinkTarget(string, os.FileInfo) (string, bool, error) {
+-	return "", false, nil
++func (h *rootedHandlers) guestStat(_ string, fi os.FileInfo) (os.FileInfo, error) {
++	return fi, nil
+ }
+ 
++func guestFstat(_ *os.File, fi os.FileInfo) os.FileInfo { return fi }
++
+ func rejectGuestLinkFile(*os.File, os.FileInfo) error { return nil }
+ 
+-func presentGuestLinks(*os.File, []os.FileInfo) error { return nil }
++func presentGuestEntries(*os.File, []os.FileInfo) error { return nil }
+diff --git a/pkg/reversesshfs/guestlink_windows.go b/pkg/reversesshfs/guestlink_windows.go
+index 97060b16..44c79e84 100644
+--- a/pkg/reversesshfs/guestlink_windows.go
++++ b/pkg/reversesshfs/guestlink_windows.go
+@@ -19,12 +19,14 @@ import (
+ // along with the file. The SFTP client cannot read or write EAs as file data.
+ const (
+ 	guestLinkEA        = "SSHFS.SYMLINK"
++	guestExecEA        = "SSHFS.EXEC"
+ 	guestLinkMaxTarget = 4095
+ 	fullEAHeader       = 8
+ )
+ 
+ var (
+ 	queryGuestEA    = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryEaFile")
++	setGuestEA      = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtSetEaFile")
+ 	reopenGuestFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
+ )
+ 
+@@ -50,11 +52,7 @@ func (h *rootedHandlers) symlink(r *sftp.Request) error {
+ 	if err := h.guardAt(parent, base, true); err != nil {
+ 		return err
+ 	}
+-	ea := make([]byte, fullEAHeader+len(guestLinkEA)+1+len(target))
+-	ea[5] = byte(len(guestLinkEA))
+-	binary.LittleEndian.PutUint16(ea[6:8], uint16(len(target)))
+-	copy(ea[fullEAHeader:], guestLinkEA)
+-	copy(ea[fullEAHeader+len(guestLinkEA)+1:], target)
++	ea := guestAttribute(guestLinkEA, []byte(target))
+ 	fh, err := ntCreateWithEA(parent, base, windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_EA,
+ 		windows.FILE_ATTRIBUTE_SYSTEM, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE,
+ 		windows.OBJ_DONT_REPARSE, ea)
+@@ -64,46 +62,82 @@ func (h *rootedHandlers) symlink(r *sftp.Request) error {
+ 	return windows.CloseHandle(fh)
+ }
+ 
++// Do not open reparse points (including cloud placeholders) to look
++// for local execution metadata during a stat or directory scan.
++func guestRegularFile(fi os.FileInfo) bool {
++	info, ok := fi.Sys().(*syscall.Win32FileAttributeData)
++	return ok && fi.Mode().IsRegular() && info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DEVICE) == 0
++}
++
+ func isGuestLinkCandidate(fi os.FileInfo) bool {
+ 	info, ok := fi.Sys().(*syscall.Win32FileAttributeData)
+ 	return ok && fi.Mode().IsRegular() &&
+ 		info.FileAttributes&(windows.FILE_ATTRIBUTE_SYSTEM|windows.FILE_ATTRIBUTE_REPARSE_POINT) == windows.FILE_ATTRIBUTE_SYSTEM
+ }
+ 
+-func queryLinkTarget(fh windows.Handle) (string, bool, error) {
+-	// FILE_GET_EA_INFORMATION is a 4-byte next offset, a byte name
+-	// length, and the NUL-terminated name. Request only our EA.
+-	var name [5 + len(guestLinkEA) + 1]byte
+-	name[4] = byte(len(guestLinkEA))
+-	copy(name[5:], guestLinkEA)
+-	var result [fullEAHeader + len(guestLinkEA) + 1 + guestLinkMaxTarget]byte
++func guestAttribute(key string, data []byte) []byte {
++	ea := make([]byte, fullEAHeader+len(key)+1+len(data))
++	ea[5] = byte(len(key))
++	binary.LittleEndian.PutUint16(ea[6:8], uint16(len(data)))
++	copy(ea[fullEAHeader:], key)
++	copy(ea[fullEAHeader+len(key)+1:], data)
++	return ea
++}
++
++func readGuestAttribute(fh windows.Handle, key string, result []byte) ([]byte, error) {
++	value, err := queryAttribute(fh, key, result)
++	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
++		return value, err
++	}
++	// A write-only FSTAT or SETSTAT handle lacks FILE_READ_EA. Reopen
++	// the same object, even if its original name now points elsewhere.
++	reopened, _, callErr := reopenGuestFile.Call(uintptr(fh), uintptr(windows.FILE_READ_EA),
++		uintptr(fileShareAll), uintptr(windows.FILE_FLAG_OPEN_REPARSE_POINT))
++	if windows.Handle(reopened) == windows.InvalidHandle {
++		return nil, callErr
++	}
++	defer windows.CloseHandle(windows.Handle(reopened))
++	return queryAttribute(windows.Handle(reopened), key, result)
++}
++
++func queryAttribute(fh windows.Handle, key string, result []byte) ([]byte, error) {
++	// FILE_GET_EA_INFORMATION contains a 4-byte next offset, a byte name
++	// length and the NUL-terminated name. Request only the named EA.
++	name := make([]byte, 5+len(key)+1)
++	name[4] = byte(len(key))
++	copy(name[5:], key)
+ 	var status windows.IO_STATUS_BLOCK
+ 	code, _, _ := queryGuestEA.Call(uintptr(fh), uintptr(unsafe.Pointer(&status)),
+ 		uintptr(unsafe.Pointer(&result[0])), uintptr(len(result)), 1,
+ 		uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)), 0, 1)
+-	runtime.KeepAlive(&name)
+-	runtime.KeepAlive(&result)
++	runtime.KeepAlive(name)
++	runtime.KeepAlive(result)
+ 	runtime.KeepAlive(&status)
+ 	switch e := windows.NTStatus(code); e {
+ 	case 0:
+ 	case windows.STATUS_NO_EAS_ON_FILE, windows.STATUS_NONEXISTENT_EA_ENTRY, windows.STATUS_EAS_NOT_SUPPORTED:
+-		return "", false, nil
++		return nil, nil
+ 	default:
+-		return "", false, ntError(e)
++		return nil, ntError(e)
+ 	}
+-	start := fullEAHeader + len(guestLinkEA) + 1
++	start := fullEAHeader + len(key) + 1
+ 	end := start + int(binary.LittleEndian.Uint16(result[6:8]))
+-	if int(result[5]) != len(guestLinkEA) ||
+-		string(result[fullEAHeader:start-1]) != guestLinkEA || result[start-1] != 0 ||
++	if int(result[5]) != len(key) ||
++		string(result[fullEAHeader:start-1]) != key || result[start-1] != 0 ||
+ 		end > len(result) || uintptr(end) > status.Information {
+-		return "", false, os.ErrInvalid
++		return nil, os.ErrInvalid
+ 	}
+-	if end == start {
+-		// A named EA query can return a zero-length value for an absent
+-		// name when the file has other extended attributes.
+-		return "", false, nil
++	// An absent name may have length zero when the file has other EAs.
++	return result[start:end], nil
++}
++
++func queryLinkTarget(fh windows.Handle) (string, bool, error) {
++	var result [fullEAHeader + len(guestLinkEA) + 1 + guestLinkMaxTarget]byte
++	data, err := readGuestAttribute(fh, guestLinkEA, result[:])
++	if err != nil || len(data) == 0 {
++		return "", false, err
+ 	}
+-	target := string(result[start:end])
++	target := string(data)
+ 	if strings.ContainsRune(target, 0) {
+ 		return "", false, os.ErrInvalid
+ 	}
+@@ -112,17 +146,6 @@ func queryLinkTarget(fh windows.Handle) (string, bool, error) {
+ 
+ func rejectGuestLinkTarget(fh windows.Handle) error {
+ 	_, ok, err := queryLinkTarget(fh)
+-	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+-		// Write-only handles need not have FILE_READ_EA. Ask for it only
+-		// on a candidate and keep the same file identity by using ReOpenFile.
+-		reopened, _, callErr := reopenGuestFile.Call(uintptr(fh), uintptr(windows.FILE_READ_EA),
+-			uintptr(fileShareAll), uintptr(windows.FILE_FLAG_OPEN_REPARSE_POINT))
+-		if windows.Handle(reopened) == windows.InvalidHandle {
+-			return callErr
+-		}
+-		defer windows.CloseHandle(windows.Handle(reopened))
+-		_, ok, err = queryLinkTarget(windows.Handle(reopened))
+-	}
+ 	if ok {
+ 		return errDenied
+ 	}
+@@ -149,46 +172,110 @@ func rejectGuestLinkHandle(fh windows.Handle) error {
+ 	return rejectGuestLinkTarget(fh)
+ }
+ 
+-func (h *rootedHandlers) guestLinkTarget(rel string, fi os.FileInfo) (string, bool, error) {
+-	if !isGuestLinkCandidate(fi) {
+-		return "", false, nil
++// The file owns the three execute bits, never a path or a mount session.
++// Do not infer execution from an extension, content, or Windows ACL.
++func execAttribute(mode uint32) []byte {
++	if bits := byte(mode & 0o111); bits != 0 {
++		return guestAttribute(guestExecEA, []byte{bits})
++	}
++	return guestAttribute(guestExecEA, nil) // zero length deletes only this EA
++}
++
++func setGuestExecute(fh windows.Handle, mode uint32) error {
++	ea := execAttribute(mode)
++	var status windows.IO_STATUS_BLOCK
++	code, _, _ := setGuestEA.Call(uintptr(fh), uintptr(unsafe.Pointer(&status)),
++		uintptr(unsafe.Pointer(&ea[0])), uintptr(len(ea)))
++	runtime.KeepAlive(ea)
++	runtime.KeepAlive(&status)
++	switch e := windows.NTStatus(code); e {
++	case 0:
++		return nil
++	case windows.STATUS_NO_EAS_ON_FILE, windows.STATUS_NONEXISTENT_EA_ENTRY, windows.STATUS_EAS_NOT_SUPPORTED:
++		if mode&0o111 == 0 {
++			return nil
++		}
++	}
++	return ntError(windows.NTStatus(code))
++}
++
++type guestExecInfo struct {
++	os.FileInfo
++	bits os.FileMode
++}
++
++func (fi guestExecInfo) Mode() os.FileMode { return fi.FileInfo.Mode() | fi.bits }
++
++func guestExec(fh windows.Handle, fi os.FileInfo) os.FileInfo {
++	var result [fullEAHeader + len(guestExecEA) + 1 + 1]byte
++	b, err := readGuestAttribute(fh, guestExecEA, result[:])
++	if err != nil || len(b) != 1 || b[0]&^0o111 != 0 {
++		return fi
++	}
++	return guestExecInfo{fi, os.FileMode(b[0])}
++}
++
++func guestFstat(f *os.File, fi os.FileInfo) os.FileInfo {
++	if guestRegularFile(fi) {
++		fi = guestExec(windows.Handle(f.Fd()), fi)
++		runtime.KeepAlive(f)
++	}
++	return fi
++}
++
++func guestInfo(fh windows.Handle, fi os.FileInfo) (os.FileInfo, error) {
++	if isGuestLinkCandidate(fi) {
++		target, ok, err := queryLinkTarget(fh)
++		if err != nil {
++			return nil, err
++		}
++		if ok {
++			return guestLinkInfo{fi, target}, nil
++		}
++	}
++	return guestExec(fh, fi), nil
++}
++
++func (h *rootedHandlers) guestStat(rel string, fi os.FileInfo) (os.FileInfo, error) {
++	if !guestRegularFile(fi) {
++		return fi, nil
+ 	}
+ 	f, err := h.root.Open(rel)
+ 	if err != nil {
+-		return "", false, err
++		if !isGuestLinkCandidate(fi) {
++			return fi, nil // cannot establish execute permission
++		}
++		return nil, err
+ 	}
+ 	defer f.Close()
+ 	current, err := f.Stat()
+ 	if err != nil {
+-		return "", false, err
++		return nil, err
+ 	}
+ 	if !os.SameFile(fi, current) {
+-		return "", false, os.ErrNotExist
++		return nil, os.ErrNotExist
+ 	}
+-	return queryLinkTarget(windows.Handle(f.Fd()))
++	return guestInfo(windows.Handle(f.Fd()), fi)
+ }
+ 
+-func presentGuestLinks(dir *os.File, entries []os.FileInfo) error {
++func presentGuestEntries(dir *os.File, entries []os.FileInfo) error {
+ 	for i, fi := range entries {
+-		if !isGuestLinkCandidate(fi) {
++		if !guestRegularFile(fi) {
+ 			continue
+ 		}
+ 		fh, err := ntCreate(windows.Handle(dir.Fd()), fi.Name(), windows.FILE_READ_EA, 0,
+ 			windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.OBJ_DONT_REPARSE)
+-		if errors.Is(err, os.ErrNotExist) {
+-			continue
+-		}
+ 		if err != nil {
++			if !isGuestLinkCandidate(fi) || errors.Is(err, os.ErrNotExist) {
++				continue
++			}
+ 			return err
+ 		}
+-		target, ok, err := queryLinkTarget(fh)
++		entries[i], err = guestInfo(fh, fi)
+ 		windows.CloseHandle(fh)
+ 		if err != nil {
+ 			return err
+ 		}
+-		if ok {
+-			entries[i] = guestLinkInfo{fi, target}
+-		}
+ 	}
+ 	runtime.KeepAlive(dir)
+ 	return nil
+diff --git a/pkg/reversesshfs/rooted.go b/pkg/reversesshfs/rooted.go
+index 7ac802ee..ad8f128c 100644
+--- a/pkg/reversesshfs/rooted.go
++++ b/pkg/reversesshfs/rooted.go
+@@ -391,15 +391,15 @@ func (h *rootedHandlers) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+ 			if err != nil {
+ 				return nil, err
+ 			}
+-			return listerAt{fi}, nil
++			return listerAt{guestFstat(f, fi)}, nil
+ 		}
+ 		fi, err := h.root.Stat(rel)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		if _, ok, err := h.guestLinkTarget(rel, fi); err != nil {
++		if fi, err = h.guestStat(rel, fi); err != nil {
+ 			return nil, err
+-		} else if ok {
++		} else if _, ok := fi.(guestLinkInfo); ok {
+ 			// A guest-only target cannot be followed by host-side SFTP STAT.
+ 			return nil, sftp.ErrSSHFxOpUnsupported
+ 		}
+@@ -418,13 +418,10 @@ func (h *rootedHandlers) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	target, ok, err := h.guestLinkTarget(rel, fi)
++	fi, err = h.guestStat(rel, fi)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if ok {
+-		fi = guestLinkInfo{fi, target}
+-	}
+ 	return listerAt{fi}, nil
+ }
+ 
+@@ -436,8 +433,10 @@ func (h *rootedHandlers) Readlink(p string) (string, error) {
+ 	}
+ 	if fi, err := h.root.Lstat(rel); err != nil {
+ 		return "", err
+-	} else if target, ok, err := h.guestLinkTarget(rel, fi); err != nil || ok {
+-		return target, err
++	} else if fi, err = h.guestStat(rel, fi); err != nil {
++		return "", err
++	} else if link, ok := fi.(guestLinkInfo); ok {
++		return link.target, nil
+ 	}
+ 	return h.root.Readlink(rel)
+ }
+@@ -482,8 +481,8 @@ func (d *dirLister) ListAt(ls []os.FileInfo, offset int64) (int, error) {
+ 		fis, err := d.f.Readdir(len(ls) - len(d.buf))
+ 		// Cloud grants expose host files, just like cloudHandlers.Lstat.
+ 		if !d.cloud {
+-			if linkErr := presentGuestLinks(d.f, fis); linkErr != nil {
+-				return 0, linkErr
++			if err := presentGuestEntries(d.f, fis); err != nil {
++				return 0, err
+ 			}
+ 		}
+ 		d.buf = append(d.buf, fis...)
+diff --git a/pkg/reversesshfs/rooted_test.go b/pkg/reversesshfs/rooted_test.go
+index 01f55008..5da97a27 100644
+--- a/pkg/reversesshfs/rooted_test.go
++++ b/pkg/reversesshfs/rooted_test.go
+@@ -52,6 +52,11 @@ func setupRootedHandlers(t *testing.T, readonly bool) (*sftp.Client, string, *ro
+ 	if err := os.Symlink(filepath.Join(".git", "config"), filepath.Join(root, "configlink")); err != nil {
+ 		t.Fatal(err)
+ 	}
++	return serveRooted(t, root, readonly)
++}
++
++func serveRooted(t *testing.T, root string, readonly bool) (*sftp.Client, string, *rootedHandlers) {
++	t.Helper()
+ 	c2sR, c2sW := io.Pipe()
+ 	s2cR, s2cW := io.Pipe()
+ 	srv, h, err := newRootedServer(&util.RWC{ReadCloser: c2sR, WriteCloser: s2cW}, root, readonly, []string{".git"})
+@@ -146,7 +151,7 @@ func TestRootedAllowsNormalOperations(t *testing.T) {
+ 		t.Fatal("Rename must not replace an existing file")
+ 	}
+ 	names := []string{"dir/链", "dir/renamed.go"}
+-	statName, wantPerm := "dir/renamed.go", os.FileMode(0o666) // Windows keeps only the owner write bit
++	statName, wantPerm := "dir/renamed.go", os.FileMode(0o666) // Windows maps owner-write to the read-only attribute
+ 	if runtime.GOOS != "windows" {
+ 		if err := c.Symlink("renamed.go", p("dir/link")); err != nil {
+ 			t.Fatal(err)
+@@ -197,7 +202,7 @@ func TestRootedAllowsNormalOperations(t *testing.T) {
+ 
+ func TestRootedChmodWithoutReadPermission(t *testing.T) {
+ 	if runtime.GOOS == "windows" {
+-		t.Skip("mode bits other than the owner write bit are not supported on Windows")
++		t.Skip("Windows chmod cannot remove read permission")
+ 	}
+ 	if os.Geteuid() == 0 {
+ 		t.Skip("root bypasses permission checks")
+@@ -451,7 +456,7 @@ func TestReverseSSHFSCloseNotStarted(t *testing.T) {
+ // sshfs sends its open flags with the permissions alone as attributes.
+ func TestRootedOpenMode(t *testing.T) {
+ 	if runtime.GOOS == "windows" {
+-		t.Skip("mode bits other than the owner write bit are not supported on Windows")
++		t.Skip("Windows maps execute bits in the SFTP view, not in os.Stat")
+ 	}
+ 	_, root, h := setupRootedHandlers(t, false)
+ 	const write, appendFlag, creat = 0x2, 0x4, 0x8
+diff --git a/pkg/reversesshfs/rooted_windows.go b/pkg/reversesshfs/rooted_windows.go
+index 84dfef01..a833fad3 100644
+--- a/pkg/reversesshfs/rooted_windows.go
++++ b/pkg/reversesshfs/rooted_windows.go
+@@ -347,10 +347,22 @@ func (h *rootedHandlers) openFile(r *sftp.Request) (*os.File, error) {
+ 		disposition = windows.FILE_OPEN_IF
+ 	}
+ 	var attrs uint32 = fileAttributeNormal
+-	if m, ok := openMode(r); ok && m&0o200 == 0 {
+-		attrs = fileAttributeReadonly
++	var ea []byte
++	if m, ok := openMode(r); ok {
++		if m&0o200 == 0 {
++			attrs = fileAttributeReadonly
++		}
++		if !h.cloud && pf.Creat && m&0o111 != 0 {
++			// Only create with the EA. O_CREAT on an existing file must
++			// neither grant nor revoke the original execute bits.
++			disposition = windows.FILE_CREATE
++			ea = execAttribute(m)
++		}
++	}
++	fh, err := ntCreateWithEA(parent, base, access, attrs, disposition, options, windows.OBJ_DONT_REPARSE, ea)
++	if ea != nil && !pf.Excl && errors.Is(err, os.ErrExist) {
++		fh, err = ntCreate(parent, base, access, attrs, windows.FILE_OPEN, options, windows.OBJ_DONT_REPARSE)
+ 	}
+-	fh, err := ntCreate(parent, base, access, attrs, disposition, options, windows.OBJ_DONT_REPARSE)
+ 	if err != nil {
+ 		return nil, &os.PathError{Op: "open", Path: r.Filepath, Err: err}
+ 	}
+@@ -570,6 +582,9 @@ func (h *rootedHandlers) setstat(r *sftp.Request) error {
+ 	if flags.Size {
+ 		access |= windows.FILE_WRITE_DATA
+ 	}
++	if flags.Permissions && !h.cloud {
++		access |= windows.FILE_WRITE_EA
++	}
+ 	parent, fh, err := h.openChecked(r.Filepath, access, 0, false)
+ 	if err != nil {
+ 		return err
+@@ -579,7 +594,7 @@ func (h *rootedHandlers) setstat(r *sftp.Request) error {
+ 	if err := rejectGuestLinkHandle(fh); err != nil {
+ 		return err
+ 	}
+-	return setstatHandle(fh, r)
++	return h.setstatHandle(fh, r)
+ }
+ 
+ // fsetstat applies a FSETSTAT to the file f of the handle.
+@@ -587,12 +602,11 @@ func (h *rootedHandlers) fsetstat(f *os.File, r *sftp.Request) error {
+ 	if r.AttrFlags().UidGid && !h.keepsOwner(r.Attributes()) {
+ 		return &os.PathError{Op: "chown", Path: f.Name(), Err: syscall.EWINDOWS}
+ 	}
+-	return setstatHandle(windows.Handle(f.Fd()), r)
++	return h.setstatHandle(windows.Handle(f.Fd()), r)
+ }
+ 
+ // setstatHandle applies the attributes of r to fh. r.Filepath is only used in errors.
+-
+-func setstatHandle(fh windows.Handle, r *sftp.Request) error {
++func (h *rootedHandlers) setstatHandle(fh windows.Handle, r *sftp.Request) error {
+ 	flags := r.AttrFlags()
+ 	attrs := r.Attributes()
+ 	if attrs == nil {
+@@ -604,7 +618,7 @@ func setstatHandle(fh windows.Handle, r *sftp.Request) error {
+ 		}
+ 	}
+ 	if flags.Permissions {
+-		// As os.Chmod: only the owner write bit is used, for the read-only attribute.
++		// Preserve the Windows read-only mapping alongside guest execute bits.
+ 		var fi windows.ByHandleFileInformation
+ 		if err := windows.GetFileInformationByHandle(fh, &fi); err != nil {
+ 			return &os.PathError{Op: "chmod", Path: r.Filepath, Err: err}
+@@ -622,6 +636,11 @@ func setstatHandle(fh windows.Handle, r *sftp.Request) error {
+ 		if err != nil {
+ 			return &os.PathError{Op: "chmod", Path: r.Filepath, Err: ntError(err)}
+ 		}
++		if !h.cloud && fi.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DEVICE) == 0 {
++			if err := setGuestExecute(fh, attrs.Mode); err != nil {
++				return &os.PathError{Op: "chmod", Path: r.Filepath, Err: err}
++			}
++		}
+ 	}
+ 	if flags.Acmodtime {
+ 		atime := windows.NsecToFiletime(int64(attrs.Atime) * 1e9)
+diff --git a/pkg/reversesshfs/rooted_windows_test.go b/pkg/reversesshfs/rooted_windows_test.go
+index a3441909..ab5ac9f3 100644
+--- a/pkg/reversesshfs/rooted_windows_test.go
++++ b/pkg/reversesshfs/rooted_windows_test.go
+@@ -1,6 +1,7 @@
+ package reversesshfs
+ 
+ import (
++	"encoding/binary"
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
+@@ -374,3 +375,104 @@ func TestRootedChownPresentedOwner(t *testing.T) {
+ 	}
+ 	assertUnchanged(t, root)
+ }
++
++// Run without requiring Windows symlink privileges. A fresh server must see
++// the same bits after remount, even when the original path has been reused.
++func TestRootedGuestExecute(t *testing.T) {
++	c, root, _ := serveRooted(t, t.TempDir(), false)
++	p := filepath.Join(root, "script.sh")
++	if err := os.WriteFile(p, []byte("original"), 0o666); err != nil {
++		t.Fatal(err)
++	}
++	check := func(c *sftp.Client, name string, want os.FileMode) {
++		t.Helper()
++		for _, stat := range []func(string) (os.FileInfo, error){c.Lstat, c.Stat} {
++			if fi, err := stat(name); err != nil || fi.Mode()&0o111 != want {
++				t.Fatalf("stat %s: %v, %v, want x=%#o", name, fi, err, want)
++			}
++		}
++		entries, err := c.ReadDir(root)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, fi := range entries {
++			if fi.Name() == filepath.Base(name) && fi.Mode()&0o111 == want {
++				return
++			}
++		}
++		t.Fatalf("read dir: %s missing or wrong execute bits, want %#o", name, want)
++	}
++	check(c, p, 0)
++	if err := c.Chmod(p, 0o740); err != nil {
++		t.Fatal(err)
++	}
++	check(c, p, 0o100)
++	f, err := c.OpenFile(p, os.O_WRONLY)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++	moved := filepath.Join(root, "moved")
++	if err := c.Rename(p, moved); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(p, []byte("replacement"), 0o666); err != nil {
++		t.Fatal(err)
++	}
++	if err := f.Chmod(0o651); err != nil {
++		t.Fatal(err)
++	}
++	if fi, err := f.Stat(); err != nil || fi.Mode()&0o111 != 0o011 {
++		t.Fatalf("FSTAT after rename: %v, %v", fi, err)
++	}
++	check(c, p, 0)
++	remount, _, _ := serveRooted(t, root, true)
++	check(remount, moved, 0o011)
++	if err := remount.Chmod(moved, 0o777); err == nil {
++		t.Fatal("read-only mount granted execution")
++	}
++	_, cloud := cloudClient(t, root, true)
++	if fi, err := cloud.Stat("/moved"); err != nil || fi.Mode()&0o111 != 0 {
++		t.Fatalf("local mode visible on cloud grant: %v, %v", fi, err)
++	}
++	if err := c.Chmod(moved, 0o555); err != nil {
++		t.Fatal(err)
++	}
++	check(remount, moved, 0o111)
++	if fi, err := os.Stat(moved); err != nil || fi.Mode()&0o200 != 0 {
++		t.Fatalf("missing Windows read-only attribute: %v, %v", fi, err)
++	}
++	if err := c.Chmod(moved, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	check(remount, moved, 0)
++	if got, err := os.ReadFile(moved); err != nil || string(got) != "original" {
++		t.Fatalf("content after chmod: %q, %v", got, err)
++	}
++}
++
++func TestRootedGuestExecuteCreate(t *testing.T) {
++	c, root, h := serveRooted(t, t.TempDir(), false)
++	name := filepath.Join(root, "tool")
++	open := func(mode uint32, want os.FileMode) {
++		t.Helper()
++		r := sftp.NewRequest("Put", name)
++		r.Flags = 0x2 | 0x8 // SSH_FXF_WRITE | SSH_FXF_CREAT
++		r.Attrs = binary.BigEndian.AppendUint32(nil, mode)
++		f, err := h.openFile(r)
++		if err != nil {
++			t.Fatal(err)
++		}
++		f.Close()
++		if fi, err := c.Stat(name); err != nil || fi.Mode()&0o111 != want || fi.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
++			t.Fatalf("after open with %#o: %v, %v, want x=%#o", mode, fi, err, want)
++		}
++	}
++	open(0o7755, 0o111)
++	open(0o644, 0o111)
++	if err := c.Remove(name); err != nil {
++		t.Fatal(err)
++	}
++	open(0o644, 0)
++	open(0o755, 0)
++}

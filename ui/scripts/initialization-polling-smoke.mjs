@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { createWorkbench } from "./workbench-fixture.mjs";
 
-let failing = true, proxyRequests = 0;
+let failing = true, proxyRequests = 0, launchAcks = 0;
 const f = await createWorkbench({
+  nativeRequest: async ({ action }) => {
+    if (action === "workbenchReady") { launchAcks++; return true; }
+    return null;
+  },
   viewport: { width: 1544, height: 700 },
   initialization: { required: true, tracked: true, started: false },
   beforeNavigate: async (page, state) => {
@@ -51,9 +55,14 @@ try {
   assert.equal(measured.removed, 0, "an unchanged failure disappeared during a partial successful poll");
   assert.ok(Math.max(...measured.heights) - Math.min(...measured.heights) < 2, "polling changed the page height");
   assert.ok(Math.max(...measured.scroll) - Math.min(...measured.scroll) < 2, "polling moved the bottom scroll position");
+  assert.equal(launchAcks, 0, "unavailable setup configuration acknowledged startup");
   failing = false;
   await page.waitForResponse(response => response.url().endsWith("/api/proxy") && response.status() === 200);
   await error.waitFor({ state: "hidden" });
+  await page.exposeFunction("readLaunchAcks", () => launchAcks);
+  await page.waitForFunction(async () => await window.readLaunchAcks() === 1, null, { timeout: 5000 });
+  await page.waitForResponse("**/api/proxy");
+  assert.equal(launchAcks, 1, "setup acknowledged startup more than once");
   assert.deepEqual(f.errors, []);
   console.log("PASS initialization polling: persistent failure keeps notice, layout and bottom position; complete success clears it");
 } finally { await f.browser.close(); }

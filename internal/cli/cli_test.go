@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/bashref"
-	"github.com/sylvinus/agent-vm/internal/version"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	"github.com/Lee-xeo/Claude-Cage/internal/bashref"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 func run(t *testing.T, args ...string) bashref.Result {
@@ -106,6 +106,12 @@ func TestHelp(t *testing.T) {
 			_, after, _ := strings.Cut(rest, "Both files are read when a VM starts.\n\n")
 			s = before + after
 		}
+		// --repair is new.
+		if before, rest, ok := strings.Cut(s, "  --repair           Stop a VM"); ok {
+			if _, after, ok := strings.Cut(rest, "  --unsafe-disable-security-prompts\n"); ok {
+				s = before + "  --unsafe-disable-security-prompts\n" + after
+			}
+		}
 		// .git read-only protection and --unsafe-writable-git were removed.
 		if before, rest, ok := strings.Cut(s, "  --unsafe-writable-git\n"); ok {
 			if _, after, ok := strings.Cut(rest, "  --unsafe-disable-security-prompts\n"); ok {
@@ -163,6 +169,7 @@ func TestSplit(t *testing.T) {
 		{[]string{"--ssh-port", "0", "--ram", "4", "x"}, []string{"x"}, false, VMOpts{Memory: 4, SSHPort: 0}},
 		{[]string{"--readonly", "--scratch", "--reset", "--unsafe-disable-security-prompts"}, []string{}, false,
 			VMOpts{ReadOnly: true, Scratch: true, Reset: true, UnsafeNoPrompts: true, SSHPort: -1}},
+		{[]string{"--repair", "ls"}, []string{"ls"}, false, VMOpts{Repair: true, SSHPort: -1}},
 	} {
 		opts := newVMOpts()
 		cmd, tty, err := opts.split(c.in)

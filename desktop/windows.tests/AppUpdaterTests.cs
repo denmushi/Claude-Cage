@@ -31,7 +31,7 @@ internal static class AppUpdaterTests
 
     public static async Task Run()
     {
-        var root = Path.Combine(Path.GetTempPath(), "cage-updater-test-" + Guid.NewGuid());
+        var root = Path.Combine(OperatingSystem.IsMacOS() ? "/private/tmp" : Path.GetTempPath(), "cage-updater-test-" + Guid.NewGuid());
         var resources = Path.Combine(AppContext.BaseDirectory, "resources");
         if (Directory.Exists(resources)) throw new IOException("updater fixture requires an unused resources directory");
         var savedProfile = Environment.GetEnvironmentVariable("CLAUDE_CAGE_CONFIG");
@@ -48,7 +48,7 @@ internal static class AppUpdaterTests
             var requests = Path.Combine(root, "update-requests");
             var phases = new ConcurrentQueue<string>();
             void Check(bool value, string message) { if (!value) throw new Exception(message); }
-            async Task<Dictionary<string, object?>> Exercise(string operation, string backendPhase, Func<string>? publisher, string expectedOperation, Func<bool>? canUpgradeUnsigned = null)
+            async Task<Dictionary<string, object?>> Exercise(string operation, string backendPhase, Func<string>? publisher, string expectedOperation, Func<bool>? canUpgradeUnsigned = null, bool invalidPackage = false)
             {
                 phases.Clear();
                 File.WriteAllText(requests, "");
@@ -70,7 +70,19 @@ internal static class AppUpdaterTests
                 }
                 using var updater = new AppUpdater(OnChange, () => throw new Exception("unexpected installation"),
                     () => throw new Exception("unexpected restart"), publisher, null, canUpgradeUnsigned);
+                if (invalidPackage)
+                {
+                    var archive = Path.Combine(AppUpdater.Root, "download-test", "Cage-setup.exe");
+                    Directory.CreateDirectory(Path.GetDirectoryName(archive)!);
+                    File.WriteAllText(archive, "damaged");
+                    var plan = new InstallPlan(archive, "unused", "99.0.0", "fixture-publisher", root, 1, 2, Guid.NewGuid().ToString());
+                    typeof(AppUpdater).GetField("prepared", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(updater, plan);
+                    try { updater.RequireReady("INVALID_PACKAGE"); }
+                    catch (IOException error) when (error.Message.Contains("重新下载")) { }
+                    Check(!File.Exists(archive), "rejected installer not discarded");
+                }
                 updater.Handle(operation);
+                if (invalidPackage) Check(!phases.Contains("ready"), "retry offered a rejected installer again");
                 // Wait for both terminal state publication and subprocess cleanup.
                 var running = typeof(AppUpdater).GetField("cancellation", BindingFlags.Instance | BindingFlags.NonPublic)!;
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -115,6 +127,7 @@ internal static class AppUpdaterTests
             Check(signed["phase"] as string == "available", "trusted publisher lost automatic update option");
             Check(signed.GetValueOrDefault("officialUpgrade") as bool? != true, "signed build must not mark officialUpgrade");
             await Exercise("install", "available", () => "fixture-publisher", "download", () => true);
+            await Exercise("install", "available", () => "fixture-publisher", "download", invalidPackage: true);
             var failed = await Exercise("check", "failed", unsigned, "check");
             Check(failed["phase"] as string == "failed", "network failure was hidden as manual update");
             async Task<string> TerminalPhase(string backendPhase, Func<string> certificate, int expectedExit)

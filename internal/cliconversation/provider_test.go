@@ -42,6 +42,18 @@ func TestIdentityFailureExplainsFirstLaunch(t *testing.T) {
 	}
 }
 
+// #1490: an interrupted self-update removed the executable. The turn must say
+// how to recover instead of blaming the account or asking for a new session.
+func TestMissingCLIExplainsRecoveryNotIdentity(t *testing.T) {
+	result, err := readResult(strings.NewReader(`{"type":"system","subtype":"cage_cli_missing"}`), testSessionID, nil, nil, nil)
+	if result.Started || err == nil || err.Error() != CLIMissingMessage {
+		t.Fatalf("missing CLI: %#v %v", result, err)
+	}
+	if !strings.Contains(CLIMissingMessage, "更新环境工具") || !strings.Contains(CLIMissingMessage, "会话历史已保留") || strings.Contains(CLIMissingMessage, "新建会话") {
+		t.Fatalf("recovery notice is not actionable: %s", CLIMissingMessage)
+	}
+}
+
 func TestSupervisedInputKeepsConnectionOpenAfterPrompt(t *testing.T) {
 	const prompt = "a quoted \"argument\"\non another line"
 	if os.Getenv("CAGE_CLI_SUPERVISOR_FIXTURE") == "1" {

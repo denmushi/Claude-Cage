@@ -11,7 +11,8 @@
 - [Releases](https://github.com/Lee-xeo/Claude-Cage/releases): Published packages and platform-specific validation limits.
 
 Discover installed capabilities before changing anything: <installed CLI> agent capabilities
-Current source documentation may describe features absent from published releases.
+Startup order: probe the existing per-platform CLI first; if it is missing or lacks required operations, install a compatible official release using the verified download helper, then probe again. Build from source only as a deliberate, user-approved fallback.
+cage agent was introduced in the v0.1.7 series. Current source documentation may describe operations that an installed build lacks; the returned protocol and data.operations are authoritative.
 The full CLI defaults to the local workload at config_path. Use --scope desktop for client configuration and --scope selected --connection GENERATION for the chosen workload. The lightweight client defaults to --scope client. Remote SSH execution is also supported.
 Run agent routes against the live listener to discover its registered HTTP routes. agent request and agent socket use the same API and permissions as the UI; native.submit invokes the actual desktop bridge and clientPreferences accesses the same window storage.
 Preserve existing profile data, accounts, projects and VM disks. Never disable network isolation or system security checks to complete setup.

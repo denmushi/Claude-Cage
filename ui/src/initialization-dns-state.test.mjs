@@ -7,6 +7,7 @@ import {
   cleanFallbackLines,
   dnsDraftEqual,
   dnsEndpointStatusText,
+  showAlternativeDNSHint,
   dnsHostSummary,
   isInstallDNSFailure,
 } from "./initialization-dns-state.mjs";
@@ -70,10 +71,18 @@ test("dnsDraftEqual and buildSettingsPayload preserve non-DNS settings and norma
   });
 });
 
+test("setup submits an explicit NIC change or reset along with DNS and preserves an omitted NIC", () => {
+  const saved = { egress_interface: "Wi-Fi" };
+  assert.equal(buildSettingsPayload(saved, {}).egress_interface, "Wi-Fi");
+  assert.equal(buildSettingsPayload(saved, { egress_interface: "Ethernet" }).egress_interface, "Ethernet");
+  assert.equal(buildSettingsPayload(saved, { egress_interface: "" }).egress_interface, "");
+});
+
 test("dnsEndpointStatusText formats every status and localizes cleanly across all 14 non-zh-CN locales", () => {
   const identity = (source, ...values) => formatMessage(source, ...values);
   assert.equal(dnsEndpointStatusText({ status: "ok", addresses: ["151.101.2.132"] }, identity), "可用 · 151.101.2.132");
   assert.equal(dnsEndpointStatusText({ status: "connection", detail: "tls" }, identity), "TLS 握手失败");
+  assert.equal(dnsEndpointStatusText({ status: "connection", detail: "interface" }, identity), "本机网卡无法连接节点");
   assert.equal(dnsEndpointStatusText({ status: "connection", detail: "timeout" }, identity), "连接超时");
   assert.equal(dnsEndpointStatusText({ status: "connection", detail: "connection" }, identity), "连接失败");
   assert.equal(dnsEndpointStatusText({ status: "response", detail: "REFUSED" }, identity), "返回错误 · REFUSED");
@@ -83,6 +92,7 @@ test("dnsEndpointStatusText formats every status and localizes cleanly across al
   const samples = [
     { status: "ok", addresses: ["151.101.2.132"] },
     { status: "connection", detail: "tls" },
+    { status: "connection", detail: "interface" },
     { status: "connection", detail: "timeout" },
     { status: "connection", detail: "connection" },
     { status: "response", detail: "HTTP 503" },
@@ -99,4 +109,20 @@ test("dnsEndpointStatusText formats every status and localizes cleanly across al
       }
     }
   }
+});
+
+test("alternative DNS hint appears whenever every configured endpoint fails in the handshake", () => {
+  const endpoints = ["1.1.1.1", "8.8.8.8"].map(host => ({host, status: "connection", detail: "tls"}));
+  assert.equal(showAlternativeDNSHint({endpoints}), true);
+  // Default settings: a single Cloudflare endpoint, no public fallback (#1662).
+  assert.equal(showAlternativeDNSHint({endpoints: endpoints.slice(0, 1)}), true);
+  assert.equal(showAlternativeDNSHint({endpoints: [{host: "1.1.1.1", status: "connection", detail: "timeout"}]}), true);
+  assert.equal(showAlternativeDNSHint({endpoints: [endpoints[0], {...endpoints[1], detail: "timeout"}]}), true);
+  // Failures the backend attributes to the node, or that another resolver cannot fix.
+  assert.equal(showAlternativeDNSHint({endpoints, node_failure: "unreachable"}), false);
+  assert.equal(showAlternativeDNSHint({endpoints, ok: true}), false);
+  assert.equal(showAlternativeDNSHint({endpoints: [{...endpoints[0], detail: "interface"}]}), false);
+  assert.equal(showAlternativeDNSHint({endpoints: [{...endpoints[0], detail: "connection"}]}), false);
+  assert.equal(showAlternativeDNSHint({endpoints: [endpoints[0], {host: "8.8.8.8", status: "response", detail: "HTTP 403"}]}), false);
+  assert.equal(showAlternativeDNSHint({endpoints: []}), false);
 });

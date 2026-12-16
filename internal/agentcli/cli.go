@@ -14,12 +14,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/guestos"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/version"
-	"github.com/sylvinus/agent-vm/internal/workbench"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestos"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/workbench"
 )
 
 type agentReply struct {
@@ -29,6 +29,16 @@ type agentReply struct {
 	Status   string                `json:"status"`
 	Data     any                   `json:"data,omitempty"`
 	Error    *workbench.AgentError `json:"error,omitempty"`
+}
+
+// A shell may leave its heredoc open at EOF. Inspect the current offset
+// without consuming input. If the offset is unknown, keep rejecting nonempty files.
+func pendingFileInput(f *os.File, size int64) bool {
+	if size == 0 {
+		return false
+	}
+	offset, err := f.Seek(0, io.SeekCurrent)
+	return err != nil || offset < size
 }
 
 func Main(args []string, stdin io.Reader, stdout io.Writer) int {
@@ -138,6 +148,41 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 		return finish(nil, err)
 	}
 	reply.Profile = path
+	// Report only the flag and reason. Raw paths may contain credentials
+	// when a caller accidentally passes a JSON object instead of a file.
+	if *output != "" || command == "diagnostics" {
+		if !filepath.IsAbs(*output) {
+			return bad("--output requires an absolute new file path.")
+		}
+		parent, err := os.Stat(filepath.Dir(*output))
+		if err != nil {
+			return bad(localFileError("--output parent", err))
+		}
+		if !parent.IsDir() {
+			return bad("--output parent is not a directory.")
+		}
+		if _, err := os.Lstat(*output); err == nil {
+			return bad("Choose a new --output path; existing files are preserved.")
+		} else if !os.IsNotExist(err) {
+			return bad(localFileError("--output", err))
+		}
+	}
+	var reader io.Reader
+	if *input == "-" {
+		reader = stdin
+	} else if *input != "" {
+		f, err := os.Open(*input)
+		if err != nil {
+			return bad(localFileError("--input", err))
+		}
+		defer f.Close()
+		if info, err := f.Stat(); err != nil {
+			return bad(localFileError("--input", err))
+		} else if info.IsDir() {
+			return bad("--input is a directory. Choose a file.")
+		}
+		reader = f
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	switch command {
@@ -187,16 +232,10 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 				endpoint = "/api/status"
 			}
 			response, err := workbench.AgentRequest(ctx, path, workbench.AgentTarget{Scope: *scope, Connection: *connection}, "GET", endpoint, nil, "", "")
-			return finish(map[string]any{"scope": *scope, "snapshot": response.Data, "note": "Read-only snapshot of the explicit target. No repairs were applied."}, err)
+			return finish(map[string]any{"scope": *scope, "snapshot": response.Data, "note": "Read-only snapshot of the explicit target. No repairs were applied.", "host_virtualization": targetVirtualizationNote(*scope)}, err)
 		}
 		return finish(agentDoctor(ctx, path, clientOnly), nil)
 	case "diagnostics":
-		if !filepath.IsAbs(*output) {
-			return bad("diagnostics requires --output with an absolute local ZIP path.")
-		}
-		if _, err := os.Lstat(*output); !os.IsNotExist(err) {
-			return bad("Choose a new output path; existing files are preserved.")
-		}
 		if *scope != "local" {
 			result, err := workbench.AgentRequest(ctx, path, workbench.AgentTarget{Scope: *scope, Connection: *connection}, "GET", "/api/diagnostics/export", nil, "", *output)
 			return finish(result, err)
@@ -216,28 +255,8 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 		err := workbench.AgentSocket(ctx, path, workbench.AgentTarget{Scope: *scope, Connection: *connection}, operand, inputStream, stdout)
 		return finish(nil, err)
 	case "request":
-		var reader io.Reader
-		if *input != "" {
-			reader = stdin
-			if *input != "-" {
-				f, err := os.Open(*input)
-				if err != nil {
-					return finish(nil, err)
-				}
-				defer f.Close()
-				reader = f
-			}
-		}
 		if reader == nil && operand != "GET" && operand != "HEAD" {
 			reader = strings.NewReader("{}")
-		}
-		if *output != "" {
-			if !filepath.IsAbs(*output) {
-				return bad("output requires an absolute new file path")
-			}
-			if _, err := os.Lstat(*output); !os.IsNotExist(err) {
-				return bad("existing output files are preserved")
-			}
 		}
 		result, err := workbench.AgentRequest(ctx, path, workbench.AgentTarget{Scope: *scope, Connection: *connection}, operand, requestPath, reader, *contentType, *output)
 		var shape struct {
@@ -263,18 +282,9 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 				return bad("Standard input has data, but call reads input only with --input - or --input FILE. Repeat the call with --input -.")
 			}
 			if *input != "" {
-				reader := stdin
-				if *input != "-" {
-					f, e := os.Open(*input)
-					if e != nil {
-						return finish(nil, e)
-					}
-					defer f.Close()
-					reader = f
-				}
 				body, err = io.ReadAll(io.LimitReader(reader, (12<<20)+4))
 				if err != nil {
-					return finish(nil, err)
+					return bad(localFileError("--input", err))
 				}
 				// Windows PowerShell 5.1 writes a UTF-8 BOM by default (Set-Content -Encoding UTF8).
 				body = bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
@@ -334,7 +344,7 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 			return finish(data, &workbench.AgentError{Code: "job_canceled", Message: message, NextAction: "status"})
 		}
 		if job.Error != "" {
-			return finish(data, &workbench.AgentError{Code: "job_failed", Message: job.Error, NextAction: "doctor"})
+			return finish(data, jobFailure(job))
 		}
 		return finish(data, nil)
 	default:
@@ -377,17 +387,48 @@ func agentWaitTarget(parent context.Context, path string, target workbench.Agent
 	}
 }
 
+// jobFailure maps a finished, failed job. Only a failure the controller
+// recorded as clearing by itself is retryable; everything else, including an
+// interrupted or broken package state and missing permissions, is not.
+func jobFailure(job workbench.Job) *workbench.AgentError {
+	if job.Recovery == workbench.PackageManagerBusyRecovery {
+		return &workbench.AgentError{
+			Code:       "package_manager_busy",
+			Message:    job.Error,
+			NextAction: jobRetryAction(job.Kind),
+			Retryable:  true,
+		}
+	}
+	return &workbench.AgentError{Code: "job_failed", Message: job.Error, NextAction: "doctor"}
+}
+
+// jobRetryAction names the operation that submits the same work again.
+func jobRetryAction(kind string) string {
+	switch kind {
+	case "start", "setup":
+		return "environment.start"
+	case "environment-update":
+		return "environment.update"
+	case "environment-tools":
+		return "environment.tools"
+	}
+	return "status"
+}
+
 // environmentCheck reads status. A ready environment whose gate is closed
 // refuses guest connections, so it is not reported as ready (#761).
 func environmentCheck(state json.RawMessage) (code, status, next string) {
 	var view struct {
-		Ready         bool          `json:"ready"`
-		Running       bool          `json:"vm_running"`
-		Update        bool          `json:"environment_update_required"`
-		Job           workbench.Job `json:"job"`
-		NetworkError  string        `json:"network_error"`
-		NetworkPaused bool          `json:"network_paused"`
-		NetworkOpen   *bool         `json:"network_open"`
+		Ready     bool          `json:"ready"`
+		Running   bool          `json:"vm_running"`
+		Update    bool          `json:"environment_update_required"`
+		Job       workbench.Job `json:"job"`
+		BaseBuild *struct {
+			Instance string `json:"instance"`
+		} `json:"untracked_base_build"`
+		NetworkError  string `json:"network_error"`
+		NetworkPaused bool   `json:"network_paused"`
+		NetworkOpen   *bool  `json:"network_open"`
 		Safety        struct {
 			Gate *struct {
 				Mode string `json:"mode"`
@@ -398,6 +439,10 @@ func environmentCheck(state json.RawMessage) (code, status, next string) {
 	switch {
 	case view.Job.Running:
 		return "job_running", "waiting", "job " + view.Job.ID
+	case view.BaseBuild != nil && view.BaseBuild.Instance == "base-building":
+		return "untracked_base_build", "blocked", "environment.stop"
+	case view.Job.Error != "" && view.Job.Recovery == workbench.PackageManagerBusyRecovery:
+		return "package_manager_busy", "blocked", jobRetryAction(view.Job.Kind)
 	case view.Job.Error != "":
 		return "job_failed", "blocked", "diagnostics"
 	case view.Update:
@@ -431,6 +476,60 @@ func directCommand(name string) bool {
 	return false
 }
 
+// inspectHost is the same read-only probe as cage agent host.inspect. Tests
+// replace it to cover every host outcome on one platform.
+var inspectHost = guestos.Inspect
+
+const clientVirtualizationNote = "轻量客户端连接远程主机，本机不运行虚拟机，无需本机虚拟化。远程主机的虚拟化由该主机检查：在远程主机上运行 cage agent doctor 或 cage agent host.inspect。"
+
+// hostVirtualizationCheck reports whether this machine can run the local
+// Debian environment, before one is installed. It reuses host.inspect's
+// preflight, so it never enables features, edits boot settings or starts a
+// VM. Backends that do not run a local VM say so rather than reporting a
+// host failure, and a probe that could not observe the host stays unknown.
+func hostVirtualizationCheck(ctx context.Context, profile string, clientOnly bool) map[string]any {
+	check := func(code, status, next, message string) map[string]any {
+		return map[string]any{"code": code, "status": status, "next_action": next, "message": message, "platform": runtime.GOOS + "/" + runtime.GOARCH}
+	}
+	switch {
+	case clientOnly:
+		return check("host_virtualization_not_applicable", "not_applicable", "", clientVirtualizationNote)
+	case containerenv.Configured(profile):
+		return check("host_virtualization_not_applicable", "not_applicable", "",
+			"此配置使用容器运行时，不启动本机虚拟机，不检查本机硬件虚拟化。")
+	}
+	probe, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	r := inspectHost(probe)
+	switch {
+	case r.WorkbenchSupport == "unsupported-host":
+		return check("host_virtualization_unsupported", "blocked", "use_remote_host", r.Detail+" 本机无法运行 Debian 环境，可改为连接远程主机。")
+	case r.HostCheckPassed:
+		return check("host_virtualization_ready", "ok", "", r.Detail)
+	case r.Undetermined:
+		return check("host_virtualization_unknown", "unknown", "host.inspect",
+			r.Detail+" 当前上下文无法确认本机虚拟化，这不是主机不支持的结论；请在宿主普通终端运行 cage agent host.inspect 复核。")
+	default:
+		detail := r.Detail
+		if detail == "" {
+			detail = "本机虚拟化检查未通过。"
+		}
+		return check("host_virtualization_unavailable", "blocked", "fix_host_virtualization",
+			detail+"\nCage 不会修改系统功能或启动设置；按上述说明由用户或管理员处理并重启后，重新运行 cage agent doctor。")
+	}
+}
+
+// targetVirtualizationNote: a doctor aimed at another listener reads that
+// target's snapshot; this machine's probe would not describe its host.
+func targetVirtualizationNote(scope string) map[string]any {
+	if scope == "client" {
+		return map[string]any{"code": "host_virtualization_not_applicable", "status": "not_applicable", "next_action": "",
+			"message": clientVirtualizationNote}
+	}
+	return map[string]any{"code": "host_virtualization_not_checked", "status": "unknown", "next_action": "host.inspect",
+		"message": "doctor --scope " + scope + " 只读取所选目标的快照，本机虚拟化探测不能代表该目标所在主机。目标在本机时运行 cage agent host.inspect；远程主机请在该主机上运行 cage agent doctor。"}
+}
+
 func agentDoctor(ctx context.Context, path string, clientOnly bool) map[string]any {
 	result := map[string]any{"note": "Read-only snapshot. No repairs were applied; missing services were not started."}
 	checks := []map[string]any{}
@@ -457,6 +556,7 @@ func agentDoctor(ctx context.Context, path string, clientOnly bool) map[string]a
 			add("lima_socket_path", "ok", "")
 		}
 	}
+	checks = append(checks, hostVirtualizationCheck(ctx, profile, clientOnly))
 	for _, name := range []string{"account.json", "proxy/sources.json"} {
 		if err := host.CheckPrivateFile(filepath.Join(profile, filepath.FromSlash(name))); err != nil && !os.IsNotExist(err) {
 			add("private_file_permissions", "blocked", "repair_profile_permissions")
@@ -493,10 +593,12 @@ func agentDoctor(ctx context.Context, path string, clientOnly bool) map[string]a
 			if proxy, e := workbench.AgentCall(ctx, path, "proxy.status", nil); e == nil {
 				result["proxy"] = proxy
 				var view struct {
-					Active        bool  `json:"active"`
-					Running       bool  `json:"running"`
-					CoreAvailable *bool `json:"core_available"`
-					Sources       []any `json:"sources"`
+					Active        bool   `json:"active"`
+					Running       bool   `json:"running"`
+					State         string `json:"state"`
+					RouteError    string `json:"route_error"`
+					CoreAvailable *bool  `json:"core_available"`
+					Sources       []any  `json:"sources"`
 				}
 				_ = json.Unmarshal(proxy, &view)
 				if view.CoreAvailable != nil && !*view.CoreAvailable {
@@ -506,6 +608,9 @@ func agentDoctor(ctx context.Context, path string, clientOnly bool) map[string]a
 				switch {
 				case len(view.Sources) == 0:
 					add("proxy_missing", "blocked", "proxy.import")
+				case view.State == "unapplied" && view.RouteError == "":
+					// Reapply the saved route. Selecting just its exit drops the relay hops.
+					add("proxy_unapplied", "blocked", "proxy.restart")
 				case !view.Active:
 					add("proxy_unapplied", "blocked", "proxy.select")
 				case !view.Running:
@@ -526,4 +631,15 @@ func agentDoctor(ctx context.Context, path string, clientOnly bool) map[string]a
 	}
 	result["checks"] = checks
 	return result
+}
+
+func localFileError(option string, err error) string {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return option + " not found."
+	case errors.Is(err, os.ErrPermission):
+		return option + " permission denied."
+	default:
+		return option + " is invalid or inaccessible."
+	}
 }

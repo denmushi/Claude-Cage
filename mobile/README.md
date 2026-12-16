@@ -22,13 +22,17 @@ bash mobile/build.sh ios
 open mobile/ios/CageMobile.xcodeproj
 ```
 
-命令会生成 `mobile/.build/ios/Cagemobile.xcframework` 和未签名的设备构建。在 Xcode 选择 `CageMobile` scheme 和自己的开发团队，连接 iPhone，按系统提示启用开发者模式，再通过 Run 签名安装。需要导出开发 IPA 时运行以下命令，将 `TEAM_ID` 替换为自己的十位 Apple Team ID。
+命令会生成 `mobile/.build/ios/Cagemobile.xcframework` 和未签名的设备构建。在 Xcode 选择 `CageMobile` scheme 和自己的开发团队，若使用个人团队（Personal Team）或其他外部团队，需同时把 `CAGE_APP_ID` / Bundle Identifier 改成自己团队下唯一的反向域名标识（默认 `io.github.lee-xeo.claude-cage.mobile` 已被上游团队占用）；连接 iPhone，按系统提示启用开发者模式，再通过 Run 签名安装。
+
+导出开发 IPA 前，先在 Xcode 的“设置 → 账户”中登录团队的 Apple ID，并确认钥匙串中有可用的 Apple Development 证书。如果这台 iPhone 尚未在团队注册，在 Xcode 中将它选为运行目标，按提示完成注册。然后将下面的 `TEAM_ID` 替换为自己的十位 Apple Team ID；使用个人团队或其他非上游团队时，附加第三个参数 `BUNDLE_ID` 或设置环境变量 `CAGE_APP_ID` 指定唯一的 Bundle ID（如 `com.example.cage`），两者同时指定时以命令参数为准。
 
 ```sh
-bash mobile/build.sh ios-ipa TEAM_ID
+bash mobile/build.sh ios-ipa TEAM_ID com.example.cage
+# 或通过环境变量指定：
+# CAGE_APP_ID=com.example.cage bash mobile/build.sh ios-ipa TEAM_ID
 ```
 
-归档与 IPA 保存在 `mobile/.build/ios/device-*/`，导出后会验证设备描述文件与应用签名。
+脚本在归档和导出时允许 Xcode 创建或更新开发描述文件。归档与 IPA 保存在 `mobile/.build/ios/device-*/`，导出后会验证设备描述文件与应用签名。
 
 ## Android 构建与签名
 

@@ -9,6 +9,7 @@ import (
 )
 
 func TestGitHubCLIInstallAndExistingVersion(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, arch := range []string{"arm64", "amd64"} {
 		for _, installed := range []bool{false, true} {
 			t.Run(arch+map[bool]string{false: "/missing", true: "/installed"}[installed], func(t *testing.T) {
@@ -49,6 +50,7 @@ cage_install_tool gh
 }
 
 func TestGeneratedVMPromptMigrationPreservesUserSettings(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	_, script, ok := strings.Cut(guestEnv, "python3 - <<'CAGE_SHELL_PROMPT'\n")
 	if !ok {
 		t.Fatal("missing prompt migration")

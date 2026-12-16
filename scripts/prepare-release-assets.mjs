@@ -10,6 +10,7 @@ import { Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { parseArgs } from 'node:util';
 import { isMainModule } from './is-main-module.mjs';
+import { readPin } from './proxy-core.mjs';
 
 const maxChecksums = 64 * 1024;
 // The in-place updater of every published App rejects a larger installer.
@@ -20,9 +21,8 @@ async function releaseNames() {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error('Invalid repository VERSION');
   const dependencies = JSON.parse(await readFile(new URL('../packaging/windows/dependencies.json', import.meta.url), 'utf8'));
   const linuxDependencies = JSON.parse(await readFile(new URL('../packaging/linux/dependencies.json', import.meta.url), 'utf8'));
-  const macCoreScript = await readFile(new URL('./fetch-proxy-core.sh', import.meta.url), 'utf8');
-  const macCore = macCoreScript.match(/^version=(v[\d.]+)$/m)?.[1];
-  if (!macCore || !/^v[\d.]+$/.test(dependencies.mihomo.version) || !/^[\d.]+$/.test(dependencies.qemu.version)) {
+  const macCore = readPin().version;
+  if (!/^v[\d.]+$/.test(dependencies.mihomo.version) || !/^[\d.]+$/.test(dependencies.qemu.version)) {
     throw new Error('Cannot identify the pinned release dependencies');
   }
   return {

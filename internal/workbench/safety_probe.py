@@ -1,5 +1,6 @@
 """Bounded guest probes. Output contains observations, never file contents."""
 import base64
+import errno
 import ipaddress
 import json
 import locale
@@ -96,6 +97,8 @@ def probe(path):
         try:
             parsed = json.loads(error.read(4096))
             if isinstance(parsed, dict):
+                if isinstance(parsed.get("retryable"), bool):
+                    body["retryable"] = parsed["retryable"]
                 for key in ("error", "reason"):
                     if isinstance(parsed.get(key), str):
                         body[key] = parsed[key]
@@ -132,14 +135,62 @@ def timezone_observation(expected):
     return observation
 
 
+def normalized_locale(name):
+    # glibc's spelling of a locale name: the codeset loses case and punctuation
+    # (UTF-8 is utf8); language, territory and modifier stay as written.
+    base, at, modifier = name.strip().partition("@")
+    language, dot, codeset = base.partition(".")
+    if not dot:
+        return name.strip()
+    codeset = "".join(c for c in codeset.lower() if c.isalnum())
+    if codeset.isdigit():
+        codeset = "iso" + codeset
+    return language + "." + codeset + at + modifier
+
+
+def locale_observation(expected):
+    """Whether the configured locale is generated and loads by that name.
+
+    The environment's own LANG/LC_ALL is checked separately: a locale that is
+    only aliased or merely named in a variable is not evidence of generation."""
+    observation = {"locale_expected": expected}
+    if not expected:
+        return observation
+    try:
+        listed = subprocess.run(["locale", "-a"], capture_output=True, text=True, timeout=5, check=True).stdout.split()
+        want = normalized_locale(expected)
+        observation["locale_generated"] = any(normalized_locale(item) == want for item in listed)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    previous = None
+    try:
+        previous = locale.setlocale(locale.LC_ALL)
+        locale.setlocale(locale.LC_ALL, expected)
+        observation["locale_loadable"] = True
+    except (locale.Error, ValueError) as error:
+        observation["locale_loadable"] = False
+        observation["locale_error"] = str(error)[:200]
+    finally:
+        if previous is not None:
+            try:
+                locale.setlocale(locale.LC_ALL, previous)
+            except (locale.Error, ValueError):
+                pass
+    return observation
+
+
 if args["stage"] in ("boundary", "environment"):
     result.update(tz=os.environ.get("TZ", ""), lang=os.environ.get("LANG", ""), lc_all=os.environ.get("LC_ALL", ""))
     try:
         result["system_timezone"] = Path("/etc/timezone").read_text().strip()
+    except OSError:
+        pass
+    try:
         locale.setlocale(locale.LC_ALL, "")
         result["locale_valid"] = True
     except (OSError, locale.Error):
         result["locale_valid"] = False
+    result.update(locale_observation(args.get("locale") or os.environ.get("LC_ALL") or os.environ.get("LANG", "")))
     result.update(timezone_observation(args.get("timezone", "")))
 
 if args["stage"] == "boundary":
@@ -158,8 +209,8 @@ if args["stage"] == "boundary":
         result["ipv6_global_addresses"] = sum(len(link.get("addr_info", [])) for link in ip_json("-6", "addr", "show", "scope", "global"))
     except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
         result["ipv6_global_addresses"] = -1
-    result["udp_attempted"] = udp_attempted(("1.1.1.1", 3478), b"Cage network boundary probe")
-    result["dns_udp_attempted"] = udp_attempted(("1.1.1.1", 53), b"Cage DNS boundary probe")
+    result["udp_attempted"] = udp_attempted(("1.1.1.1", 3478), b"udp probe")
+    result["dns_udp_attempted"] = udp_attempted(("1.1.1.1", 53), b"dns probe")
     result["dns_tcp_connected"] = connected(("1.1.1.1", 53))
     result["dot_connected"] = connected(("1.1.1.1", 853))
     result["resolvers"] = resolver_observation(args["management_host"])
@@ -183,6 +234,7 @@ except OSError: print('unknown')
     except (OSError, subprocess.SubprocessError):
         pass
     result["shared_file"] = False
+    result["shared_file_status"] = "missing"
     try:
         fd = os.open(args["shared_file"], os.O_RDWR | os.O_NOFOLLOW)
         with os.fdopen(fd, "r+") as shared:
@@ -192,11 +244,22 @@ except OSError: print('unknown')
                 shared.truncate()
                 shared.flush()
                 result["shared_file"] = True
-    except OSError:
-        pass
+                result["shared_file_status"] = "ok"
+            else:
+                result["shared_file_status"] = "mismatch"
+    except FileNotFoundError:
+        result["shared_file_status"] = "missing"
+    except PermissionError:
+        result["shared_file_status"] = "readonly"
+    except OSError as exc:
+        if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            result["shared_file_status"] = "readonly"
+        else:
+            result["shared_file_status"] = "error"
 
-if args["stage"] == "network":
+if args["stage"] in ("network", "terminal-egress"):
     result["egress"] = probe("/egress")
+if args["stage"] == "network":
     result["dns"] = probe("/dns")
 
 print(json.dumps(result))

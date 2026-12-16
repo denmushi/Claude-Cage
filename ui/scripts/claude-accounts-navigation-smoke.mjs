@@ -5,6 +5,7 @@ import { createWorkbench } from "./workbench-fixture.mjs";
 const capture = process.env.CAGE_TEST_CAPTURE;
 if (capture) await mkdir(capture, { recursive: true });
 for (const [platform, system] of [["darwin", "macos"], ["win32", "windows-11"], ["linux", "debian-13"]]) {
+  const panelRequests = [];
   const { page, state, browser, errors } = await createWorkbench({
     clientContext: { mode: "local", connection_id: "local", client_platform: platform,
       server_platform: platform, connection: { state: "disconnected" } },
@@ -19,10 +20,13 @@ for (const [platform, system] of [["darwin", "macos"], ["win32", "windows-11"], 
       const desktop = { installed: true, running: true, native_user_session: true, version: "4.0", screen: false, input: false };
       await page.route("**/api/claude-desktop", route => route.fulfill({ json: desktop }));
       await page.route("**/api/macos/claude/window", route => route.fulfill({ json: desktop }));
-      await page.route("**/api/claude-accounts*", route => route.fulfill({ json: {
-        accounts: [{ id: "navigation-account", email: "test@example.invalid", label: "测试账号", enabled: true, status: "ready" }],
-        detection_status: "ready", scheduling: { mode: "balanced", switch_policy: "ask" },
-      } }));
+      await page.route("**/api/claude-accounts*", route => {
+        if (route.request().method() === "POST") panelRequests.push(route.request().postDataJSON());
+        return route.fulfill({ json: {
+          accounts: [{ id: "navigation-account", email: "test@example.invalid", label: "测试账号", enabled: true, status: "ready" }],
+          detection_status: "ready", scheduling: { mode: "balanced", switch_policy: "ask" },
+        } });
+      });
     },
   });
   try {
@@ -30,10 +34,14 @@ for (const [platform, system] of [["darwin", "macos"], ["win32", "windows-11"], 
     const entry = nav.getByRole("button", { name: "Claude 账号管理", exact: true });
     const accountPage = page.getByRole("main", { name: "Claude 账号管理", exact: true });
     const sidebar = page.getByRole("complementary", { name: "项目与终端" });
+    let opens = 0;
     const openAccounts = async () => {
+      const loaded = page.waitForResponse(r => r.url().endsWith("/api/claude-accounts") && r.request().method() === "POST");
       await entry.click();
+      await loaded;
       await accountPage.waitFor();
       await accountPage.getByRole("article", { name: "测试账号", exact: true }).waitFor();
+      assert.deepEqual(panelRequests, Array(++opens).fill({ action: "usage_panel" }), "each opening requests one batch in automatic mode");
       assert.equal(await entry.getAttribute("aria-current"), "page");
       assert.ok(await sidebar.isVisible());
       assert.equal(await page.getByRole("dialog").count(), 0);
@@ -50,12 +58,14 @@ for (const [platform, system] of [["darwin", "macos"], ["win32", "windows-11"], 
     assert.equal(await entry.getAttribute("aria-current"), null);
     const terminal = page.getByRole("tab", { name: "原有终端", exact: true });
     await terminal.click();
-    await page.locator(".terminal-lane:not([hidden]) .terminal-view").waitFor();
-    const connections = state.terminalConnections;
+    const view = page.locator(".terminal-lane:not([hidden]) .terminal-view");
+    await view.waitFor();
+    const original = await view.elementHandle();
     await openAccounts();
     await terminal.click();
     await accountPage.waitFor({ state: "hidden" });
-    assert.equal(state.terminalConnections, connections, "page switching must preserve the terminal connection");
+    // A hidden stream pauses and reconnects. Its terminal and scrollback stay mounted.
+    assert.ok(await view.evaluate((node, previous) => node === previous, original), "page switching replaced the terminal");
     await openAccounts();
     await nav.getByRole("button", { name: "打开浏览器", exact: true }).click();
     await page.locator(".address-bar input").first().waitFor();
@@ -64,7 +74,7 @@ for (const [platform, system] of [["darwin", "macos"], ["win32", "windows-11"], 
     await nav.getByRole("button", { name: "Claude Desktop", exact: true }).click();
     await page.locator(".claude-desktop-view").waitFor();
     await openAccounts();
-    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await page.getByRole("button", { name: "设置", exact: true }).and(page.locator("button[title]")).click();
     await page.getByRole("navigation", { name: "设置分组" }).waitFor();
     await page.locator("#settings-back").click();
     await accountPage.waitFor();

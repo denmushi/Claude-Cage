@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/appupdate/catalog"
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate/catalog"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 func fixtureRelease(v string, pre bool) release {

@@ -1,6 +1,6 @@
 package workbench
 
-import "github.com/sylvinus/agent-vm/internal/containerenv"
+import "github.com/Lee-xeo/Claude-Cage/internal/containerenv"
 
 // Lima can change its base share only while stopped. Reconnecting a running
 // instance must not keep serving the former project as the transfer directory.

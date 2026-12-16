@@ -54,6 +54,8 @@ func TestProtocolOptionsSurviveImportStoreAndRuntime(t *testing.T) {
 			}
 			want := original.Proxies[0]
 			want["name"], want["udp"] = loaded.Selected, false
+			// The one field import adds: REALITY's default fingerprint (#1260).
+			want["client-fingerprint"] = "chrome"
 			if !reflect.DeepEqual(generated.Proxies[0], want) {
 				t.Fatal("protocol fields changed during import, persistence or runtime generation")
 			}

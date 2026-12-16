@@ -4,9 +4,24 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
+
+func replaceCacheRecord(from, to string) error {
+	// Windows can deny replacement while another handle (including one
+	// used to apply directory permissions) is open without delete sharing.
+	// Keep the store lock and replace only the complete temporary file.
+	deadline := time.Now().Add(time.Second)
+	for {
+		err := os.Rename(from, to)
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 func removeCacheDirectory(root *os.Root, record cacheRecord) error {
 	identity, err := root.Stat(".")

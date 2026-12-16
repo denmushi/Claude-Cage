@@ -235,26 +235,38 @@ func (s *Server) purgeSession(ctx context.Context, id string) error {
 	if !record.Archived {
 		return errors.New("请先归档会话，再从已归档会话中永久删除")
 	}
-	// Once deletion is admitted, a retry must finish it before restoration can
-	// reopen a transcript that may already be partly removed from the guest.
-	record.Deleting = true
-	record.changed()
-	m.mu.Lock()
-	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
-		m.mu.Unlock()
-		return err
+	// Persist the intent before contacting the guest. A lost response or a
+	// retry can mean that some history is already gone.
+	setDeleting := func(deleting bool) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		next := *record
+		next.Deleting = deleting
+		next.changed()
+		if err := writePrivate(mobileRecordPath(s.profile, id), &next); err != nil {
+			return err
+		}
+		*record = next
+		if m.catalog != nil {
+			m.catalog[id] = record.summary()
+		}
+		return nil
 	}
-	if m.catalog != nil {
-		m.catalog[id] = record.summary()
-	}
-	m.mu.Unlock()
-	var result struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
+	retry := record.Deleting
+	if !retry {
+		if err := setDeleting(true); err != nil {
+			return err
+		}
 	}
 	executions := append([]claudeExecution{}, record.Executions...)
 	executions = append(executions, claudeExecution{record.CLIID, record.Account, record.GuestConfig})
-	for _, execution := range executions {
+	for i, execution := range executions {
+		// Error replies omit "ok". A previous account's success must not carry over.
+		var result struct {
+			OK        bool   `json:"ok"`
+			Error     string `json:"error"`
+			Untouched bool   `json:"untouched"`
+		}
 		input := map[string]any{
 			"cli_id": execution.CLIID, "config": execution.Config,
 			"account": execution.Account.GuestID, "workspace": guestPath(record.Workspace),
@@ -264,6 +276,11 @@ func (s *Server) purgeSession(ctx context.Context, id string) error {
 			return err
 		}
 		if !result.OK {
+			if i == 0 && !retry && result.Untouched && result.Error != "" {
+				if err := setDeleting(false); err != nil {
+					return err
+				}
+			}
 			return errors.New(result.Error)
 		}
 	}

@@ -58,13 +58,27 @@ func TestGuestRunnerDistinguishesRequestedStopFromFailure(t *testing.T) {
 		python = []byte(path)
 	}
 	for _, tc := range []struct {
-		name, child string
-		stop        bool
-		want        int
+		name, child    string
+		stop, closeLog bool
+		want           int
 	}{
-		{"requested-stop", `import signal; signal.signal(signal.SIGTERM,lambda *_:exit(143)); print('ready',flush=True); signal.pause()`, true, 0},
-		{"unexpected-143", `exit(143)`, false, 143},
-		{"failure-during-stop", `import signal; signal.signal(signal.SIGTERM,lambda *_:exit(7)); print('ready',flush=True); signal.pause()`, true, 7},
+		{"requested-stop", `import signal; signal.signal(signal.SIGTERM,lambda *_:exit(143)); print('ready',flush=True); signal.pause()`, true, false, 0},
+		{"unexpected-143", `exit(143)`, false, false, 143},
+		{"failure-during-stop", `import signal; signal.signal(signal.SIGTERM,lambda *_:exit(7)); print('ready',flush=True); signal.pause()`, true, false, 7},
+		// #1361: losing the log consumer must not terminate the wrapper (120),
+		// block a noisy child or hide the service's actual exit code.
+		{"closed-log", `print("event")`, false, true, 0},
+		{"closed-log-failure", `print("event"); exit(7)`, false, true, 7},
+		{"closed-log-flood", `import sys; sys.stderr.write("x"*32000+"\n"+"event\n"*200000); exit(9)`, false, true, 9},
+		// SIGTERM may arrive before the ready write returns. A second print
+		// in that handler can re-enter Python's buffered writer and exit 1.
+		{"closed-log-at-stop", `import os, signal
+def stop(*_):
+    os.write(1, b"stopping\n")
+    os._exit(143)
+signal.signal(signal.SIGTERM, stop)
+os.write(1, b"ready\n")
+signal.pause()`, true, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := filepath.Join(t.TempDir(), "runner.py")
@@ -81,12 +95,22 @@ func TestGuestRunnerDistinguishesRequestedStopFromFailure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.closeLog && !tc.stop {
+				if err := out.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err = cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
 			if tc.stop {
 				if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "ready\n" {
 					t.Fatalf("child not ready: %q %v", line, err)
+				}
+				if tc.closeLog {
+					if err := out.Close(); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 					t.Fatal(err)

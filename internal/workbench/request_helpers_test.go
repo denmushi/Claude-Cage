@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 )
 
 // desktopRequestForTest sends a JSON request as the trusted local Cage window.

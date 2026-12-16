@@ -24,7 +24,7 @@ New-Item -ItemType Directory -Path $stage | Out-Null
 Push-Location $repository
 try {
     if (-not $SkipUI) {
-        if (-not (Test-Path -LiteralPath 'ui/node_modules')) { Invoke-BuildTool $npm @('--prefix', 'ui', 'ci', '--no-audit', '--no-fund') }
+        if (-not (Test-Path -LiteralPath 'ui/node_modules')) { Invoke-BuildTool $npm @('--prefix', 'ui', 'ci', '--include=dev', '--no-audit', '--no-fund') }
         Invoke-BuildTool $npm @('--prefix', 'ui', 'run', 'build')
     }
     if (-not (Test-Path -LiteralPath 'internal/workbench/web/index.html')) { throw 'Build the UI before using -SkipUI.' }
@@ -36,13 +36,14 @@ try {
     $app = Join-Path $result 'app'
     $resources = Join-Path $app 'resources'
     New-Item -ItemType Directory -Path $resources -Force | Out-Null
-    Invoke-BuildTool $go @('build', '-trimpath', '-ldflags', "-s -w -X github.com/sylvinus/agent-vm/internal/version.Version=$version", '-o', (Join-Path $resources 'cage.exe'), './cmd/cage-client')
+    Invoke-BuildTool $go @('build', '-trimpath', '-ldflags', "-s -w -X github.com/Lee-xeo/Claude-Cage/internal/version.Version=$version", '-o', (Join-Path $resources 'cage.exe'), './cmd/cage-client')
     Invoke-BuildTool $dotnet @('publish', 'desktop/windows/Cage.Windows.csproj', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
         '-p:EnableWindowsTargeting=true', '-p:PublishSingleFile=true', '-p:RestoreLockedMode=true', "-p:Version=$version", "-p:InformationalVersion=$version", '-o', $app)
     Get-ChildItem -LiteralPath $app -File | Where-Object { $_.Extension -in @('.pdb', '.xml') } | Remove-Item -Force
     [IO.File]::WriteAllText((Join-Path $resources 'client-only'), '')
     [IO.File]::WriteAllText((Join-Path $app 'Cage.client-id'), 'io.github.lee-xeo.claude-cage-client')
     [IO.File]::WriteAllText((Join-Path $app 'version.txt'), $version)
+    Get-WindowsCloudKitDependencies $node
     Invoke-BuildTool $node @('scripts/bundle-cloud-kit.mjs', $resources)
     Invoke-BuildTool $node @('scripts/collect-app-licenses.mjs', (Join-Path $resources 'licenses'))
     $assets = Get-Content -LiteralPath 'desktop/windows/obj/project.assets.json' -Raw | ConvertFrom-Json

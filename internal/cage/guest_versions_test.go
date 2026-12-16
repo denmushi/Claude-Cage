@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -86,6 +87,67 @@ printf applied > "$MANIFEST_DIR/applied"
 	}
 }
 
+func TestGuestManifestAfterLegacyCleanup(t *testing.T) {
+	// Run the shipped cleanup without touching host files. The process probe
+	// reports no legacy processes, so all three removal lists are traversed.
+	body := `systemctl() { return 1; }
+getent() { return 1; }
+sudo() {
+  case "$1" in
+    python3) return 1 ;;
+    rm) if [ "${!#}" = "$FAIL_REMOVE" ]; then return 23; fi ;;
+  esac
+}
+` + guestLegacyCleanup + `
+touch "$MANIFEST_DIR/applied"
+`
+	for name, failRemove := range map[string]string{
+		"success":   "",
+		"program":   "/usr/local/bin/cage-open",
+		"file":      "/usr/local/share/cage-webvnc",
+		"directory": "/usr/local/lib/cage-phone-desktop",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("FAIL_REMOVE", failRemove)
+			out, err := runGuestManifestStart(t, dir, body, "missing", false)
+			manifest := filepath.Join(dir, "components.json")
+			pending := filepath.Join(dir, "components.updating")
+			if failRemove == "" {
+				if err != nil {
+					t.Fatalf("cleanup failed: %v\n%s", err, out)
+				}
+				if _, err := os.Stat(manifest); err != nil {
+					t.Fatal("manifest was not published", err)
+				}
+				if _, err := os.Stat(pending); !os.IsNotExist(err) {
+					t.Fatal("successful cleanup retained the recovery marker", err)
+				}
+				return
+			}
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 23 {
+				t.Fatalf("expected removal failure for %s (exit 23), got %v\n%s", failRemove, err, out)
+			}
+			if _, err := os.Stat(manifest); !os.IsNotExist(err) {
+				t.Fatal("failed cleanup published a manifest", err)
+			}
+			if _, err := os.Stat(pending); err != nil {
+				t.Fatal("failed cleanup lost the recovery marker", err)
+			}
+		})
+	}
+}
+
+// skipGuestScriptOnWindows skips a test that runs a guest shell or Python
+// script on the host: the script runs only in the Linux guest, and the Linux
+// and macOS jobs run these tests. Git Bash on Windows lacks the guest's tools.
+func skipGuestScriptOnWindows(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the script runs only in the Linux guest")
+	}
+}
+
 func runGuestManifestStart(t *testing.T, dir, body, initial string, failPublish bool) ([]byte, error) {
 	t.Helper()
 	python := "python3"
@@ -128,12 +190,16 @@ exec(sys.stdin.read())
  esac
 }
 `
-	cmd := exec.Command("bash", "-c", prelude+strings.ReplaceAll(markGuestStart(body), "/etc/claude-cage", filepath.ToSlash(dir)))
+	// Git Bash on Windows truncates long -c arguments. Pass the complete
+	// guest script on stdin, including the final manifest heredoc.
+	cmd := exec.Command("bash", "-s")
+	cmd.Stdin = strings.NewReader(prelude + strings.ReplaceAll(markGuestStart(body), "/etc/workbench", filepath.ToSlash(dir)))
 	cmd.Env = append(os.Environ(), "TEST_PYTHON="+filepath.ToSlash(python), "TEST_BOOTSTRAP="+bootstrap, "MANIFEST_DIR="+filepath.ToSlash(dir), "INITIAL="+initial, fmt.Sprintf("FAIL_PUBLISH=%t", failPublish))
 	return cmd.CombinedOutput()
 }
 
 func TestToolDownloadWithRealCurlAndTLS(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("curl unavailable")
 	}
@@ -184,6 +250,7 @@ cage_download_tool "$DOWNLOAD_URL" "$DOWNLOAD_HASH" "$HOME/package"`)
 }
 
 func TestToolDownloadIdleTimeoutAndManualResume(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, tool := range []string{"curl", "python3", "bash", "shasum"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip(tool + " unavailable")
@@ -298,6 +365,7 @@ func TestToolDownloadIdleTimeoutAndManualResume(t *testing.T) {
 }
 
 func TestClaudeNativeCacheUsesGuestArchitectureAndIntegrity(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq unavailable")
 	}
@@ -310,9 +378,10 @@ func TestClaudeNativeCacheUsesGuestArchitectureAndIntegrity(t *testing.T) {
 				packageName = "claude-code-linux-x64"
 			}
 			commands := map[string]string{
-				"dpkg":   "#!/bin/sh\nif [ \"$1\" = --print-architecture ]; then echo \"$TEST_ARCH\"; else exit 1; fi\n",
-				"claude": "#!/bin/sh\necho 1.0.0\n",
-				"flock":  "#!/bin/sh\nexit 0\n",
+				"dpkg":       "#!/bin/sh\nif [ \"$1\" = --print-architecture ]; then echo \"$TEST_ARCH\"; else exit 1; fi\n",
+				"claude":     "#!/bin/sh\necho 1.0.0\n",
+				"npm-claude": "#!/bin/sh\necho '9.8.7 (Claude Code)'\n",
+				"flock":      "#!/bin/sh\nexit 0\n",
 				"curl": `#!/bin/sh
 for arg in "$@"; do [ "$arg" != --head ] || exit 0; done
 while [ "$#" -gt 0 ]; do
@@ -347,6 +416,7 @@ install)
   test -f "$HOME/cached" || exit 94
   test "$3" = --prefix && test "$4" = "$HOME/.local" && test "$5" = --global || exit 97
   test "$6" = '@anthropic-ai/claude-code@9.8.7' || exit 97
+  mkdir -p "$4/bin" && cp "$HOME/npm-claude" "$4/bin/claude" || exit 98
   printf installed > "$HOME/installed";;
 prefix)
   test "$2" = --global || exit 99
@@ -391,6 +461,18 @@ esac
 			if got, err := os.ReadFile(filepath.Join(dir, "sources")); err != nil || string(got) != want {
 				t.Fatalf("sources: %q, want %q (%v)", got, want, err)
 			}
+			t.Run("npm成功但CLI不可用", func(t *testing.T) {
+				const diagnostic = "claude native binary not installed"
+				stub := "#!/bin/sh\necho '" + diagnostic + "' >&2\nexit 1\n"
+				if err := os.WriteFile(filepath.Join(dir, "npm-claude"), []byte(stub), 0755); err != nil {
+					t.Fatal(err)
+				}
+				reinstall := exec.Command("bash", "-c", prelude+"cage_install_tool claude")
+				reinstall.Env = cmd.Env
+				if out, err := reinstall.CombinedOutput(); err == nil || !strings.Contains(string(out), diagnostic) {
+					t.Fatalf("安装应返回失败并保留 CLI 报错，实际结果：%v\n%s", err, out)
+				}
+			})
 			if arch == "amd64" {
 				if err := os.WriteFile(cpuinfo, []byte("flags\t: sse2 sse4a popcnt\n"), 0600); err != nil {
 					t.Fatal(err)
@@ -406,6 +488,7 @@ esac
 }
 
 func TestClaudeLatestResolutionPreservesNewerInstallAndRejectsBadMetadata(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq unavailable")
 	}
@@ -420,6 +503,7 @@ dpkg() {
   test "$*" = '--compare-versions 9.9.9 ge 9.8.7'
 }
 claude() { echo '9.9.9 (Claude Code)'; }
+flock() { :; }
 npm() {
   printf '%s\n' "$*" >> "$HOME/npm-calls"
   test "$*" = 'view --registry=https://registry.npmjs.org @anthropic-ai/claude-code@latest version --json' || return 98
@@ -443,7 +527,84 @@ cage_install_tool claude`)
 	}
 }
 
+// #1363: the account helper reports "installing" only while the real Claude
+// install step runs; once it ends, a still-missing CLI is reported as missing.
+func TestAccountHelperSeesClaudeInstallOnlyWhileTheStepRuns(t *testing.T) {
+	skipGuestScriptOnWindows(t)
+	for _, tool := range []string{"flock", "python3"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool + " unavailable")
+		}
+	}
+	dir := t.TempDir()
+	helper, err := filepath.Abs("claude-account.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := func() string {
+		cmd := exec.Command("python3", "-I", helper, "snapshot", strings.Repeat("1", 24))
+		cmd.Dir = dir
+		cmd.Env = []string{"HOME=" + dir, "PATH=" + filepath.Join(dir, "no-tools")}
+		out, _ := cmd.CombinedOutput()
+		return string(out)
+	}
+	const installing, missing = "Claude Code 正在安装或更新", "未找到官方 Claude Code CLI"
+	if out := probe(); !strings.Contains(out, missing) {
+		t.Fatalf("before any install: %s", out)
+	}
+	// Resolving the release blocks until the test lets it fail, as a dropped
+	// download or a cancelled update would.
+	install := exec.Command("bash", "-c", ToolInstallPrelude()+`
+dpkg() { echo arm64; }
+npm() {
+  # A background process may survive npm's synchronous install command.
+  sleep 120 </dev/null >/dev/null 2>&1 &
+  echo $! > "$HOME/child-pid"
+  : > "$HOME/resolving"
+  while [ ! -e "$HOME/release" ]; do sleep 0.05; done
+  return 1
+}
+cage_install_tool claude`)
+	install.Env = append(os.Environ(), "HOME="+dir)
+	if err := install.Start(); err != nil {
+		t.Fatal(err)
+	}
+	release := func() { _ = os.WriteFile(filepath.Join(dir, "release"), nil, 0600) }
+	t.Cleanup(func() { release(); _ = install.Process.Kill() })
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(dir, "resolving")); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatal("install step did not start")
+		}
+	}
+	pidBytes, err := os.ReadFile(filepath.Join(dir, "child-pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid installer child PID %q: %v", pidBytes, err)
+	}
+	child, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Kill(); _ = child.Release() })
+	if out := probe(); !strings.Contains(out, installing) || strings.Contains(out, missing) {
+		t.Fatalf("during install: %s", out)
+	}
+	release()
+	if err := install.Wait(); err == nil {
+		t.Fatal("failed install step reported success")
+	}
+	if out := probe(); !strings.Contains(out, missing) {
+		t.Fatalf("after the step failed: %s", out)
+	}
+}
+
 func TestClaudeToolsUpdateRepairsExistingNPMPrefixWithoutReinstalling(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq unavailable")
 	}
@@ -474,6 +635,7 @@ dpkg() {
   if [ "$1" = --print-architecture ]; then echo arm64; return; fi
   test "$*" = '--compare-versions 9.9.9 ge 9.8.7'
 }
+flock() { :; }
 npm() {
   if [ "$1" = view ]; then printf '"9.8.7"'; return; fi
   if [ "$1" = config ]; then printf 'config\n' >> "$HOME/config-writes"; fi
@@ -503,6 +665,7 @@ fi
 }
 
 func TestGeneratedGuestScriptsParseAsBash(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for name, script := range map[string]string{"start": DefaultConfig().StartScript(), "tools": ToolsUpdateScript(), "first-install-functions": ToolInstallPrelude()} {
 		t.Run(name, func(t *testing.T) {
 			cmd := exec.Command("bash", "-n")
@@ -515,6 +678,7 @@ func TestGeneratedGuestScriptsParseAsBash(t *testing.T) {
 }
 
 func TestChromiumPrefetchFallsBackButPropagatesCancellation(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, status := range []int{1, 143} {
 		cmd := exec.Command("bash", "-c", fmt.Sprintf("set -e\nsudo() { cat >/dev/null; return %d; }\n", status)+ToolInstallPrelude()+"cage_cache_chromium --only-upgrade chromium\necho normal-apt")
 		out, err := cmd.CombinedOutput()
@@ -526,6 +690,7 @@ func TestChromiumPrefetchFallsBackButPropagatesCancellation(t *testing.T) {
 }
 
 func TestPinnedToolInstallerRejectsWrongHashBeforeInstalling(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	dir := t.TempDir()
 	commands := map[string]string{
 		"flock":       "#!/bin/sh\nexit 0\n",
@@ -553,6 +718,7 @@ func TestPinnedToolInstallerRejectsWrongHashBeforeInstalling(t *testing.T) {
 }
 
 func TestPinnedToolVersionIgnoresFirstRunNotices(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, version := range []string{"4.144.0", "v4.144.1", "4.144.0-rc.1"} {
 		t.Run(version, func(t *testing.T) {
 			dir := t.TempDir()
@@ -577,6 +743,7 @@ func TestPinnedToolVersionIgnoresFirstRunNotices(t *testing.T) {
 }
 
 func TestToolDownloadKeepsPartialAndResumes(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	dir := t.TempDir()
 	commands := map[string]string{
 		"sleep": "#!/bin/sh\nexit 0\n",
@@ -678,7 +845,7 @@ func TestGuestManifestInterruptedStartThenRetryPublishesManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := filepath.Join(dir, "body-started")
-	interrupted := strings.ReplaceAll(markGuestStart("touch \"$STARTED_FLAG\"; sleep 30"), "/etc/claude-cage/", etcDir+"/")
+	interrupted := strings.ReplaceAll(markGuestStart("touch \"$STARTED_FLAG\"; sleep 30"), "/etc/workbench/", etcDir+"/")
 	cmd := exec.Command("bash", "-c", interrupted)
 	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "STARTED_FLAG="+started)
 	if err := cmd.Start(); err != nil {
@@ -706,7 +873,7 @@ func TestGuestManifestInterruptedStartThenRetryPublishesManifest(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(etcDir, "components.updating")); err != nil {
 		t.Fatalf("interrupted start left no updating marker: %v", err)
 	}
-	retry := strings.ReplaceAll(markGuestStart("printf recovered"), "/etc/claude-cage/", etcDir+"/")
+	retry := strings.ReplaceAll(markGuestStart("printf recovered"), "/etc/workbench/", etcDir+"/")
 	retryCmd := exec.Command("bash", "-c", retry)
 	retryCmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
 	if out, err := retryCmd.CombinedOutput(); err != nil {
@@ -734,7 +901,7 @@ func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 		t.Skip("python3 unavailable")
 	}
 	// 1. code-server.yaml and browser-password guard against empty/truncated files.
-	guardStart := strings.Index(guestStart, `mkdir -p "$HOME/.config/claude-cage"`)
+	guardStart := strings.Index(guestStart, `mkdir -p "$HOME/.config/workbench"`)
 	guardEnd := strings.Index(guestStart, `sudo install -d -o cage-browser`)
 	if guardStart < 0 || guardEnd <= guardStart {
 		t.Fatal("credential guard section not found in guest-start.sh")
@@ -743,7 +910,7 @@ func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 	for name, badYAML := range map[string]string{"empty": "", "truncated": "auth: password\n"} {
 		t.Run("credentials-"+name, func(t *testing.T) {
 			home := t.TempDir()
-			cfgDir := filepath.Join(home, ".config", "claude-cage")
+			cfgDir := filepath.Join(home, ".config", "workbench")
 			if err := os.MkdirAll(cfgDir, 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -790,8 +957,8 @@ func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 		t.Fatal("PYCONTROL block not found")
 	}
 	ctrlScript := guestStart[ctrlStart : ctrlStart+ctrlEnd]
-	ctrlScript = strings.ReplaceAll(ctrlScript, `Path('/etc/claude-cage/browser-control.json')`, `Path(os.environ["CTRL_PATH"])`)
-	ctrlScript = strings.ReplaceAll(ctrlScript, `Path('/etc/claude-cage/display-scale')`, `Path(os.environ["SCALE_PATH"])`)
+	ctrlScript = strings.ReplaceAll(ctrlScript, `Path('/etc/workbench/browser-control.json')`, `Path(os.environ["CTRL_PATH"])`)
+	ctrlScript = strings.ReplaceAll(ctrlScript, `Path('/etc/workbench/display-scale')`, `Path(os.environ["SCALE_PATH"])`)
 	ctrlScript = strings.ReplaceAll(ctrlScript, "grp.getgrnam('cage-browser').gr_gid", "None")
 	ctrlScript = recordDirectoryFsyncs + ctrlScript + recordDirectoryFsyncsReport
 	for _, tc := range []struct {
@@ -808,13 +975,13 @@ func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 			dir := t.TempDir()
 			home := filepath.Join(dir, "home")
 			etcDir := filepath.Join(dir, "etc")
-			if err := os.MkdirAll(filepath.Join(home, ".config", "claude-cage"), 0700); err != nil {
+			if err := os.MkdirAll(filepath.Join(home, ".config", "workbench"), 0700); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.MkdirAll(etcDir, 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(home, ".config", "claude-cage", "code-server.yaml"), []byte("auth: password\npassword: editor-secret\n"), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(home, ".config", "workbench", "code-server.yaml"), []byte("auth: password\npassword: editor-secret\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			ctrlPath := filepath.Join(etcDir, "browser-control.json")
@@ -890,7 +1057,7 @@ func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			cmd := exec.Command("python3", "-c", prefScript)
-			cmd.Env = append(os.Environ(), "FIXTURE="+dir, "CAGE_LANGUAGE=en-US", "FSYNC_DIRS="+prof)
+			cmd.Env = append(os.Environ(), "FIXTURE="+dir, "BROWSER_LANG=en-US", "FSYNC_DIRS="+prof)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%v %s", err, out)
@@ -943,3 +1110,74 @@ for _path in _os.environ.get("FSYNC_DIRS", "").split(_os.pathsep):
             if _flushed == (_info.st_dev, _info.st_ino):
                 print("dir-fsync " + _path)
 `
+
+// #1490: npm retires an existing package to a deterministic sibling before
+// unpacking. A killed update can leave both directories and no executable.
+func TestClaudeReinstallAfterInterruptedNPMUpdate(t *testing.T) {
+	skipGuestScriptOnWindows(t)
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq unavailable")
+	}
+	for _, scenario := range []string{"interrupted", "other-package", "other-error", "other-backup", "retry-failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			cmd := exec.Command("bash", "-c", ToolInstallPrelude()+`
+set -eu
+export PATH="$HOME/.local/bin:$PATH"
+scope="$HOME/.local/lib/node_modules/@anthropic-ai"
+retired="$scope/.claude-code-svH1UjLz"
+mkdir -p "$scope/claude-code" "$retired" "$scope/.claude-code-QqQQqQqQ" "$HOME/.local/bin"
+echo saved > "$retired/data"
+echo '{"name":"@anthropic-ai/claude-code"}' > "$retired/package.json"
+if [ "$SCENARIO" = other-backup ]; then echo '{"name":"unrelated"}' > "$retired/package.json"; fi
+echo untouched > "$scope/.claude-code-QqQQqQqQ/data"
+claude() { return 1; }
+dpkg() { echo arm64; }
+flock() { :; }
+cage_cache_claude() { :; }
+npm() {
+  case "$1" in
+    view) echo '"9.8.7"';;
+    prefix) echo "$HOME/.local";;
+    install)
+      echo attempt >> "$HOME/attempts"
+      if [ -e "$retired" ]; then
+        code=ENOTEMPTY
+        package=claude-code
+        if [ "$SCENARIO" = other-error ]; then code=EACCES; fi
+        if [ "$SCENARIO" = other-package ]; then package=other; fi
+        printf 'npm error code %s\nnpm error syscall rename\nnpm error path %s/%s\nnpm error dest %s\n' "$code" "$scope" "$package" "$retired" >&2
+        return 190
+      fi
+      if [ "$SCENARIO" = retry-failed ]; then return 41; fi
+      printf '#!/bin/sh\necho 9.8.7\n' > "$HOME/.local/bin/claude"
+      chmod +x "$HOME/.local/bin/claude";;
+    *) return 42;;
+  esac
+}
+cage_install_tool claude`)
+			cmd.Env = append(os.Environ(), "HOME="+dir, "SCENARIO="+scenario)
+			out, err := cmd.CombinedOutput()
+			wantStatus, wantAttempts := 190, 1
+			switch scenario {
+			case "interrupted":
+				wantStatus, wantAttempts = 0, 2
+			case "retry-failed":
+				wantStatus, wantAttempts = 41, 2
+			}
+			attempts, _ := os.ReadFile(filepath.Join(dir, "attempts"))
+			if cmd.ProcessState.ExitCode() != wantStatus || strings.Count(string(attempts), "attempt") != wantAttempts {
+				t.Fatalf("attempts %q, exit %v\n%s", attempts, err, out)
+			}
+			scope := filepath.Join(dir, ".local/lib/node_modules/@anthropic-ai")
+			if data, err := os.ReadFile(filepath.Join(scope, ".claude-code-QqQQqQqQ/data")); err != nil || string(data) != "untouched\n" {
+				t.Fatal("unrelated directory changed", err)
+			}
+			if wantStatus != 0 {
+				if data, err := os.ReadFile(filepath.Join(scope, ".claude-code-svH1UjLz/data")); err != nil || string(data) != "saved\n" {
+					t.Fatal("failed install lost old package", err)
+				}
+			}
+		})
+	}
+}

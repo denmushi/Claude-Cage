@@ -5,13 +5,15 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/deploy/cloud"
+	"github.com/Lee-xeo/Claude-Cage/deploy/cloud"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -40,7 +42,7 @@ func deploymentError(err error) error {
 	var exit *ssh.ExitError
 	if errors.As(err, &exit) {
 		messages := map[int]string{
-			61: "需要 Linux x86_64 服务器，请使用普通 SSH 用户登录",
+			61: "需要 Linux x86_64 或 ARM64 服务器，请使用普通 SSH 用户登录",
 			62: "服务器缺少 rootless 容器所需的用户映射、工具、FUSE、TUN 或 cgroup v2",
 			63: "SSH 用户的 systemd 用户服务不可用",
 			64: "自动部署需要由字母、数字、点、短横线、下划线和斜杠组成的绝对配置路径",
@@ -57,12 +59,24 @@ func deploymentError(err error) error {
 			76: "服务器安装工具失败。详细日志位于配置目录的 cloud-host/build 下",
 			73: "云端 Cage 用户服务启动失败，请检查服务器用户服务日志",
 			77: "服务器的 systemd 用户服务未委派 cpu、memory、pids 控制器。请管理员为 user@<UID>.service 添加 drop-in（如 /etc/systemd/system/user@.service.d/delegate.conf，写入 [Service] 与 Delegate=cpu memory pids），执行 systemctl daemon-reload 后重新登录或重启该用户管理器，再重新部署",
+			78: "云端部署包与服务器 CPU 架构不匹配，请使用匹配该服务器架构的部署包",
+			79: "上次部署已生成镜像或配置。请使用原安装包继续部署，或为新安装包选择空的配置目录",
+			80: "SSH 用户的 D-Bus 会话总线不可用。Debian 或 Ubuntu 请检查 dbus-user-session 是否已安装，重新登录后再试。若启用了 linger，请管理员在保存任务后重启该用户的 systemd 用户服务",
+			81: "服务器找不到 iptables 或 ip 命令。请检查 iptables 和 iproute2 是否已安装",
 		}
 		if message := messages[exit.ExitStatus()]; message != "" {
 			return failure("cloud_setup_failed", message)
 		}
 	}
 	return failure("server_entry_failed", "云端 Cage 未就绪，请检查服务器上的 Cage 程序、配置路径和用户服务")
+}
+
+// ARM64 首装没有匹配包时单独提示，避免尝试上传默认的 amd64 包。
+func missingCloudPayload(arch string) error {
+	if arch == "arm64" {
+		return failure("payload_missing", "目标服务器为 Linux ARM64，此客户端未随附 ARM64 云端部署包；请使用包含 ARM64 部署包的构建，或按云端部署说明手动部署")
+	}
+	return failure("payload_missing", "此客户端缺少云端部署包，请安装包含部署包的 Cage")
 }
 
 // SSH reads the archive as a stream. Report whole percentages without loading it into memory.
@@ -87,9 +101,22 @@ func (p *uploadProgress) Write(data []byte) (int, error) {
 }
 
 func cloudEntry(ctx context.Context, client *ssh.Client, p HostProfile, deploy bool, phase func(string)) ([]byte, error) {
+	return cloudEntryWithPayloadDir(ctx, client, p, deploy, phase, "")
+}
+
+func cloudEntryWithPayloadDir(ctx context.Context, client *ssh.Client, p HostProfile, deploy bool, phase func(string), payloadDir string) ([]byte, error) {
 	command, err := ServerEntryCommand(p)
 	if err != nil {
 		return nil, err
+	}
+	if p.Platform == "linux" && p.Executable == "cage" {
+		// 已有程序的 server-entry 失败时可能写日志，使新配置目录不再为空。
+		control := `"$(dirname -- "${CLAUDE_CAGE_CONFIG:-$HOME/.claude-cage/config.json}")/control.json"`
+		if p.ConfigPath != "" {
+			// 显式路径按远端 Linux 的规则清理，与 Cage 读取配置时一致。
+			control = shellQuote(path.Join(path.Dir(path.Clean(p.ConfigPath)), "control.json"))
+		}
+		command = "exec sh -c " + shellQuote("[ -f "+control+" ] && "+command)
 	}
 	if out, err := runSSH(client, command, nil); err == nil {
 		return out, nil
@@ -104,22 +131,35 @@ func cloudEntry(ctx context.Context, client *ssh.Client, p HostProfile, deploy b
 	if err != nil {
 		return nil, deploymentError(err)
 	}
-	switch string(out) {
-	case "missing":
+	switch result := string(out); result {
+	case "missing", "missing:amd64", "missing:arm64":
 		if !deploy {
 			return nil, failure("deployment_required", "此主机尚未部署 Cage。部署将在 SSH 用户的目录中安装 Cage 和独立容器环境。")
 		}
-		binary, err := os.Executable()
-		if err != nil {
-			return nil, err
+		arch := "amd64" // 兼容旧版的 missing 探测结果。
+		if result == "missing:arm64" {
+			arch = "arm64"
 		}
-		payload := filepath.Join(filepath.Dir(binary), "cloud-linux-amd64.tar")
+		if payloadDir == "" {
+			binary, err := host.Executable()
+			if err != nil {
+				return nil, err
+			}
+			payloadDir = filepath.Dir(binary)
+		}
+		payload := filepath.Join(payloadDir, "cloud-linux-"+arch+".tar")
 		sum, err := os.ReadFile(payload + ".sha256")
 		digest := strings.TrimSpace(string(sum))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, missingCloudPayload(arch)
+		}
 		if err != nil || !regexp.MustCompile("^[a-f0-9]{64}$").MatchString(digest) {
-			return nil, failure("payload_missing", "此客户端缺少云端部署包，请安装包含部署包的 Cage")
+			return nil, failure("payload_missing", "无法读取云端部署包校验值，请检查 Cage 安装")
 		}
 		file, err := os.Open(payload)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, missingCloudPayload(arch)
+		}
 		if err != nil {
 			return nil, failure("payload_missing", "无法读取云端部署包，请检查 Cage 安装")
 		}

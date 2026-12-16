@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestAutomaticRegionSettingsPreserveManualOverrides(t *testing.T) {
@@ -76,7 +76,7 @@ func TestAccountTimezoneEnvironmentReplacesOnlyTimezone(t *testing.T) {
 			if err := os.WriteFile(environment, []byte("TZ=Asia/Shanghai\nLANG=zh_CN.UTF-8\nLC_ALL=zh_CN.UTF-8\nBROWSER=/usr/local/bin/cage-open"), 0644); err != nil {
 				t.Fatal(err)
 			}
-			script := strings.NewReplacer("/etc/claude-cage/environment", environment, "/run/", run+"/").Replace(accountTimezoneEnvironment("America/New_York"))
+			script := strings.NewReplacer("/etc/workbench/environment", environment, "/etc/claude-cage/environment", filepath.Join(dir, "legacy-env"), "/run/", run+"/").Replace(accountTimezoneEnvironment("America/New_York"))
 			cmd := exec.Command("bash", "-c", "set -eu\n"+script)
 			cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
 			if out, err := cmd.CombinedOutput(); err != nil {

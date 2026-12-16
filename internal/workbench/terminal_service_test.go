@@ -341,7 +341,7 @@ func TestTerminalManagerReplacementIgnoresLiveLimit(t *testing.T) {
 		live = append(live, startControlledTerminal(t, &manager, nil, false, "shell"))
 	}
 	previous := newTerminalSession(nil)
-	previous.id, previous.kind, previous.closed = "previous-login", "claude-login", true
+	previous.id, previous.kind, previous.closed, previous.loginPending = "previous-login", "claude-login", true, true
 	close(previous.done)
 	manager.mu.Lock()
 	manager.sessions[previous.id] = previous
@@ -380,15 +380,11 @@ func newControlledSession() (*terminalSession, *controlledTerminal) {
 
 func startControlledTerminal(t *testing.T, manager *terminalManager, previous *terminalSession, background bool, kind string) *terminalSession {
 	t.Helper()
-	file := newControlledTerminal()
-	close(file.waitRelease)
-	session, err := manager.startReplacing(terminalRequest{afterLogin: previous, BackgroundLogin: background}, nil, "/project", kind, claudeSelection{}, nil, func() (terminalPTY, error) {
-		return file, nil
-	})
-	if err != nil {
-		_ = file.Close()
-		t.Fatal(err)
+	input := terminalRequest{afterLogin: previous, BackgroundLogin: background}
+	if kind == "claude-login" && !background {
+		input.loginDraft = &claudeSelection{}
 	}
+	session, _ := startControlledRequest(t, manager, input, kind)
 	return session
 }
 
@@ -398,6 +394,48 @@ func (f *controlledTerminal) Resize(uint16, uint16) error    { return nil }
 func (f *controlledTerminal) Kill() error                    { f.killOnce.Do(func() { close(f.killed) }); return nil }
 func (f *controlledTerminal) Wait() error                    { close(f.waitStarted); <-f.waitRelease; return nil }
 func (f *controlledTerminal) Close() error                   { _ = f.writer.Close(); return f.reader.Close() }
+
+type loginTestPTY struct {
+	*controlledTerminal
+	err error
+}
+
+func (f loginTestPTY) Wait() error { return f.err }
+
+func TestLoginFailureNotice(t *testing.T) {
+	for _, tc := range []struct {
+		line, want string
+		ok         bool
+	}{
+		{"No authorization code received", "授权回调", false},
+		{"Invalid state parameter", "授权回调", false},
+		{"Token exchange failed: invalid_grant", "换取凭据", false},
+		{"getaddrinfo ENOTFOUND platform.claude.com", "无法连接", false},
+		{"access_denied", "拒绝", false},
+		{"https://example.test/?error=access_denied", "本次登录未完成", false},
+		{"Invalid state parameter", "", true},
+	} {
+		pty := loginTestPTY{newControlledTerminal(), errors.New("exit status 1")}
+		if tc.ok {
+			pty.err = nil
+		}
+		session := newTerminalSession(pty)
+		session.kind = "claude-login"
+		go session.run()
+		text := "https://example.test/?state=private\r\nPaste code here if prompted > Couldn't log in: " + tc.line + " private\r\n"
+		for _, b := range []byte(text) {
+			if _, err := pty.writer.Write([]byte{b}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pty.writer.Close()
+		awaitTerminalSignal(t, session.done)
+		notice := session.summary()["login_notice"].(string)
+		if tc.ok && notice != "" || !strings.Contains(notice, tc.want) || strings.Contains(notice, "private") || len(session.history) != 0 || strings.Contains(string(session.subscribe().History), "private") {
+			t.Errorf("%q: unexpected notice %q or login output retained", tc.line, notice)
+		}
+	}
+}
 
 func TestTerminalEOFReapsProcessBeforeSessionCompletes(t *testing.T) {
 	session, file := newControlledSession()

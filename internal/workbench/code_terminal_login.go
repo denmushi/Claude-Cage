@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// A Code terminal can start with the official login flow. Each invocation
-// owns a fresh guest directory, even if another terminal is logging in.
+// Each new login gets a separate directory. Reauthorizing a selected
+// account reuses its profile and excludes other logins to that directory.
 func (s *Server) startCodeLogin(input terminalRequest, expectedID string) (*terminalSession, error) {
 	epoch, unlocked := s.account.access()
 	if !unlocked {
@@ -17,6 +17,13 @@ func (s *Server) startCodeLogin(input terminalRequest, expectedID string) (*term
 	input.Workspace, err = s.projectWorkspace(input.Workspace)
 	if err != nil {
 		return nil, err
+	}
+	// The requested worktree (already named) is replayed after the login;
+	// refuse a project that cannot hold one before asking for a login.
+	if input.Worktree != nil {
+		if err := checkTerminalWorktreeProject(input.Workspace); err != nil {
+			return nil, err
+		}
 	}
 	ctx, done, err := s.beginActivity(epoch)
 	if err != nil {
@@ -30,7 +37,7 @@ func (s *Server) startCodeLogin(input terminalRequest, expectedID string) (*term
 			done()
 			return nil, err
 		}
-		if a.Source == "managed" && !a.CodeUnlinked && a.Email != "" {
+		if a.BrowserProfile || a.Source == "managed" && (s.accountDesktopsSupported() || !a.CodeUnlinked && a.Email != "") {
 			draft.GuestID = a.guestID()
 			existingProfile = true
 		}
@@ -42,17 +49,27 @@ func (s *Server) startCodeLogin(input terminalRequest, expectedID string) (*term
 	}
 	go func() {
 		defer done()
+		defer func() {
+			// Failure or cancellation leaves a finished login tab, with no
+			// replacement left to protect from bulk cleanup.
+			login.mu.Lock()
+			login.loginPending = false
+			login.mu.Unlock()
+		}()
 		select {
 		case <-ctx.Done():
 			return
 		case <-login.done:
 		}
 		if !login.replaceable() {
+			// Dismissing the tab ends its PTY without starting a replacement.
+			if !existingProfile {
+				s.discardUnusedClaudeProfile(ctx, draft.GuestID)
+			}
 			return
 		}
 		login.mu.Lock()
-		if existingProfile && !login.exitOK {
-			login.loginNotice = "本次登录未完成。"
+		if (existingProfile || login.browserInstanceID != "") && !login.exitOK {
 			login.mu.Unlock()
 			return
 		}
@@ -61,6 +78,9 @@ func (s *Server) startCodeLogin(input terminalRequest, expectedID string) (*term
 		check, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
 		selected, err := s.verifiedCodeAccount(check, draft.GuestID, expectedID)
+		if selected.ID == "" && !existingProfile {
+			s.discardUnusedClaudeProfile(ctx, draft.GuestID)
+		}
 		if err == nil && selected.ID == "" {
 			err = errors.New("未完成 Claude 登录")
 		}
@@ -169,24 +189,46 @@ func (s *Server) observeCodeLogin(ctx context.Context, view mobileSession, state
 	if guest == "" {
 		guest = "default"
 	}
-	terminal := s.terminals.get(record.TerminalID)
+	terminal := s.recordTerminal(record)
 	if terminal == nil {
 		return true
 	}
 	owns := record.Connection != "" && hint.Owner == record.Connection || hint.Owner == "" && s.terminals.ownsLoginRequest(terminal, guest, record.Account.ID == "")
-	if !owns {
+	var result claudeSelection
+	if owns {
+		result, err = s.verifiedCodeAccount(ctx, guest, record.Account.ID)
+	} else {
 		// A sibling may share this CLI directory. Another process cannot take over this session.
-		reading, e := s.probeCodeLogin(ctx, guest, record.Account.ID)
-		if e != nil || ctx.Err() != nil || reading.subject() == "" {
+		var reading claudeGuestSnapshot
+		reading, err = s.probeCodeLogin(ctx, guest, record.Account.ID)
+		result.Subject = reading.subject()
+	}
+	if err != nil || ctx.Err() != nil || result.Subject == "" {
+		return true
+	}
+	sameLogin := result.Subject == record.Account.Subject && (!owns || result.ID == record.Account.ID)
+	if owns && !sameLogin {
+		if !s.op.TryLock() {
+			state.nextTry = time.Time{}
 			return true
 		}
-		if reading.subject() == record.Account.Subject {
-			if !s.acceptLoginHint(ctx, record, hint.Subject) {
-				return true
-			}
-			state.stamp = hint.Stamp
-			return false
+		defer s.op.Unlock()
+	}
+	// Discovery can reassign this PTY while the guest is answering. Check the
+	// owner again and serialize the resulting writes or close with discovery.
+	s.conversationMu.Lock()
+	defer s.conversationMu.Unlock()
+	if ctx.Err() != nil || s.recordTerminal(record) != terminal {
+		return true
+	}
+	if sameLogin {
+		if !s.acceptLoginHint(ctx, record, hint.Subject) {
+			return true
 		}
+		state.stamp = hint.Stamp
+		return false
+	}
+	if !owns {
 		terminal.mu.Lock()
 		if terminal.connectionID != record.Connection || terminal.claudeAccountID != record.Account.ID {
 			terminal.mu.Unlock()
@@ -198,22 +240,6 @@ func (s *Server) observeCodeLogin(ctx context.Context, view mobileSession, state
 		state.stamp = hint.Stamp
 		return true
 	}
-	result, err := s.verifiedCodeAccount(ctx, guest, record.Account.ID)
-	if err != nil || ctx.Err() != nil {
-		return true
-	}
-	if result.Subject == record.Account.Subject && record.Account.ID == result.ID {
-		if !s.acceptLoginHint(ctx, record, hint.Subject) {
-			return true
-		}
-		state.stamp = hint.Stamp
-		return false
-	}
-	if !s.op.TryLock() {
-		state.nextTry = time.Time{}
-		return true
-	}
-	defer s.op.Unlock()
 	from, err := s.accountForRoute(record.Account.ID)
 	if err != nil {
 		return true
@@ -241,7 +267,7 @@ func (s *Server) observeCodeLogin(ctx context.Context, view mobileSession, state
 	if err != nil {
 		return true
 	}
-	terminal = s.terminals.get(current.TerminalID)
+	terminal = s.recordTerminal(current)
 	if terminal != nil {
 		terminal.mu.Lock()
 		matches := terminal.connectionID == record.Connection

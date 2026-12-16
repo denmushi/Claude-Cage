@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func boolp(v bool) *bool { return &v }
@@ -93,6 +93,42 @@ subprocess.run = linux_command
 	}
 	if v.IPv6GlobalAddresses == nil || *v.IPv6GlobalAddresses != 0 {
 		t.Fatalf("missing address observation: %s", output)
+	}
+	if v.SharedFile || v.SharedFileStatus != "missing" {
+		t.Fatalf("absent share probe: shared=%t status=%q %s", v.SharedFile, v.SharedFileStatus, output)
+	}
+	shared := filepath.Join(dir, "shared")
+	runShare := func(content string, mode os.FileMode) guestObservation {
+		t.Helper()
+		if err := os.Remove(shared); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(shared, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(python, "-I", "-c", prelude+script, base64.StdEncoding.EncodeToString(data))
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("probe failed: %v %s", err, output)
+		}
+		var got guestObservation
+		if err := json.Unmarshal(output, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := runShare("challenge", 0444); got.SharedFile || got.SharedFileStatus != "readonly" {
+		t.Fatalf("read-only share: shared=%t status=%q", got.SharedFile, got.SharedFileStatus)
+	}
+	if got := runShare("other", 0644); got.SharedFile || got.SharedFileStatus != "mismatch" {
+		t.Fatalf("unexpected share contents: shared=%t status=%q", got.SharedFile, got.SharedFileStatus)
+	}
+	if got := runShare("challenge", 0644); !got.SharedFile || got.SharedFileStatus != "ok" {
+		t.Fatalf("writable share: shared=%t status=%q", got.SharedFile, got.SharedFileStatus)
+	}
+	rewritten, err := os.ReadFile(shared)
+	if err != nil || string(rewritten) != "challenge:guest" {
+		t.Fatalf("share probe did not round-trip: %q %v", rewritten, err)
 	}
 }
 

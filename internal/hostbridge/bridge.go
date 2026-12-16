@@ -82,9 +82,16 @@ func Start(token string, plugins ...Plugin) (*Bridge, error) {
 	}
 	base := append([]Plugin(nil), plugins...)
 	b := &Bridge{token: token, listener: listener, base: base}
+	var instructions string
+	for _, plugin := range base {
+		if command, ok := plugin.(Command); ok && command.AllowAnyDir {
+			instructions = "Use run_command for ordinary shell commands on the user's computer, including retries, and use the local file tools for files on that computer. For background work, use run_command with background and follow it with command_job. Open a visible terminal only when the user explicitly asks for one."
+		}
+	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		// One server per request keeps clients from seeing each other's state.
 		server := mcp.NewServer(&mcp.Implementation{Name: "computer", Version: "1"}, &mcp.ServerOptions{
+			Instructions: instructions,
 			Capabilities: &mcp.ServerCapabilities{
 				Tools:   &mcp.ToolCapabilities{ListChanged: true},
 				Prompts: &mcp.PromptCapabilities{ListChanged: true},

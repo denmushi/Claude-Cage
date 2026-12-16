@@ -12,15 +12,31 @@ import (
 	"time"
 )
 
+var errReadGSettings = errors.New("无法读取主机桌面代理设置，请检查代理软件或设置 HTTPS_PROXY；未切换直连")
+
 func systemProxy(req *http.Request) (*url.URL, error) {
-	if _, err := exec.LookPath("gsettings"); err != nil {
+	program, err := exec.LookPath("gsettings")
+	if errors.Is(err, exec.ErrNotFound) {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, errReadGSettings
 	}
 	ctx, cancel := context.WithTimeout(req.Context(), 3*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "gsettings", "list-recursively", "org.gnome.system.proxy").Output()
+	cmd := exec.CommandContext(ctx, program, "list-recursively", "org.gnome.system.proxy")
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	output, err := cmd.Output()
 	if err != nil {
-		return nil, errors.New("无法读取主机桌面代理设置，请检查代理软件或设置 HTTPS_PROXY；未切换直连")
+		// A non-GNOME desktop can ship gsettings without desktop schemas.
+		// Only accept the exact GLib diagnostics for an absent root schema.
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 && ctx.Err() == nil && len(output) == 0 {
+			switch strings.TrimSpace(string(exit.Stderr)) {
+			case "No schemas installed", "No such schema “org.gnome.system.proxy”", "No such schema 'org.gnome.system.proxy'":
+				return nil, nil
+			}
+		}
+		return nil, errReadGSettings
 	}
 	return gnomeProxy(req, string(output))
 }
@@ -71,7 +87,9 @@ func gnomeProxy(req *http.Request, settings string) (*url.URL, error) {
 			}
 		}
 		return staticProxy(req, httpProxy, httpsProxy, strings.Join(hosts, ","))
-	default:
+	case "none":
 		return nil, nil
+	default:
+		return nil, errReadGSettings
 	}
 }

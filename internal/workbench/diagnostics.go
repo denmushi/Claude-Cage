@@ -14,9 +14,9 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 func (s *Server) diagnosticStatus(w http.ResponseWriter, r *http.Request) {
@@ -28,15 +28,7 @@ func (s *Server) diagnosticStatus(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, info)
 }
 func (s *Server) diagnosticEvent(w http.ResponseWriter, r *http.Request) {
-	s.diagnosticRateMu.Lock()
-	if time.Since(s.diagnosticWindow) > time.Minute {
-		s.diagnosticWindow = time.Now()
-		s.diagnosticCount = 0
-	}
-	s.diagnosticCount++
-	permitted := s.diagnosticCount <= 60
-	s.diagnosticRateMu.Unlock()
-	if !permitted {
+	if !s.diagnosticReports.admit(60, time.Minute, time.Now()) {
 		http.Error(w, "诊断上报过于频繁", http.StatusTooManyRequests)
 		return
 	}
@@ -75,8 +67,13 @@ func (s *Server) diagnosticExport(w http.ResponseWriter, r *http.Request) {
 		var err error
 		guest, err = s.guest(ctx, `sudo python3 - <<'CAGE_DIAGNOSTIC_JOURNAL'
 import subprocess, sys
-result = subprocess.run(['journalctl','--namespace=cage','--no-pager','-o','short-iso','-n','150','--since','14 days ago'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True)
-data = result.stdout
+# Services log to their own namespace; earlier versions used a former name
+# whose entries remain readable until they expire.
+data = b''
+for namespace in ('cage', 'services'):
+    result = subprocess.run(['journalctl','--namespace='+namespace,'--no-pager','-o','short-iso','-n','150','--since','14 days ago'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+    if result.returncode == 0:
+        data += result.stdout
 if len(data) > 49152:
     data = data[-49152:]
     data = data.partition(b'\n')[2]
@@ -86,7 +83,7 @@ CAGE_DIAGNOSTIC_JOURNAL`)
 			guest = nil
 			guestState = "guest collection failed"
 		} else {
-			guestState = "collected last 150 service lines (max 48 KiB)"
+			guestState = "collected recent service lines (max 48 KiB)"
 		}
 	}
 	var bundle bytes.Buffer

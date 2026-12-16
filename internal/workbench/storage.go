@@ -7,9 +7,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
 func (s *Server) localVMStorage() bool {
@@ -32,6 +32,29 @@ func (s *Server) storageRecoveryStatus() storageRecoveryView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.storageRecoveryStatusLocked()
+}
+
+// noteDeletedStorage records a storage read that already happened. A missing
+// folder is remembered until a later read shows the directory is present.
+// /api/status only publishes this snapshot.
+func (s *Server) noteDeletedStorage(location cage.StorageLocation, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.missingStorageDirectory = ""
+	if errors.Is(err, cage.ErrStorageMissing) {
+		s.missingStorageDirectory = location.Directory
+	}
+}
+
+// cacheDeletedStorage refreshes the home screen snapshot at startup or on an
+// explicit start. An unreadable directory cannot be offered for replacement.
+func (s *Server) cacheDeletedStorage() bool {
+	if !s.localVMStorage() {
+		return false
+	}
+	location, err := cage.GetStorageLocation(s.profile)
+	s.noteDeletedStorage(location, err)
+	return errors.Is(err, cage.ErrStorageMissing)
 }
 
 func (s *Server) requireStorageReady() error {
@@ -63,6 +86,10 @@ func storageRecoveryRoute(r *http.Request) bool {
 		return true
 	}
 	if r.Method == http.MethodGet {
+		// Receipts are in-memory host state, including while recovering storage.
+		if strings.HasPrefix(path, "/api/agent/jobs/") {
+			return true
+		}
 		switch path {
 		case "/api/status", "/api/settings", "/api/appearance", "/api/favorites", "/api/proxy", "/api/agent/routes", "/api/environment/storage", "/api/environment/initialization", "/api/environment/device-reset":
 			return true
@@ -105,6 +132,13 @@ func (s *Server) recoverEnvironmentStorage(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+type storageChangeRequest struct {
+	Directory string `json:"directory"`
+	Previous  string `json:"previous"`
+	Migrate   bool   `json:"migrate"`
+	Missing   bool   `json:"missing"`
+}
+
 func (s *Server) environmentStorage(w http.ResponseWriter, r *http.Request) {
 	if !s.localVMStorage() {
 		http.Error(w, "仅本机虚拟机支持调整存储位置", http.StatusConflict)
@@ -116,6 +150,7 @@ func (s *Server) environmentStorage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		location, err := cage.GetStorageLocation(s.profile)
+		s.noteDeletedStorage(location, err)
 		if errors.Is(err, cage.ErrStorageMissing) {
 			jsonReply(w, struct {
 				cage.StorageLocation
@@ -150,12 +185,7 @@ func (s *Server) environmentStorage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var input struct {
-		Directory string `json:"directory"`
-		Previous  string `json:"previous"`
-		Migrate   bool   `json:"migrate"`
-		Missing   bool   `json:"missing"`
-	}
+	var input storageChangeRequest
 	if !readJSON(w, r, &input) {
 		return
 	}
@@ -196,6 +226,9 @@ func (s *Server) environmentStorage(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, os.ErrPermission) {
 			return errors.New("无法写入所选存储目录。请在当前页面选择有写入权限的本地文件夹后重试，已有数据已保留")
+		}
+		if err == nil {
+			s.noteDeletedStorage(cage.StorageLocation{}, nil)
 		}
 		return err
 	})

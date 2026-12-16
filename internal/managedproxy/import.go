@@ -49,6 +49,10 @@ func Parse(data []byte, sourceID string) ([]Node, error) {
 // Node import keeps remote files from changing listeners, routes, or file paths.
 // Store.Import separately adopts the bounded source-specific node resolver list.
 func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
+	return parseSourceNodes(data, sourceID, map[string]*RelayGroup{})
+}
+
+func parseSourceNodes(data []byte, sourceID string, relays map[string]*RelayGroup) ([]Node, []NodeIssue, error) {
 	if len(data) == 0 || len(data) > MaxImport {
 		return nil, nil, errors.New("配置为空或超过 8 MiB")
 	}
@@ -58,7 +62,7 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		Groups    []map[string]any `yaml:"proxy-groups"`
 		Providers yaml.Node        `yaml:"proxy-providers"`
 	}
-	yamlErr := yaml.Unmarshal(data, &input)
+	yamlErr := UnmarshalClashConfig(data, &input)
 	var proxies []map[string]any
 	var presetReasons []string
 	if yamlErr == nil {
@@ -83,7 +87,10 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		return nil, nil, errors.New("配置需要包含 1–3000 个 proxies 节点；仅含远程 provider 的配置请改为导入节点订阅链接")
 	}
 	types := map[string]bool{}
-	for _, k := range strings.Fields("http socks5 ss ssr vmess vless trojan hysteria hysteria2 tuic anytls mieru ssh") {
+	// wireguard, including amnezia-wg-option, is parsed by the bundled core.
+	// Surge's [WireGuard] section stays unsupported until that segment can be
+	// converted into one of these inline nodes.
+	for _, k := range strings.Fields("http socks5 ss ssr vmess vless trojan hysteria hysteria2 tuic anytls mieru ssh wireguard") {
 		types[k] = true
 	}
 	counts := map[string]int{}
@@ -91,7 +98,7 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 	for i, p := range proxies {
 		// Canonicalize only fields Cage reads or rewrites. Protocol parameters
 		// and opaque maps such as HTTP headers belong to the bundled core.
-		keyErrors[i] = normalizeImportKeys(p, "name", "type", "server", "udp", "dialer-proxy")
+		keyErrors[i] = normalizeImportKeys(p, "name", "type", "server", "port", "udp", "dialer-proxy")
 		name, _ := p["name"].(string)
 		counts[name]++
 	}
@@ -105,8 +112,16 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		name, _ := p["name"].(string)
 		typ, _ := p["type"].(string)
 		server, _ := p["server"].(string)
+		notice := subscriptionNoticeLabel(name, server, p)
+		var peerErr error
+		if notice == "" && presetReasons[i] == "" && keyErrors[i] == nil {
+			peerErr = normalizeWireGuardPeers(typ, p)
+		}
+		servers := nodeServers(p)
 		issue := NodeIssue{Index: i + 1}
-		if len(name) <= 240 {
+		if notice != "" {
+			issue.Name = notice // Do not copy a subscription URL or token from the notice.
+		} else if len(name) <= 240 {
 			issue.Name = name
 		}
 		if types[typ] {
@@ -117,6 +132,8 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 			issue.Reason = presetReasons[i]
 		case keyErrors[i] != nil:
 			issue.Reason = keyErrors[i].Error()
+		case notice != "":
+			issue.Reason = "订阅信息占位节点"
 		case strings.TrimSpace(name) == "" || len(name) > 240:
 			issue.Reason = "节点名称为空或过长"
 		case counts[name] > 1:
@@ -129,22 +146,38 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 			} else if unsupportedCoreTypes[known] != "" {
 				issue.Type, issue.Reason = known, unsupportedCoreTypes[known]
 			}
-		case server == "" || len(server) > 253:
+		case peerErr != nil:
+			issue.Reason = peerErr.Error()
+		case len(server) > 253 || len(servers) == 0 || (typ != "wireguard" && server == ""):
 			issue.Reason = "节点服务器缺失或过长"
-		case local.contains(server):
-			localCount++
-			issue.Reason = ErrLocalProxyNode.Error()
 		default:
-			if err := normalizeWebSocket(p); err != nil {
+			if err := normalizeProxyUserID(p); err != nil {
+				issue.Reason = err.Error()
+			} else if err := normalizeWebSocket(p); err != nil {
 				issue.Reason = err.Error()
 			} else if typ == "ssh" && sshPrivateKeyPath(p) {
 				issue.Reason = "SSH 节点的 private-key 必须直接填写私钥内容，不能引用本机文件"
-			} else if unsafeOption(withoutSSHPrivateKey(p)) {
+			} else if err := normalizeWireGuardPrivateKey(typ, p); err != nil {
+				issue.Reason = err.Error()
+			} else if unsafeOption(withoutProtocolPrivateKey(typ, p)) {
 				issue.Reason = "节点不能引用本机文件、网络接口或额外路由"
+			} else if err := checkECHOptions(p); err != nil {
+				issue.Reason = err.Error()
 			} else if typ == "hysteria2" {
 				if err := normalizeHysteria2(p); err != nil {
 					issue.Reason = err.Error()
 				}
+			}
+			defaultRealityFingerprint(p)
+		}
+		if issue.Reason == "" {
+			// Check local addresses after IDNA conversion. Keep checking an
+			// inactive WireGuard top-level address as well as all its peers.
+			if err := normalizeImportedEndpoints(p); err != nil {
+				issue.Reason = err.Error()
+			} else if local.containsNode(server, nodeServers(p)) {
+				localCount++
+				issue.Reason = ErrLocalProxyNode.Error()
 			}
 		}
 		issues[i] = issue
@@ -156,20 +189,34 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		names[name], indexes[id] = id, i
 		candidates = append(candidates, Node{ID: id, Name: name, Type: typ, Config: p})
 	}
-	groups := singleNodeGroups(input.Groups)
+	// Only direct candidates can form one automatic hop. Flattening a
+	// candidate's own dialer would change the path to the exit.
+	direct := map[string]bool{}
+	for _, n := range candidates {
+		_, chained := n.Config["dialer-proxy"]
+		direct[n.ID] = !chained
+	}
+	groups := importDialerGroups(input.Groups, sourceID, names, direct, relays)
 	byID := map[string]Node{}
 	for _, n := range candidates {
 		p := n.Config
-		p["name"], p["udp"] = n.ID, false
+		// udp selects forwarding inside the core. WireGuard's handshake is UDP,
+		// so an explicit true on that type is kept. Every other protocol stays
+		// TCP-only. Guest public UDP is still blocked by the gate.
+		if n.Type != "wireguard" || p["udp"] != true {
+			p["udp"] = false
+		}
+		p["name"] = n.ID
 		if v, exists := p["dialer-proxy"]; exists {
-			target, ok := v.(string)
-			if ok && names[target] == "" {
-				target = resolveGroupNode(target, groups, names)
+			name, _ := v.(string)
+			target := names[name]
+			if target == "" {
+				target = groups[name]
 			}
-			if !ok || names[target] == "" {
+			if target == "" {
 				issues[indexes[n.ID]].Reason = "代理链必须引用同一来源中成功导入的具体节点，不能引用 DIRECT 或选择分组"
 			} else {
-				p["dialer-proxy"] = names[target]
+				p["dialer-proxy"] = target
 			}
 		}
 		byID[n.ID] = n
@@ -191,11 +238,17 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 			return false
 		}
 		state[id] = 1
-		if target, _ := byID[id].Config["dialer-proxy"].(string); target != "" && !usable(target) {
-			if issues[i].Reason == "" {
-				issues[i].Reason = "代理链依赖的中转节点不可用或存在循环"
+		target, _ := byID[id].Config["dialer-proxy"].(string)
+		if parent, ok := byID[target]; ok {
+			if !usable(target) {
+				if issues[i].Reason == "" {
+					issues[i].Reason = "代理链依赖的中转节点不可用或存在循环"
+				}
+				return false
 			}
-			return false
+			if parent.NeedsRelay() {
+				byID[id].Config["dialer-proxy"] = pendingDialer
+			}
 		}
 		state[id] = 2
 		return true
@@ -222,20 +275,59 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		}
 		return nil, skipped, fmt.Errorf("没有可导入的节点，已跳过 %d 个；%s", len(skipped), strings.Join(details, "；"))
 	}
+	used := map[string]bool{}
+	for _, n := range out {
+		via, _ := n.Config["dialer-proxy"].(string)
+		used[via] = true
+	}
+	for id := range relays {
+		if !used[id] {
+			delete(relays, id)
+		}
+	}
 	return out, skipped, nil
 }
 
-// singleNodeGroups maps each proxy group to its members when the group lists
-// them explicitly. Groups that add members from providers or filters are left
-// out, so their membership is never guessed.
-func singleNodeGroups(groups []map[string]any) map[string][]string {
-	out := map[string][]string{}
+// defaultRealityFingerprint gives a REALITY node without client-fingerprint
+// the Chrome ClientHello. The core otherwise sends Go's own ClientHello, which
+// REALITY servers accept but never forward data for (#1260). Shadowrocket,
+// Surge and Xray clients send a browser fingerprint by default, so their
+// exports omit it. Every import path ends here, so the default is set once.
+func defaultRealityFingerprint(p map[string]any) {
+	if _, reality := p["reality-opts"]; !reality {
+		return
+	}
+	if fp, _ := p["client-fingerprint"].(string); fp == "" {
+		p["client-fingerprint"] = "chrome"
+	}
+}
+
+// A pending node retains an explicit rejecting dialer in every generated
+// config, including account routes and configurations read by older clients.
+const pendingDialer = "REJECT"
+
+var ErrRelayRequired = errors.New("请在代理链中为此节点配置中转")
+
+func (n Node) NeedsRelay() bool { return n.Config["dialer-proxy"] == pendingDialer }
+
+// importDialerGroups resolves singleton wrappers and the two automatic group
+// strategies supported by Cage. Never forward provider URLs or probe options.
+func importDialerGroups(groups []map[string]any, sourceID string, names map[string]string, direct map[string]bool, relays map[string]*RelayGroup) map[string]string {
+	resolved := map[string]string{}
+	aliases := map[string]string{}
+	seen := map[string]bool{}
 	for _, g := range groups {
 		name, _ := g["name"].(string)
-		raw, _ := g["proxies"].([]any)
-		if name == "" || len(raw) == 0 {
+		if name == "" {
 			continue
 		}
+		if seen[name] {
+			delete(aliases, name)
+			resolved[name] = ""
+			continue
+		}
+		seen[name] = true
+		raw, _ := g["proxies"].([]any)
 		dynamic := false
 		for key := range g {
 			switch optionKey(key) {
@@ -244,50 +336,60 @@ func singleNodeGroups(groups []map[string]any) map[string][]string {
 			}
 		}
 		if dynamic {
+			resolved[name] = pendingDialer
 			continue
 		}
-		members := make([]string, 0, len(raw))
-		for _, m := range raw {
-			member, ok := m.(string)
-			if !ok {
-				members = nil
+		if len(raw) == 1 {
+			aliases[name], _ = raw[0].(string)
+			continue
+		}
+		if len(raw) < 2 {
+			continue
+		}
+		resolved[name] = pendingDialer
+		strategy, _ := g["type"].(string)
+		if !validRelayStrategy(strategy) || len(raw) > MaxRelayGroupNodes {
+			continue
+		}
+		var ids []string
+		members := map[string]bool{}
+		for _, member := range raw {
+			node, _ := member.(string)
+			id := names[node]
+			if !direct[id] || members[id] {
 				break
 			}
-			members = append(members, member)
+			members[id] = true
+			ids = append(ids, id)
 		}
-		if members != nil {
-			if _, duplicate := out[name]; duplicate {
-				out[name] = nil
-				continue
+		if len(ids) == len(raw) {
+			hash := sha256.Sum256([]byte(sourceID + "\x00" + name))
+			id := "relay-" + hex.EncodeToString(hash[:12])
+			relays[id] = &RelayGroup{Strategy: strategy, NodeIDs: ids}
+			resolved[name] = id
+		}
+	}
+	for name := range aliases {
+		target := name
+		for range 8 {
+			member := aliases[target]
+			if id := names[member]; id != "" {
+				resolved[name] = id
+				break
 			}
-			out[name] = members
+			if _, alias := aliases[member]; !alias {
+				resolved[name] = resolved[member]
+				break
+			}
+			target = member
 		}
 	}
-	return out
-}
-
-// resolveGroupNode follows a dialer-proxy that names a group with exactly one
-// member until it reaches a node of this source. Groups with several members,
-// DIRECT, missing members and cycles are not resolved: the chosen hop of such a
-// group depends on runtime selection, which an imported node cannot carry.
-func resolveGroupNode(target string, groups map[string][]string, names map[string]string) string {
-	for range 8 {
-		members, ok := groups[target]
-		if !ok || len(members) != 1 {
-			return ""
-		}
-		target = members[0]
-		if names[target] != "" {
-			return target
-		}
-	}
-	return ""
+	return resolved
 }
 
 // inlineProviderNodes reads nodes from inline proxy-providers in file order.
-// Remote and file providers are not fetched. An inline provider whose override
-// or filters would rewrite or drop its nodes is reported instead of imported,
-// because Cage would otherwise apply them differently from the source client.
+// Remote and file providers are not fetched. Only name decorations are safe
+// to apply here, before duplicate detection and dialer resolution.
 func inlineProviderNodes(node *yaml.Node) ([]map[string]any, []string) {
 	if node.Kind != yaml.MappingNode {
 		return nil, nil
@@ -303,16 +405,26 @@ func inlineProviderNodes(node *yaml.Node) ([]map[string]any, []string) {
 		if node.Content[i+1].Decode(&provider) != nil || !strings.EqualFold(provider.Type, "inline") {
 			continue
 		}
-		reason := ""
-		for key := range provider.Rest {
-			switch optionKey(key) {
-			case "override", "filter", "exclude-filter", "exclude-type":
-				reason = "inline provider 设置了 override 或过滤规则，暂不支持；请展开为顶层 proxies 后再导入"
-			}
-		}
+		prefix, suffix, ok := providerNameOverrides(provider.Rest)
 		for _, p := range provider.Payload {
 			if p == nil {
 				p = map[string]any{}
+			}
+			reason := ""
+			if !ok {
+				reason = "inline provider 设置了 override 或过滤规则，暂不支持；请展开为顶层 proxies 后再导入"
+			} else if (prefix != "" || suffix != "") && normalizeImportKeys(p, "name", "server") == nil {
+				name, _ := p["name"].(string)
+				server, _ := p["server"].(string)
+				// Keep subscription notices recognizable for redaction, and bound
+				// the expanded size even if one long prefix applies to every node.
+				if strings.TrimSpace(name) != "" && subscriptionNoticeLabel(name, server, p) == "" {
+					if len(prefix)+len(name)+len(suffix) > 240 {
+						reason = "节点名称为空或过长"
+					} else {
+						p["name"] = prefix + name + suffix
+					}
+				}
 			}
 			nodes = append(nodes, p)
 			reasons = append(reasons, reason)
@@ -321,9 +433,115 @@ func inlineProviderNodes(node *yaml.Node) ([]map[string]any, []string) {
 	return nodes, reasons
 }
 
+func providerNameOverrides(options map[string]any) (prefix, suffix string, ok bool) {
+	if normalizeImportKeys(options, "override", "filter", "exclude-filter", "exclude-type") != nil {
+		return "", "", false
+	}
+	for _, key := range []string{"filter", "exclude-filter", "exclude-type"} {
+		if _, found := options[key]; found {
+			return "", "", false
+		}
+	}
+	raw, found := options["override"]
+	if !found {
+		return "", "", true
+	}
+	override, ok := raw.(map[string]any)
+	if !ok || normalizeImportKeys(override, "additional-prefix", "additional-suffix") != nil {
+		return "", "", false
+	}
+	for key, value := range override {
+		text, ok := value.(string)
+		if !ok {
+			return "", "", false
+		}
+		switch key {
+		case "additional-prefix":
+			prefix = text
+		case "additional-suffix":
+			suffix = text
+		default:
+			return "", "", false
+		}
+	}
+	return prefix, suffix, true
+}
+
 // Mihomo's decoder matches keys case-insensitively and treats '_' as '-'.
 func optionKey(key string) string {
 	return strings.ToLower(strings.ReplaceAll(key, "_", "-"))
+}
+
+// Some subscriptions encode notices as proxies at this exact endpoint.
+// Require both signals; the endpoint and descriptive names are valid on their own.
+func subscriptionNoticeLabel(name, server string, config map[string]any) string {
+	if server != "8.8.8.8" {
+		return ""
+	}
+	foundPort := false
+	for key, value := range config {
+		if !strings.EqualFold(key, "port") {
+			continue
+		}
+		if foundPort || (value != 8 && value != "8") {
+			return ""
+		}
+		foundPort = true
+	}
+	if !foundPort {
+		return ""
+	}
+	name = strings.TrimSpace(name)
+	if strings.HasPrefix(name, "强烈推荐使用官方客户端") {
+		return "强烈推荐使用官方客户端"
+	}
+	if i := strings.IndexAny(name, ":："); i >= 0 {
+		label := strings.TrimSpace(name[:i])
+		switch label {
+		case "剩余流量", "距离下次重置剩余", "套餐到期", "官网":
+			return label
+		}
+	}
+	return ""
+}
+
+// normalizeProxyUserID copies a VLESS or VMess user id stored as uid into
+// uuid. Mihomo ignores the unknown uid field, so a missing uuid still passes
+// a config test and fails only when the core dials. A uuid field that is
+// already present, including another spelling of that key, is left as written.
+func normalizeProxyUserID(p map[string]any) error {
+	typ, _ := p["type"].(string)
+	if typ != "vless" && typ != "vmess" {
+		return nil
+	}
+	if len(importKeys(p, "uuid")) > 0 {
+		return nil
+	}
+	keys := importKeys(p, "uid")
+	if len(keys) == 0 {
+		return nil
+	}
+	if len(keys) > 1 {
+		return fmt.Errorf("节点字段 %s 存在重复写法，请仅保留一种", "uid")
+	}
+	raw, ok := p[keys[0]].(string)
+	value := strings.TrimSpace(raw)
+	if !ok || value == "" {
+		return nil
+	}
+	p["uuid"] = value
+	delete(p, keys[0])
+	return nil
+}
+
+func importKeys(p map[string]any, canonical string) []string {
+	keys := make([]string, 0, 1)
+	for key := range p {
+		if optionKey(key) == canonical {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 func normalizeImportKeys(p map[string]any, keys ...string) error {
@@ -346,6 +564,46 @@ func normalizeImportKeys(p map[string]any, keys ...string) error {
 	return nil
 }
 
+// normalizeWireGuardPrivateKey requires an inline 32-byte key and collapses
+// case and underscore spellings of private-key. Other protocols are unchanged.
+func normalizeWireGuardPrivateKey(typ string, p map[string]any) error {
+	if typ != "wireguard" {
+		return nil
+	}
+	if err := normalizeImportKeys(p, "private-key"); err != nil {
+		return err
+	}
+	if !inlineWireGuardPrivateKey(p["private-key"]) {
+		return errors.New("WireGuard 节点的 private-key 必须是内联的 32 字节标准 Base64，不能引用本机文件")
+	}
+	return nil
+}
+
+func normalizeWireGuardPeers(typ string, p map[string]any) error {
+	if typ != "wireguard" {
+		return nil
+	}
+	if err := normalizeImportKeys(p, "peers"); err != nil {
+		return err
+	}
+	items, err := wireGuardPeers(p)
+	if err != nil {
+		return err
+	}
+	for _, peer := range items {
+		if err := normalizeImportKeys(peer, "server", "port"); err != nil {
+			return err
+		}
+		server, ok := peer["server"].(string)
+		server = strings.TrimSpace(server)
+		if !ok || server == "" || len(server) > 253 {
+			return errors.New("WireGuard peer 的 server 缺失或过长")
+		}
+		peer["server"] = server
+	}
+	return nil
+}
+
 // The core reads private-key as a file path unless the value contains
 // "PRIVATE KEY". Only inline key content keeps imports away from local files.
 func sshPrivateKeyPath(p map[string]any) bool {
@@ -360,10 +618,13 @@ func sshPrivateKeyPath(p map[string]any) bool {
 	return !ok || !strings.Contains(key, "PRIVATE KEY")
 }
 
-// withoutSSHPrivateKey exempts only an SSH node's inline top-level key from the
-// file checks; nested options and every other protocol keep the full checks.
-func withoutSSHPrivateKey(p map[string]any) map[string]any {
-	if p["type"] != "ssh" {
+// withoutProtocolPrivateKey exempts only the one inline key a protocol may
+// carry: an SSH PEM, or a WireGuard 32-byte key, both at the top level.
+// Nested keys and every other protocol keep the full checks. The core's TLS
+// loader reads a non-PEM private-key as a file path, so a WireGuard-shaped
+// value is still rejected on those protocols.
+func withoutProtocolPrivateKey(typ string, p map[string]any) map[string]any {
+	if typ != "ssh" && typ != "wireguard" {
 		return p
 	}
 	if _, exists := p["private-key"]; !exists {

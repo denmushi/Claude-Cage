@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  appliedRouteSourceErrors,
   RELAY_STRATEGY_FALLBACK,
   RELAY_STRATEGY_URL_TEST,
   bulkToggleNodesInRelayHop,
   canSwapTwoHopRoute,
   hasConfiguredRelays,
+  hopCandidateIDs,
   hopsEqual,
   isMultiNodeHop,
   moveNodeInRelayHop,
@@ -163,4 +165,30 @@ test("switching single mode and back preserves remembered relays without exit co
     restoreChainRoute(nodeHop("exit1"), [relayHop({ source_id: "deleted-source" })], sources, usableIDs),
     [relayHop(), nodeHop("exit1")],
   );
+});
+
+test("a node with an unresolved dialer needs a preceding relay", () => {
+  const sources = [{ id: "src", nodes: [{ id: "a" }, { id: "b" }, { id: "exit", relay_required: true }] }];
+  const ids = new Set(["a", "b", "exit"]);
+  assert.equal(validateRouteHops([nodeHop("exit")], sources, ids).valid, false);
+  const route = [relayHop({ source_id: "src" }), nodeHop("exit")];
+  assert.equal(validateRouteHops(route, sources, ids).valid, true);
+  assert.deepEqual(hopCandidateIDs(route[0], route, sources, ids), ["a", "b"]);
+  assert.equal(validateRouteHops([relayHop({ node_ids: ["exit"] }), nodeHop("a")], sources, ids).valid, false);
+});
+
+test("rejected update of the applied exit's source is reported with the route (#1574)", () => {
+  const error = `订阅更新移除或跳过了当前出口或中转节点 "美国住宅"：节点未包含在更新中；原配置已保留，请先应用其他节点再更新`;
+  const failing = sources.map((source) => (source.id === "home" ? { ...source, error } : { ...source, error: "下载失败" }));
+  assert.deepEqual(
+    appliedRouteSourceErrors({ sources: failing, selected: "exit1" }).map((source) => source.error),
+    [error],
+  );
+  // Whole-source relay groups and legacy chains count too; unrelated sources do not.
+  assert.deepEqual(
+    appliedRouteSourceErrors({ sources: failing, route_hops: [{ relay: { source_id: "airport" } }, { node_id: "exit1" }] }).map((s) => s.id),
+    ["airport", "home"],
+  );
+  assert.deepEqual(appliedRouteSourceErrors({ sources: failing, route: ["hk1", "jp1"], selected: "jp1" }).map((s) => s.id), ["airport"]);
+  assert.deepEqual(appliedRouteSourceErrors({ sources, selected: "exit1" }), []);
 });

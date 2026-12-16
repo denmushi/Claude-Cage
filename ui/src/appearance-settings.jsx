@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { api, native, nativeAvailable } from "./api";
 import { useAppearance } from "./appearance";
-import { isLinux } from "./platform.mjs";
+import { isLinux, isMac, isWindows } from "./platform.mjs";
 import {
   colorGroups,
   colorTokens,
@@ -34,10 +34,13 @@ import {
   systemUIFont,
   systemCodeFont,
   themeVariables,
+  uiFontSuggestionsForPlatform,
 } from "./appearance-state.mjs";
 import { useTranslation } from "./interface-language.mjs";
 
 const codeFontSuggestions = ["SF Mono", "Menlo", "Monaco", "JetBrains Mono"];
+const windowsCodeFontSuggestions = ["Cascadia Mono", "Cascadia Code", "Consolas", "JetBrains Mono"];
+const uiFontSuggestions = uiFontSuggestionsForPlatform({ isWindows, isLinux });
 const linuxCodeFontSuggestions = [
   "Sarasa Mono SC", "Noto Sans Mono CJK SC", "Noto Sans Mono",
   "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono",
@@ -373,10 +376,7 @@ function ThemeCard({ variant, value, active, onChange, codeFonts }) {
                 patch({ fonts: { ...value.fonts, ui: next } })
               }
             >
-              <option value="system-ui" />
-              <option value="PingFang SC" />
-              <option value="Helvetica Neue" />
-              <option value="Arial" />
+              {uiFontSuggestions.map((name) => <option key={name} value={name} />)}
             </InlineSelect>
           </label>
           <label>
@@ -392,16 +392,18 @@ function ThemeCard({ variant, value, active, onChange, codeFonts }) {
               {codeFonts.map((name) => <option key={name} value={name} />)}
             </InlineSelect>
           </label>
-          <label className="appearance-switch">
-            <span>{tr("半透明侧栏")}</span>
-            <input
-              type="checkbox"
-              role="switch"
-              aria-label={tr("{0}半透明侧栏", label)}
-              checked={!value.opaqueWindows}
-              onChange={(e) => patch({ opaqueWindows: !e.target.checked })}
-            />
-          </label>
+          {isMac && (
+            <label className="appearance-switch">
+              <span>{tr("半透明侧栏")}</span>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={tr("{0}半透明侧栏", label)}
+                checked={!value.opaqueWindows}
+                onChange={(e) => patch({ opaqueWindows: !e.target.checked })}
+              />
+            </label>
+          )}
         </div>
       )}
     </section>
@@ -648,7 +650,9 @@ export function AppearanceSettings() {
   const tr = useTranslation();
   const { appearance, theme, variant, loading, saving, error, update, retry } =
     useAppearance();
-  const [codeFonts, setCodeFonts] = useState(isLinux ? [] : codeFontSuggestions);
+  const [codeFonts, setCodeFonts] = useState(
+    isLinux ? [] : isWindows ? windowsCodeFontSuggestions : codeFontSuggestions,
+  );
   useEffect(() => {
     if (isLinux) void installedLinuxCodeFonts().then(setCodeFonts);
   }, []);
@@ -808,17 +812,19 @@ export function AppearanceSettings() {
               />
             </label>
           </SettingRow>
-          <SettingRow label={tr("字体平滑")}>
-            <label className="appearance-switch">
-              <input
-                type="checkbox"
-                role="switch"
-                aria-label={tr("字体平滑")}
-                checked={appearance.fontSmoothing}
-                onChange={(e) => patch({ fontSmoothing: e.target.checked })}
-              />
-            </label>
-          </SettingRow>
+          {isMac && (
+            <SettingRow label={tr("字体平滑")}>
+              <label className="appearance-switch">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-label={tr("字体平滑")}
+                  checked={appearance.fontSmoothing}
+                  onChange={(e) => patch({ fontSmoothing: e.target.checked })}
+                />
+              </label>
+            </SettingRow>
+          )}
           <SettingRow
             label={tr("模糊状态栏中的 IP 与位置")}
             description={tr("截图或共享屏幕时模糊底部状态栏中的出口 IP 和位置，鼠标悬停或键盘聚焦时显示。")}

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/sylvinus/agent-vm/internal/desktop"
-	"github.com/sylvinus/agent-vm/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 )
 
 const connectionHeader = "X-Cage-Connection"
@@ -24,6 +24,7 @@ type remoteGateway struct {
 	clientShares   map[string]*clientProjectGrant
 	pluginServices *remotePluginSessionServices
 	approvalAsk    func(context.Context, string, string) (desktop.Scope, bool)
+	uiApprovalAsk  func(context.Context, uiApprovalRequest) (desktop.Scope, bool)
 	store          *remotehost.Store
 	manager        *remotehost.Manager
 	desktop        *desktopGateway
@@ -285,7 +286,13 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 	} else {
 		session, err = s.remote.manager.Acquire(requestConnection(r))
 	}
-	if remote && (r.URL.Path == "/api/projects/client-share" || r.URL.Path == "/api/host-tools/approvals/channel" || r.URL.Path == "/api/host-tools/client-bridge") {
+	// The local transport authenticates to its controller on behalf of the
+	// gateway. Check the requesting window before forwarding that credential.
+	if !remote && strings.HasPrefix(r.URL.Path, "/api/host-tools/approvals/") && r.URL.Path != "/api/host-tools/approvals/channel" && !s.approvalFromWindow(r) {
+		http.Error(w, "请在本机 Cage 窗口处理授权请求", http.StatusForbidden)
+		return true
+	}
+	if remote && (r.URL.Path == "/api/projects/client-share" || r.URL.Path == "/api/host-tools/approvals/channel" || r.URL.Path == "/api/host-tools/approvals/events" || strings.HasPrefix(r.URL.Path, "/api/host-tools/approvals/") || r.URL.Path == "/api/host-tools/client-bridge") {
 		http.NotFound(w, r)
 		return true
 	}
@@ -295,6 +302,10 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 	}
 	if remote && r.URL.Path == "/api/account-proxy" && !s.hasTrustedView(r) {
 		http.Error(w, "请在本机 Cage 窗口管理账号代理设置", http.StatusForbidden)
+		return true
+	}
+	if r.URL.Path == "/api/agent-awake" && (remote || r.Method == http.MethodPost && !s.hasTrustedView(r)) {
+		http.Error(w, "请切换到本机 Mac 环境管理 Agent 防休眠", http.StatusForbidden)
 		return true
 	}
 	if remote && (r.URL.Path == "/api/environment/storage" || r.URL.Path == "/api/environment/storage/recover") {

@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/usererror"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
 
 // All guest platforms return the same observation contract. Do not infer a
@@ -51,6 +51,10 @@ func incompleteExitSamples(hostIP string, hostErr error, terminal networkObserva
 // 503 responses from an upstream HTTP 503. Arbitrary strings are ignored.
 func diagnosticFailureDetail(obs networkObservation) string {
 	switch obs.Reason {
+	case "node.connect.timeout":
+		return "连接代理节点超时"
+	case "node.handshake.timeout":
+		return "与代理节点握手超时"
 	case "timeout":
 		return "内部检测超时"
 	case "tls_timeout":
@@ -59,6 +63,14 @@ func diagnosticFailureDetail(obs networkObservation) string {
 		return "内部检测 TLS 握手失败"
 	case "reality_auth":
 		return "内部检测代理节点 REALITY 认证失败"
+	case "proxy_bind":
+		return "内部检测未能经本机网卡发出连接"
+	case "proxy_resolve":
+		return "内部检测未能解析代理节点地址"
+	case "proxy_handshake":
+		return "内部检测与代理节点握手失败"
+	case "interface_dial":
+		return "内部检测本机网卡无法连接代理节点"
 	case "proxy_connect":
 		return "内部检测代理连接失败"
 	case "probe_failed":

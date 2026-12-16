@@ -31,11 +31,30 @@ jobs:
       # Relax only this disposable outer container; WebKit keeps its sandbox.
       options: --init --dns 1.1.1.1 --dns 8.8.8.8 --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined
     steps:
+      - &update-package-index
+        name: Refresh package index
+        shell: bash
+        run: |
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::ForceIPv4 "true";\n' > /etc/apt/apt.conf.d/80-ci-retries
+          # APT can stall inside mirror+file before its HTTP timeout applies.
+          # Try one mirror per update, keeping the image's suites and signing keys.
+          for source in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            if [[ -f "$source" ]] && grep -qE 'https?://(archive|security)\.ubuntu\.com/ubuntu/?' "$source"; then
+              original=$(cat "$source")
+              for mirror in azure.archive.ubuntu.com archive.ubuntu.com mirrors.edge.kernel.org; do
+                sed -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#http://$mirror/ubuntu/#g" <<< "$original" > "$source"
+                if timeout --kill-after=10s 120s apt-get -o APT::Update::Error-Mode=any update; then
+                  exit 0
+                fi
+                echo "::warning::Package index unavailable from $mirror"
+              done
+              exit 1
+            fi
+          done
+          # Debian keeps its own distribution and security archives.
+          apt-get -o APT::Update::Error-Mode=any update
       - name: Install build and test dependencies
         run: |
-          getent hosts archive.ubuntu.com
-          getent hosts security.ubuntu.com
-          apt-get -o APT::Update::Error-Mode=any update
           DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libjson-glib-dev dpkg-dev curl ca-certificates git qemu-system-x86 qemu-utils ovmf openssh-client iproute2 dbus-x11 xvfb xauth fonts-noto-cjk zsh sudo tzdata
           # Ubuntu 22.04 predates safe.bareRepository. Build the signed upstream
           # v2.52.0 revision on this ABI without needing the Launchpad PPA API.
@@ -83,11 +102,15 @@ jobs:
           node scripts/check-version.mjs
           bash scripts/build-linux.sh
           bash scripts/package-linux.sh --skip-build
+          version=$(cat VERSION)
+          node scripts/package-size-report.mjs _output/linux-amd64/app --title "Linux amd64 application" --package "_output/releases/$version/linux/Cage-$version-linux-amd64.deb"
           npm test --prefix ui
           npm run --prefix ui lint
           node --test internal/cage/browser-clipboard.test.mjs internal/cage/browser-visibility.test.mjs internal/cage/native-input.test.mjs internal/cage/display-density.test.mjs internal/cage/browser-wheel.test.mjs internal/cage/browser-extensions.test.mjs
           cc -std=c11 -Wall -Wextra -Werror -o "$RUNNER_TEMP/media-plugins-test" desktop/linux/media-plugins-test.c
           (cd "$RUNNER_TEMP" && ./media-plugins-test)
+          cc -std=c11 -Wall -Wextra -Werror -o "$RUNNER_TEMP/shared-clipboard-test" desktop/linux/shared-clipboard-test.c
+          (cd "$RUNNER_TEMP" && ./shared-clipboard-test)
       - name: Linux executable tests as an ordinary user
         env:
           UV_CACHE_DIR: /home/cage/.cache/uv
@@ -98,14 +121,20 @@ jobs:
           # uv's setup step runs as root; its cache and managed Python must not
           # leak into ordinary-user tests, including tests that isolate HOME.
           runuser -u cage -- uv python install 3.11
-          runuser -u cage -- go test ./internal/... ./cmd/...
+          runuser -u cage -- go test ./internal/... ./cmd/... ./packaging/windows
+          runuser -u cage -- node scripts/test-proxy-core.mjs _output/linux-deps/mihomo
           runuser -u cage -- go vet ./internal/managedproxy ./internal/workbench ./cmd/cage
           runuser -u cage -- uv run --no-project --python 3.11 internal/cage/desktop-downloads.test.py
           runuser -u cage -- uv run --no-project --python 3.11 internal/cage/desktop-history.test.py
           runuser -u cage -- uv run --no-project --python 3.11 internal/cage/display-governor.test.py
           runuser -u cage -- uv run --no-project --python 3.11 internal/cage/shared-clipboard.test.py
           runuser -u cage -- uv run --no-project --python 3.11 internal/workbench/cache_maintenance_test.py
-          runuser -u cage -- unshare -Urn uv run --offline --no-project --python 3.11 internal/workbench/account_relay_test.py
+          runuser -u cage -- uv run --no-project --python 3.11 internal/workbench/host_tools_config_test.py
+          runuser -u cage -- uv run --no-project --python 3.11 scripts/bench-guest-probe.test.py
+          # A fresh network namespace has no active loopback. DNS tests exercise
+          # a real TCP retry on 127.0.0.1 and need no external interfaces.
+          runuser -u cage -- unshare -Urn sh -ec 'ip link set lo up; exec "$@"' -- \
+            uv run --offline --no-project --python 3.11 internal/workbench/account_relay_test.py
       - name: Install, render native workbench, reinstall and remove
         run: |
           runuser -u cage -- bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev -- true
@@ -156,9 +185,9 @@ jobs:
       image: ${{ matrix.image }}
       options: --init --dns 1.1.1.1 --dns 8.8.8.8 --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined
     steps:
+      - *update-package-index
       - name: Install package test tools
         run: |
-          apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates git dbus-x11 xvfb xauth fonts-noto-cjk
       - uses: actions/checkout@v4
         with:

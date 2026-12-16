@@ -18,10 +18,10 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/clipboardfiles"
+	"github.com/Lee-xeo/Claude-Cage/internal/transfermeta"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/clipboardfiles"
-	"github.com/sylvinus/agent-vm/internal/transfermeta"
 )
 
 const clipboardWireLimit = 30 << 20
@@ -40,9 +40,25 @@ func compressedClipboardCommand(script string) (string, error) {
 		return "", err
 	}
 	// 移除载荷参数后，辅助脚本仍收到原有操作参数，stdin 也仍用于剪贴板协议。
-	const bootstrap = `import base64,sys,zlib; exec(compile(zlib.decompress(base64.b64decode(sys.argv.pop(1))), '<cage-shared-clipboard>', 'exec'))`
+	const bootstrap = `import base64,sys,zlib; exec(compile(zlib.decompress(base64.b64decode(sys.argv.pop(1))), '<clipboard-bridge>', 'exec'))`
 	return "exec sudo -n /usr/bin/python3 -c " + shellescape.Quote(bootstrap) + " " +
 		base64.StdEncoding.EncodeToString(compressed.Bytes()), nil
+}
+
+// clipboardExitGrace is how long an ended clipboard connection has to
+// close on its own before its SSH process is killed.
+const clipboardExitGrace = 2 * time.Second
+
+// stopClipboardGently makes the end of cmd's context close the helper's
+// stdin instead of killing SSH. The helper exits at that EOF and SSH ends
+// its connection the normal way, so the guest's sshd closes it too. A
+// killed SSH relies on the transport to tell the guest; vz did not pass a
+// half-close on, and each guest connection then held one of sshd's limited
+// connection slots. SSH is killed only if it is still running after
+// clipboardExitGrace.
+func stopClipboardGently(cmd *exec.Cmd, stdin io.Closer) {
+	cmd.Cancel = stdin.Close
+	cmd.WaitDelay = clipboardExitGrace
 }
 
 type clipboardPayload struct {
@@ -137,44 +153,61 @@ type clipboardFileLease struct {
 	release func()
 }
 
-func (s *Server) registerClipboardFiles(paths []string, user string, desktopID ...string) string {
-	desktop := ""
-	if len(desktopID) > 0 {
-		desktop = desktopID[0]
+// clipboardSelections are the file selections copied in one system and
+// waiting to be pasted in the other: references to files, never their
+// contents or a history. A selection stays readable while someone reads it,
+// and the guest is told to drop its copy once the selection is retired and
+// its last reader is done. They have a lock of their own.
+type clipboardSelections struct {
+	mu    sync.Mutex
+	files map[string]clipboardFileSelection
+	// Tells the guest to drop its copy of some paths; nil when it cannot.
+	release func([]string)
+}
+
+// setRelease says how the guest is told from now on; selections registered
+// earlier keep what they were given.
+func (c *clipboardSelections) setRelease(release func([]string)) {
+	c.mu.Lock()
+	c.release = release
+	c.mu.Unlock()
+}
+
+// register returns the reference of a selection, the existing one when the
+// same user copied the same paths for the same desktop again.
+func (c *clipboardSelections) register(paths []string, user, desktop string) string {
+	c.mu.Lock()
+	if c.files == nil {
+		c.files = map[string]clipboardFileSelection{}
 	}
-	s.mu.Lock()
-	if s.clipboardFiles == nil {
-		s.clipboardFiles = map[string]clipboardFileSelection{}
-	}
-	for id, previous := range s.clipboardFiles {
+	for id, previous := range c.files {
 		if previous.User == user && previous.DesktopID == desktop && slices.Equal(previous.Paths, paths) {
-			s.mu.Unlock()
+			c.mu.Unlock()
 			return id
 		}
 	}
-	// These are transient selection references, never file contents or history.
 	var releases []func()
-	if len(s.clipboardFiles) >= 100 {
-		releases = s.retireClipboardFilesLocked()
+	if len(c.files) >= 100 {
+		releases = c.retireAllLocked()
 	}
 	id := uuid.NewString()
 	ownedPaths := append([]string(nil), paths...)
 	lease := &clipboardFileLease{}
-	if release := s.clipboardRelease; release != nil {
+	if release := c.release; release != nil {
 		lease.release = func() { release(ownedPaths) }
 	}
-	s.clipboardFiles[id] = clipboardFileSelection{DesktopID: desktop, Paths: ownedPaths, User: user, lease: lease}
-	s.mu.Unlock()
+	c.files[id] = clipboardFileSelection{DesktopID: desktop, Paths: ownedPaths, User: user, lease: lease}
+	c.mu.Unlock()
 	for _, release := range releases {
 		release()
 	}
 	return id
 }
 
-func (s *Server) retireClipboardFilesLocked() []func() {
+func (c *clipboardSelections) retireAllLocked() []func() {
 	var releases []func()
-	for id, selection := range s.clipboardFiles {
-		delete(s.clipboardFiles, id)
+	for id, selection := range c.files {
+		delete(c.files, id)
 		if selection.lease != nil {
 			selection.lease.retired = true
 			if selection.lease.readers == 0 && selection.lease.release != nil {
@@ -185,19 +218,20 @@ func (s *Server) retireClipboardFilesLocked() []func() {
 	return releases
 }
 
-func (s *Server) clearClipboardFiles() {
-	s.mu.Lock()
-	releases := s.retireClipboardFilesLocked()
-	s.mu.Unlock()
+func (c *clipboardSelections) clear() {
+	c.mu.Lock()
+	releases := c.retireAllLocked()
+	c.mu.Unlock()
 	for _, release := range releases {
 		release()
 	}
 }
 
-func (s *Server) releaseClipboardFiles(id string) {
-	s.mu.Lock()
-	selection := s.clipboardFiles[id]
-	delete(s.clipboardFiles, id)
+// retire forgets one selection; a reader that already has it finishes first.
+func (c *clipboardSelections) retire(id string) {
+	c.mu.Lock()
+	selection := c.files[id]
+	delete(c.files, id)
 	var release func()
 	if selection.lease != nil {
 		selection.lease.retired = true
@@ -205,41 +239,61 @@ func (s *Server) releaseClipboardFiles(id string) {
 			release = selection.lease.release
 		}
 	}
-	s.mu.Unlock()
+	c.mu.Unlock()
 	if release != nil {
 		release()
 	}
 }
 
-func (s *Server) acquireClipboardFiles(id string) (clipboardFileSelection, func()) {
-	s.mu.Lock()
-	selection := s.clipboardFiles[id]
+// acquire returns a selection for reading and what to call when done.
+func (c *clipboardSelections) acquire(id string) (clipboardFileSelection, func()) {
+	c.mu.Lock()
+	selection := c.files[id]
 	if selection.lease != nil {
 		selection.lease.readers++
 	}
-	s.mu.Unlock()
+	c.mu.Unlock()
 	return selection, func() {
 		var release func()
-		s.mu.Lock()
+		c.mu.Lock()
 		if selection.lease != nil {
 			selection.lease.readers--
 			if selection.lease.retired && selection.lease.readers == 0 {
 				release = selection.lease.release
 			}
 		}
-		s.mu.Unlock()
+		c.mu.Unlock()
 		if release != nil {
 			release()
 		}
 	}
 }
 
-func (s *Server) clipboardFileSelection(id string) clipboardFileSelection {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	selection := s.clipboardFiles[id]
+func (c *clipboardSelections) selection(id string) clipboardFileSelection {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	selection := c.files[id]
 	selection.Paths = append([]string(nil), selection.Paths...)
 	return selection
+}
+
+func (s *Server) registerClipboardFiles(paths []string, user string, desktopID ...string) string {
+	desktop := ""
+	if len(desktopID) > 0 {
+		desktop = desktopID[0]
+	}
+	return s.clipboardSelections.register(paths, user, desktop)
+}
+
+func (s *Server) clearClipboardFiles()            { s.clipboardSelections.clear() }
+func (s *Server) releaseClipboardFiles(id string) { s.clipboardSelections.retire(id) }
+
+func (s *Server) acquireClipboardFiles(id string) (clipboardFileSelection, func()) {
+	return s.clipboardSelections.acquire(id)
+}
+
+func (s *Server) clipboardFileSelection(id string) clipboardFileSelection {
+	return s.clipboardSelections.selection(id)
 }
 
 func (s *Server) acquireClipboardSlot(parent context.Context, desktopID string) (context.Context, context.CancelFunc, func(), bool) {
@@ -263,7 +317,7 @@ func (s *Server) acquireClipboardSlot(parent context.Context, desktopID string) 
 					s.clipboardCancel = nil
 					s.clipboardDone = nil
 					s.clipboardDesktop = ""
-					s.clipboardRelease = nil
+					s.clipboardSelections.setRelease(nil)
 				}
 				s.mu.Unlock()
 				close(done)
@@ -283,7 +337,9 @@ func (s *Server) acquireClipboardSlot(parent context.Context, desktopID string) 
 		if prevDone == nil {
 			return nil, nil, nil, false
 		}
-		timer := time.NewTimer(2 * time.Second)
+		// The outgoing connection is given clipboardExitGrace to end on its
+		// own before it is killed, and the slot only frees once it has.
+		timer := time.NewTimer(2 * clipboardExitGrace)
 		select {
 		case <-prevDone:
 			timer.Stop()
@@ -324,6 +380,7 @@ func (s *Server) sharedDesktopClipboard(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "剪贴板连接失败", 502)
 		return
 	}
+	stopClipboardGently(cmd, in)
 	if err = cmd.Start(); err != nil {
 		in.Close()
 		out.Close()
@@ -374,9 +431,9 @@ func (s *Server) sharedDesktopClipboard(w http.ResponseWriter, r *http.Request, 
 				s.mu.Lock()
 				s.clipboardGuestSession = hello.Session
 				if hello.FileRelease {
-					s.clipboardRelease = func(paths []string) { _ = writeGuest(clipboardPayload{Release: paths}) }
+					s.clipboardSelections.setRelease(func(paths []string) { _ = writeGuest(clipboardPayload{Release: paths}) })
 				} else {
-					s.clipboardRelease = nil
+					s.clipboardSelections.setRelease(nil)
 				}
 				s.mu.Unlock()
 			}
@@ -398,9 +455,9 @@ func (s *Server) sharedDesktopClipboard(w http.ResponseWriter, r *http.Request, 
 		}
 	}()
 	defer func() {
+		// Read on until SSH ends: the helper's exit, or the kill after
+		// clipboardExitGrace, ends its output.
 		cancel()
-		in.Close()
-		out.Close()
 		ws.Close()
 		<-done
 		s.clearClipboardFiles()

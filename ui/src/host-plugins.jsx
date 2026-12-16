@@ -1,3 +1,4 @@
+import { InlineSelect } from "./inline-select";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, Blocks, Check, ChevronDown, ChevronRight, CircleAlert, Clock, Copy, Download, FileCode2, Folder, FolderOpen, Globe2,
@@ -9,7 +10,7 @@ import { useWindowVisibility } from "./window-visibility";
 import { sameState } from "./workspace-state.mjs";
 import "./host-plugins.css";
 import { activeInterfaceLanguage, translate, useTranslation } from "./interface-language.mjs";
-import { formatMarketAuthor, localizedPluginText } from "./plugin-i18n.mjs";
+import { entryDownloadCount, formatDownloadCount, formatMarketAuthor, localizedPluginText } from "./plugin-i18n.mjs";
 import { localizeBackendMessage } from "./backend-message.mjs";
 
 const permissions = {
@@ -19,8 +20,21 @@ const permissions = {
   input: { title: "控制键盘和鼠标", text: "模拟键盘输入和鼠标操作。", icon: Keyboard },
   network: { title: "访问网络", text: "从这台电脑连接网络上的服务。", icon: Globe2 },
 };
-const builtIn = { commands: { title: "命令", description: "在已打开的项目文件夹中运行命令，较长的命令可在后台运行并稍后读取结果。" } };
-const toolNotes = { run_command: "在项目文件夹中运行一条命令", command_job: "读取或停止后台运行的命令" };
+const builtIn = {
+  commands: {
+    title: "主机模式",
+    description: "允许 Claude 直接访问本机文件和软件，优先在本机运行命令。共享项目可直接编辑，环境内的 Bash 仍可使用。",
+  },
+};
+const toolNotes = {
+  run_command: "在本机任意目录运行命令、启动软件或与其他本机 Agent 协作（支持标准输入与后台任务）",
+  command_job: "读取、等待或停止后台运行的本机命令",
+  read_local_file: "无需挂载项目，直接读取本机任意文本文件",
+  write_local_file: "无需挂载项目，在本机创建、覆盖或追加文本文件",
+  edit_local_file: "无需挂载项目，精确替换本机文件中的文本",
+  list_local_dir: "列出本机任意目录中的文件与子目录",
+  search_local_files: "按文件名或内容在本机任意目录中搜索文件",
+};
 const knownIcons = { commands: SquareTerminal, clock: Clock };
 const sources = { builtin: "内置", default: "默认预装", local: "手动安装", catalog: "随应用附带", market: "插件市场" };
 const runtimeNames = { uv: "uv", uvx: "uv", npx: "Node.js (npx)", node: "Node.js", python3: "Python 3", python: "Python", powershell: "PowerShell" };
@@ -112,10 +126,11 @@ export function useHostPlugins(active) {
   const windowVisible = useWindowVisibility();
   const [view, setView] = useState(null), [loadError, setLoadError] = useState(""), [actionError, setActionError] = useState(""), [busy, setBusy] = useState("");
   const [market, setMarket] = useState({ loading: false, loaded: false });
+  const [marketStats, setMarketStats] = useState(null);
   const [drafts, setDrafts] = useState({ loading: false, loaded: false, ready: false, items: [], error: "" });
   const [syncStatus, setSyncStatus] = useState(null);
   const [bridgeStatus, setBridgeStatus] = useState(null);
-  const mounted = useRef(true), revision = useRef(0), marketRevision = useRef(0), draftsRevision = useRef(0), busyRef = useRef("");
+  const mounted = useRef(true), revision = useRef(0), marketRevision = useRef(0), marketStatsRevision = useRef(0), draftsRevision = useRef(0), busyRef = useRef("");
   const beginBusy = useCallback((key) => {
     busyRef.current = key;
     setBusy(key);
@@ -151,9 +166,19 @@ export function useHostPlugins(active) {
     } catch (e) { if (mounted.current && current === revision.current) setLoadError(e.message); }
     await refreshRemoteExtras();
   }, [refreshRemoteExtras]);
+  const loadMarketStats = useCallback(async (fresh = false) => {
+    const current = ++marketStatsRevision.current;
+    try {
+      const value = await api(`/host-tools/market/stats${fresh ? "?refresh=1" : ""}`);
+      if (mounted.current && current === marketStatsRevision.current && value?.downloads && typeof value.downloads === "object") {
+        setMarketStats(previous => (sameState(previous, value.downloads) ? previous : value.downloads));
+      }
+    } catch { /* Stats are optional and must never delay or break loading the market list. */ }
+  }, []);
   const loadMarket = useCallback(async (fresh = false) => {
     const current = ++marketRevision.current;
     setMarket(previous => ({ ...previous, loading: true }));
+    void loadMarketStats(fresh);
     try {
       const value = await api(`/host-tools/market${fresh ? "?refresh=1" : ""}`);
       if (mounted.current && current === marketRevision.current) setMarket({ ...value, loading: false, loaded: true });
@@ -161,7 +186,7 @@ export function useHostPlugins(active) {
       if (mounted.current && current === marketRevision.current)
         setMarket(previous => ({ ...previous, loading: false, loaded: true, missing: e.status === 404, error: e.status === 404 ? "" : e.message }));
     }
-  }, []);
+  }, [loadMarketStats]);
   const loadDrafts = useCallback(async () => {
     const current = ++draftsRevision.current;
     setDrafts(previous => ({ ...previous, loading: true }));
@@ -260,7 +285,7 @@ export function useHostPlugins(active) {
     finally { endBusy(); }
   }, [beginBusy, endBusy, refresh]);
   const error = actionError || loadError;
-  return { view, error, busy, change, market, loadMarket, drafts, loadDrafts, readDraftFile, installDraft, discardDraft, syncStatus, bridgeStatus, triggerSync, toggleBridge };
+  return { view, error, busy, change, market, marketStats, loadMarket, drafts, loadDrafts, readDraftFile, installDraft, discardDraft, syncStatus, bridgeStatus, triggerSync, toggleBridge };
 }
 
 // pluginEntries merges what is installed with what can be installed, so the
@@ -268,11 +293,14 @@ export function useHostPlugins(active) {
 export function pluginEntries(model) {
   const view = model.view;
   if (!view) return { installed: [], available: [] };
+  const stats = model.marketStats;
   const offers = new Map();
   for (const item of view.catalog || []) offers.set(item.name, { ...item, source: "catalog" });
   for (const item of model.market?.entries || []) {
     const bundled = offers.get(item.name);
-    if (!bundled || item.update || !bundled.supported) offers.set(item.name, { ...item, source: "market" });
+    const downloads = entryDownloadCount(item.name, item.downloads, stats);
+    const next = downloads > 0 ? { ...item, downloads, source: "market" } : { ...item, source: "market" };
+    if (!bundled || item.update || !bundled.supported) offers.set(item.name, next);
   }
   const installed = view.plugins.map(plugin => {
     const offer = offers.get(plugin.name);
@@ -402,17 +430,20 @@ export function PluginPagesNav({ pages, selected, floatingOpen = [], desktopRunn
     const isSelected = !page.floating && selected === page.key;
     const isFloatingOpen = page.floating && floatingOpen.includes(page.key);
     if (page.kind === "desktop-app") {
-      const isRunning = Boolean(desktopRunning[page.key]);
+      const isRunning = !page.unsupported && Boolean(desktopRunning[page.key]);
       return (
         <div key={page.key} className={`account-desktop-row ${isSelected ? "active" : ""}`}>
           <button
             className="sidebar-link"
             aria-current={isSelected ? "page" : undefined}
             onClick={() => onOpen(page)}
-            aria-label={tr("打开 {0}", (page.title))}
+            disabled={page.unsupported}
+            title={page.unsupported ? tr("此环境不支持") : undefined}
+            aria-label={page.unsupported ? undefined : tr("打开 {0}", page.title)}
           >
             <PluginPageIcon key={page.icon} src={page.icon} />
             {page.title}
+            {page.unsupported && <small>{tr("此环境不支持")}</small>}
             {isRunning ? <span className="account-desktop-status" aria-hidden="true">●</span> : null}
           </button>
           {isRunning && onDesktopStop && (
@@ -613,7 +644,14 @@ function MarketCard({ entry, view, busy, onOpen, onInstall }) {
         <PluginIcon name={entry.name} src={entry.icon} size={44} />
         <span className="plugin-card-text">
           <span className="plugin-row-title"><strong>{info.title}</strong><small>{update ? `${entry.plugin.version || "?"} → ${offer.version}` : offer.version}</small></span>
-          <span className="plugin-byline" id={`market-author-${entry.name}`}>{marketByline(offer)}</span>
+          <span className="plugin-byline-row">
+            <span className="plugin-byline" id={`market-author-${entry.name}`}>{marketByline(offer)}</span>
+            {offer.downloads > 0 && <span className="plugin-downloads"
+              title={`${tr("下载次数")} ${offer.downloads.toLocaleString(activeInterfaceLanguage() || undefined)}`}
+              aria-label={`${tr("下载次数")} ${offer.downloads.toLocaleString(activeInterfaceLanguage() || undefined)}`}>
+              <Download size={12} aria-hidden="true" />{formatDownloadCount(offer.downloads, activeInterfaceLanguage())}
+            </span>}
+          </span>
           <span className="plugin-card-description">{pluginText(offer)}</span>
           <PurposeTags item={offer} />
         </span>
@@ -709,46 +747,52 @@ function CopyField({ value, label }) {
   );
 }
 
+function confirmHostMode(onConfirm) {
+  const host = isRemoteClient() ? getClientContext().name || translate("远程主机") : "";
+  return onConfirm({
+    title: host ? translate("允许远程主机「{0}」使用主机模式？", host) : "在本机始终允许主机模式？",
+    confirm: "始终允许",
+    body: translate("Claude 将以你的系统账户权限在{0}运行命令、启动软件和读写文件。Cage 会记住你的授权，关闭主机模式即可撤回。Claude Code 仍按自己的权限设置确认调用。", host || translate("这台电脑")),
+  });
+}
+
 // Grants shows whether the plugin's tools are asked about on each call or
 // allowed for good. The same grant covers calls from Claude and from the
-// plugin's own pages. Commands are allowed per open project, in the
-// confirmation window or here; Windows's window offers only allow and deny.
+// plugin's own pages. The built-in commands plugin (Host Mode) grants
+// computer-wide commands and local file access, while keeping any legacy
+// per-project grants visible so they can still be revoked.
 function Grants({ model, plugin, onConfirm }) {
   const tr = useTranslation();
   const { busy, change } = model;
-  const [choice, setChoice] = useState("");
   const key = `always:${plugin.name}`;
   if (plugin.built_in && plugin.name === "commands") {
+    const always = Boolean(plugin.always);
     const projects = plugin.always_projects || [];
-    const open = (model.view?.folders || []).filter(folder => !projects.includes(folder));
-    const project = open.includes(choice) ? choice : open[0] || "";
-    const revoke = async project => {
-      if (!project && !await onConfirm({ title: "撤销全部项目的授权？", body: "之后在任何项目中运行命令都会重新询问。", confirm: "全部撤销" })) return;
-      await change({ plugin: plugin.name, always: false, ...(project ? { project } : {}) }, key);
+    const setComputerAlways = async next => {
+      if (next && !await confirmHostMode(onConfirm)) return;
+      await change({ plugin: plugin.name, always: next }, key);
     };
-    const allow = async () => {
-      if (!project || !await onConfirm({ title: "在这个项目中始终允许运行命令？", confirm: "始终允许",
-        body: translate("之后 Claude 在 {0} 中运行命令时不再询问。命令以你的系统账户权限在这台电脑上运行，可以随时在这里撤销。", project) })) return;
-      await change({ plugin: plugin.name, always: true, project }, key);
+    const revokeProject = async project => {
+      await change({ plugin: plugin.name, always: false, project }, key);
     };
     return (
       <section className="plugin-grants" aria-label={tr("授权")}>
         <div className="plugin-grants-head">
-          <div><strong>{tr("授权")}</strong><p>{tr("在确认窗口中选择“始终允许”，或在下方选择已打开的项目，在这些项目中运行命令就不再询问。")}</p></div>
-          {projects.length > 1 && <button type="button" disabled={Boolean(busy)} onClick={() => revoke("")}>{tr("全部撤销")}</button>}
+          <div>
+            <strong>{tr("授权")}</strong>
+            <p>{always ? tr("主机模式的命令和文件工具已获授权，可随时切回每次询问。") : tr("使用主机模式的命令和文件工具前会先询问。")}</p>
+          </div>
+          <div className="plugin-segmented" role="radiogroup" aria-label={tr("调用工具时")}>
+            <button type="button" role="radio" aria-checked={!always} disabled={Boolean(busy)} onClick={() => always && setComputerAlways(false)}>{tr("每次询问")}</button>
+            <button type="button" role="radio" aria-checked={always} disabled={Boolean(busy) || !plugin.enabled || !model.view.enabled} onClick={() => !always && setComputerAlways(true)}>{tr("始终允许")}</button>
+          </div>
         </div>
-        {open.length > 0 && <div className="plugin-grant-add">
-          <select value={project} disabled={Boolean(busy)} onChange={event => setChoice(event.target.value)} aria-label={tr("选择项目")}>
-            {open.map(folder => <option key={folder} value={folder}>{folder}</option>)}
-          </select>
-          <button type="button" disabled={Boolean(busy)} onClick={allow}>{tr("始终允许")}</button>
-        </div>}
-        {projects.length ? <ul className="plugin-grant-projects">
+        {!always && projects.length > 0 && <ul className="plugin-grant-projects">
           {projects.map(project => <li key={project}>
             <Folder size={15} aria-hidden="true" /><code title={project}>{project}</code>
-            <button type="button" disabled={Boolean(busy)} onClick={() => revoke(project)} aria-label={tr("撤销 {0} 的授权", (project))}>{tr("撤销")}</button>
+            <button type="button" disabled={Boolean(busy)} onClick={() => revokeProject(project)} aria-label={tr("撤销 {0} 的授权", (project))}>{tr("撤销")}</button>
           </li>)}
-        </ul> : <p className="plugin-grants-empty">{tr("还没有始终允许的项目，每次运行命令都会询问。")}</p>}
+        </ul>}
       </section>
     );
   }
@@ -852,10 +896,10 @@ function PluginSettings({ model, plugin, onConfirm, hidden = false }) {
               onChange={event => set(item.id, event.target.checked ? "true" : "false")} />
             <span aria-hidden="true" />
           </span>
-          : item.type === "choice" ? <select id={id} disabled={Boolean(busy)} value={value || item.default || ""} onChange={event => set(item.id, event.target.value)}>
+          : item.type === "choice" ? <InlineSelect id={id} aria-label={item.title} disabled={Boolean(busy)} value={value || item.default || ""} onValueChange={next => set(item.id, next)}>
             {!item.default && <option value="">{tr("未选择")}</option>}
             {(item.choices || []).map(choice => <option key={choice} value={choice}>{choice}</option>)}
-          </select>
+          </InlineSelect>
           : <input id={id} type="text" spellCheck={false} maxLength={8192} disabled={Boolean(busy)} value={value} placeholder={item.default || ""}
             onChange={event => set(item.id, event.target.value)} />}
         </div>;
@@ -896,7 +940,16 @@ function Detail({ model, name, onConfirm, onPage }) {
   const platformList = listing?.platforms?.length ? listing.platforms.map(p => platformNames[p] || p).join(tr("、")) : "";
   const separator = view.directory.includes("\\") ? "\\" : "/";
   const installing = busy === `install:${name}`, removing = busy === `remove:${name}`, switching = busy === `switch:${name}`;
-  const on = plugin?.enabled !== false;
+  const hostMode = plugin?.built_in && name === "commands";
+  const on = plugin?.enabled !== false && (!hostMode || view.enabled);
+  const togglePlugin = async () => {
+    if (hostMode && !on) {
+      if (!await confirmHostMode(onConfirm)) return;
+      await change({ enabled: true, plugin: name, on: true, always: true }, `switch:${name}`);
+    } else {
+      await change({ plugin: name, on: !on }, `switch:${name}`);
+    }
+  };
   const remove = async () => {
     const bodyText = plugin?.default
       ? "插件会停止运行并移到 plugins-removed 中保留。后续更新 Cage 不会强制重新安装它；如需恢复，可随时在插件设置中一键装回。"
@@ -925,6 +978,11 @@ function Detail({ model, name, onConfirm, onPage }) {
             {entry.listing ? <span className="plugin-byline">{tr("市场署名：{0}", marketByline(entry.listing))}</span>
               : offer?.source === "market" && <span className="plugin-byline">{marketByline(offer)}</span>}
             {info.version && <span>{tr("版本") + " "}{info.version}</span>}
+            {listing?.downloads > 0 && <span className="plugin-downloads"
+              title={`${tr("下载次数")} ${listing.downloads.toLocaleString(activeInterfaceLanguage() || undefined)}`}
+              aria-label={`${tr("下载次数")} ${listing.downloads.toLocaleString(activeInterfaceLanguage() || undefined)}`}>
+              <Download size={13} aria-hidden="true" />{formatDownloadCount(listing.downloads, activeInterfaceLanguage())}
+            </span>}
             {!plugin && offer?.bytes > 0 && <span>{size(offer.bytes)}</span>}
             {plugin && <StateChip state={info.state} />}
             <PurposeTags item={plugin || offer} />
@@ -934,7 +992,7 @@ function Detail({ model, name, onConfirm, onPage }) {
             {plugin && <label className={`plugin-enable ${on ? "on" : ""}`}>
               <span className="plugin-switch small">
                 <input role="switch" type="checkbox" checked={on} disabled={Boolean(busy)} aria-label={tr("启用 {0}", (info.title))}
-                  onChange={() => change({ plugin: name, on: !on }, `switch:${name}`)} />
+                  onChange={togglePlugin} />
                 <span aria-hidden="true" />
               </span>
               {switching ? on ? tr("正在停用…") : tr("正在启用…") : on ? tr("已启用") : tr("已停用")}
@@ -956,8 +1014,8 @@ function Detail({ model, name, onConfirm, onPage }) {
         </div>
       </header>
       {plugin && !on && <div className="plugin-banner" role="status"><CircleAlert size={17} /><div>
-        <strong>{plugin.built_in && name === "commands" ? tr("命令已停用") : tr("插件已停用")}</strong>
-        <p>{plugin.built_in && name === "commands" ? tr("Claude 将不能在这台电脑上运行命令。打开上方开关即可恢复。") : tr("插件不会运行，Claude 也看不到它提供的工具。打开上方开关即可恢复。")}</p>
+        <strong>{plugin.built_in && name === "commands" ? tr("主机模式已停用") : tr("插件已停用")}</strong>
+        <p>{tr("插件不会运行，Claude 也看不到它提供的工具。打开上方开关即可恢复。")}</p>
       </div></div>}
       {plugin && on && plugin.needs_settings && <div className="plugin-banner" role="status"><CircleAlert size={17} /><div>
         <strong>{tr("插件需要配置")}</strong>
@@ -1015,6 +1073,7 @@ function Detail({ model, name, onConfirm, onPage }) {
             {runtimeLabel && <div><dt>{tr("运行环境")}</dt><dd>{runtimeLabel}</dd></div>}
             {platformList && <div><dt>{tr("支持系统")}</dt><dd>{platformList}</dd></div>}
             <div><dt>{tr("状态")}</dt><dd>{plugin ? tr(info.state.label) : offer.supported ? tr("未安装") : unsupportedLabel(offer)}</dd></div>
+            {listing?.downloads > 0 && <div><dt>{tr("下载次数")}</dt><dd>{listing.downloads.toLocaleString(activeInterfaceLanguage() || undefined)}</dd></div>}
             {!plugin && offer?.bytes > 0 && <div><dt>{tr("大小")}</dt><dd>{size(offer.bytes)}</dd></div>}
           </dl>
           {upstream && <>
@@ -1048,7 +1107,7 @@ function SettingsPage({ model, status, onConfirm }) {
       title: remote ? translate("允许远程主机「{0}」上的 Claude 使用插件？", hostName) : "允许 Claude 使用这台电脑？",
       body: remote
         ? translate("开启后，远程环境内的 Claude 可以通过插件在远程主机「{0}」上执行命令或调用工具。每次需要审批时，确认窗口会弹在你面前的这台电脑上，并明确标出远程主机名称。", hostName)
-        : "开启后，环境内的 Claude 可以通过插件在这台电脑上操作，例如在已打开的项目文件夹中运行命令。命令以你的系统账户权限运行，不受环境的隔离保护。每次操作前，系统会弹出确认窗口，由你决定是否允许。",
+        : tr("可在插件详情中查看和撤回授权。"),
       confirm: "开启",
     })) return;
     await change({ enabled: !view.enabled }, "toggle");
@@ -1092,7 +1151,7 @@ function SettingsPage({ model, status, onConfirm }) {
         </div>
       </section>
       <ul className="plugin-facts">
-        <li><ShieldCheck size={18} /><div><strong>{tr("每次操作都先征求同意")}</strong><p>{remote ? tr("需要确认时会在你本机弹出原生确认框并标明远程主机名称，可选择允许一次或始终允许。") : tr("系统会弹窗显示插件、工具和参数，你可以只允许一次，或在本次运行期间都允许。")}</p></div></li>
+        <li><ShieldCheck size={18} /><div><strong>{tr("授权与权限")}</strong><p>{remote ? tr("需要确认时会在你本机弹出原生确认框并标明远程主机名称，可选择允许一次或始终允许。") : tr("可在插件详情中查看和撤回授权。")}</p></div></li>
         <li><TriangleAlert size={18} /><div><strong>{tr("不受环境隔离保护")}</strong><p>{tr("插件以你的系统账户权限运行。只安装你信任的插件。")}</p></div></li>
         <li><CircleAlert size={18} /><div><strong>{tr("试验功能")}</strong><p>{tr("此功能仍在试验阶段，默认关闭。")}</p></div></li>
       </ul>

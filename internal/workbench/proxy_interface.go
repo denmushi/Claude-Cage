@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
-	"github.com/sylvinus/agent-vm/internal/usererror"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
 
 var physicalProxyInterface = managedproxy.PhysicalInterface
@@ -38,6 +38,17 @@ const (
 	proxyBindingCheckTimeout = 30 * time.Second
 )
 
+// Four delays permit five automatic attempts. The monitor waits between
+// jobs without holding the lifecycle lock, so a user can switch nodes.
+var proxyRebindDelays = [...]time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute}
+
+func (s *Server) clearProxyOutageLocked() {
+	s.proxyNetworkLost = false
+	s.proxyNetworkRetry = time.Time{}
+	s.proxyRebindFailures = 0
+	s.proxyRebindNIC = ""
+}
+
 type proxyBindingCheck struct {
 	mu         sync.Mutex
 	call       *proxyBindingCall
@@ -49,6 +60,16 @@ type proxyBindingCheck struct {
 type proxyBindingCall struct {
 	done chan struct{}
 	err  error
+}
+
+// proxyEgressInterface is the NIC the core should be bound to. The saved
+// preference is in memory; ChooseEgressInterface applies the same automatic
+// or strict manual rule as process start and preflight.
+func (s *Server) proxyEgressInterface(ctx context.Context) (string, error) {
+	s.mu.Lock()
+	selected := s.preferences.EgressInterface
+	s.mu.Unlock()
+	return managedproxy.ChooseEgressInterface(ctx, selected, physicalProxyInterface)
 }
 
 // Reading the host route can block inside the operating system and does not
@@ -105,7 +126,7 @@ func (s *Server) observeProxyInterface(ctx context.Context) proxyInterfaceObserv
 			bound:                    bound,
 			stoppedCoreDeadInterface: true,
 		}
-		observed.name, observed.err = physicalProxyInterface(ctx)
+		observed.name, observed.err = s.proxyEgressInterface(ctx)
 		if observed.err == nil && observed.bound == observed.name {
 			observed.bindingMatches = proxyBindingMatches(configPath, observed.name)
 		}
@@ -132,7 +153,7 @@ func (s *Server) observeProxyInterface(ctx context.Context) proxyInterfaceObserv
 			observed.stoppedCoreDeadInterface = running
 		}
 	}
-	observed.name, observed.err = physicalProxyInterface(ctx)
+	observed.name, observed.err = s.proxyEgressInterface(ctx)
 	if observed.err == nil && observed.bindingErr == nil && observed.bound == observed.name {
 		observed.bindingMatches = proxyBindingMatches(configPath, observed.name)
 	}
@@ -163,8 +184,7 @@ func (s *Server) applyProxyInterfaceObservation(observed proxyInterfaceObservati
 		if !s.vmRunning() {
 			s.mu.Lock()
 			if s.proxyNetworkLost && s.proxyInterfaceLost {
-				s.proxyNetworkLost = false
-				s.proxyNetworkRetry = time.Time{}
+				s.clearProxyOutageLocked()
 				if s.proxyInterfaceError != "" && s.safety.monitorError == s.proxyInterfaceError {
 					s.safety.monitorError = ""
 				}
@@ -180,6 +200,8 @@ func (s *Server) applyProxyInterfaceObservation(observed proxyInterfaceObservati
 		_ = s.closeProxyGate(reason)
 		s.mu.Lock()
 		s.safety.monitorError = reason
+		// A disconnected uplink can return with the same device name.
+		s.clearProxyOutageLocked()
 		s.proxyNetworkLost = true
 		// Only this missing-uplink outage is resolved by the bound interface
 		// returning while the VM is stopped.
@@ -189,41 +211,40 @@ func (s *Server) applyProxyInterfaceObservation(observed proxyInterfaceObservati
 	}
 	s.mu.Lock()
 	lost := s.proxyNetworkLost
-	retry := s.proxyNetworkRetry
+	sameNIC := observed.name == s.proxyRebindNIC
+	wait := s.proxyRebindFailures > len(proxyRebindDelays) || time.Now().Before(s.proxyNetworkRetry)
 	s.mu.Unlock()
 	if observed.bindingErr != nil && !(lost && os.IsNotExist(observed.bindingErr)) || (observed.bindingMatches && !lost) {
 		return
 	}
-	if lost && time.Now().Before(retry) {
+	if lost && sameNIC && wait {
 		return
 	}
-	if !s.vmRunning() {
-		if !observed.stoppedCoreDeadInterface {
-			return
-		}
-		s.invalidateProxyBindingCheck()
-		s.mu.Lock()
-		s.proxyNetworkLost = true
-		s.proxyNetworkRetry = time.Now().Add(15 * time.Second)
-		s.proxyInterfaceLost = true
-		s.mu.Unlock()
-		diagnostics.Log("warn", "proxy", "代理核心绑定的出口网卡已失效，正在自动重新绑定")
-		_, _ = s.submitJob("proxy-network", s.rebindProxyInterface)
+	running := s.vmRunning()
+	if !running && !observed.stoppedCoreDeadInterface {
 		return
-	}
-	// Revoke the previous report before the asynchronous recovery can start.
-	reason := "物理网卡已变化，正在重新绑定代理并检查出口"
-	if observed.bound == observed.name && !lost {
-		reason = "代理节点路由接口已变化，正在重新绑定代理并检查出口"
 	}
 	s.invalidateProxyBindingCheck()
-	if err := s.closeProxyGate(reason); err != nil {
-		return
+	if running {
+		// Revoke the previous report before the asynchronous recovery can start.
+		reason := "物理网卡已变化，正在重新绑定代理并检查出口"
+		if observed.bound == observed.name && !lost {
+			reason = "代理节点路由接口已变化，正在重新绑定代理并检查出口"
+		}
+		if err := s.closeProxyGate(reason); err != nil {
+			return
+		}
+	} else {
+		diagnostics.Log("warn", "proxy", "代理核心绑定的出口网卡已失效，正在自动重新绑定")
 	}
 	s.mu.Lock()
+	if !sameNIC || !lost {
+		s.proxyRebindFailures = 0
+		s.proxyRebindNIC = observed.name
+	}
 	s.proxyNetworkLost = true
-	s.proxyNetworkRetry = time.Now().Add(15 * time.Second)
-	s.proxyInterfaceLost, s.proxyInterfaceError = false, ""
+	s.proxyNetworkRetry = time.Now().Add(proxyRebindDelays[0])
+	s.proxyInterfaceLost, s.proxyInterfaceError = !running, ""
 	s.mu.Unlock()
 	_, _ = s.submitJob("proxy-network", s.rebindProxyInterface)
 }
@@ -239,7 +260,7 @@ func (s *Server) checkProxyInterfaceBindingName(ctx context.Context) (string, er
 	if err != nil {
 		return "", err
 	}
-	current, err := physicalProxyInterface(ctx)
+	current, err := s.proxyEgressInterface(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -376,8 +397,7 @@ func (s *Server) verifyProxyInterfaceBeforeUse(ctx context.Context) (string, err
 		return "", startErr
 	}
 	s.mu.Lock()
-	s.proxyNetworkLost = false
-	s.proxyNetworkRetry = time.Time{}
+	s.clearProxyOutageLocked()
 	s.safety.monitorError = ""
 	s.proxyInterfaceLost, s.proxyInterfaceError = false, ""
 	s.mu.Unlock()
@@ -385,6 +405,11 @@ func (s *Server) verifyProxyInterfaceBeforeUse(ctx context.Context) (string, err
 }
 
 func (s *Server) rebindProxyInterface() (returned error) {
+	// applyProxy clears the previous outage as soon as the core starts.
+	// Retain the budget until the ensuing gate check also succeeds.
+	s.mu.Lock()
+	nic, failures := s.proxyRebindNIC, s.proxyRebindFailures
+	s.mu.Unlock()
 	s.invalidateProxyBindingCheck()
 	defer func() {
 		s.invalidateProxyBindingCheck()
@@ -392,17 +417,26 @@ func (s *Server) rebindProxyInterface() (returned error) {
 		defer s.mu.Unlock()
 		s.proxyInterfaceLost, s.proxyInterfaceError = false, ""
 		if returned == nil {
-			s.proxyNetworkLost = false
-			s.proxyNetworkRetry = time.Time{}
+			s.clearProxyOutageLocked()
 			s.safety.monitorError = ""
 			return
 		}
 		// Keep the outage pending even if the restored uplink has the same
 		// interface name. Only a complete rebind/check resolves the outage.
 		s.proxyNetworkLost = true
-		s.proxyNetworkRetry = time.Now().Add(15 * time.Second)
-		if !errors.Is(returned, context.Canceled) {
+		s.proxyRebindNIC = nic
+		if errors.Is(returned, context.Canceled) {
+			s.proxyRebindFailures = failures
+			s.proxyNetworkRetry = time.Now().Add(proxyRebindDelays[0])
+			return
+		}
+		s.proxyRebindFailures = failures + 1
+		if failures < len(proxyRebindDelays) {
+			s.proxyNetworkRetry = time.Now().Add(proxyRebindDelays[failures])
 			s.safety.monitorError = diagnostics.Redact(usererror.Display("恢复代理连接", returned, "连接恢复后会自动重试，也可手动重新检测。").Error())
+		} else {
+			s.proxyNetworkRetry = time.Time{}
+			s.safety.monitorError = diagnostics.Redact(usererror.Display("恢复代理连接", returned, "").Error()) + " 自动重试已停止，请手动重新检测或切换节点。"
 		}
 	}()
 	s.setMessage("正在识别物理网卡并重新绑定代理…")

@@ -9,15 +9,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 var errGuestUpdateRequired = errors.New("环境组件需要更新，请先保存浏览器和编辑器中的修改。工作台终端与磁盘保留，编辑器内终端可能结束。")
 var errGuestRecoveryRequired = errors.New("环境组件清单缺失或上次更新中断，请重新启动环境以重建组件清单；恢复期间外网保持关闭。")
 
-const guestConnectionSnapshot = `sudo cat /etc/claude-cage/browser-control.json; printf '\n'; cat "$HOME/.config/claude-cage/browser-password"; printf '\n'; if sudo test -e /etc/claude-cage/components.updating; then printf '{"updating":true}'; elif sudo test -f /etc/claude-cage/components.json; then sudo cat /etc/claude-cage/components.json; else printf 'null'; fi; if sudo test -e /etc/claude-cage/components.updating; then printf '\nupdating'; fi`
+// Environments not yet updated keep these files under their former names.
+const guestConnectionSnapshot = `sudo cat /etc/workbench/browser-control.json 2>/dev/null || sudo cat /etc/claude-cage/browser-control.json; printf '\n'; cat "$HOME/.config/workbench/browser-password" 2>/dev/null || cat "$HOME/.config/claude-cage/browser-password"; printf '\n'; if sudo test -e /etc/workbench/components.updating || sudo test -e /etc/claude-cage/components.updating; then printf '{"updating":true}'; elif sudo test -f /etc/workbench/components.json; then sudo cat /etc/workbench/components.json; elif sudo test -f /etc/claude-cage/components.json; then sudo cat /etc/claude-cage/components.json; else printf 'null'; fi; if sudo test -e /etc/workbench/components.updating || sudo test -e /etc/claude-cage/components.updating; then printf '\nupdating'; fi`
 
 func guestComponentsUnavailable(err error) bool {
 	return errors.Is(err, errGuestUpdateRequired) || errors.Is(err, errGuestRecoveryRequired)
@@ -62,10 +63,14 @@ type toolVersion struct {
 const guestVersionSnapshot = `python3 - <<'CAGE_VERSIONS'
 import json,subprocess,os,re
 from pathlib import Path
-p=Path('/etc/claude-cage/components.json')
-try: manifest=json.loads(p.read_text())
-except (OSError,ValueError): manifest=None
-if p.with_suffix('.updating').exists():
+manifest=None
+updating=False
+for p in (Path('/etc/workbench/components.json'), Path('/etc/claude-cage/components.json')):
+ if p.with_suffix('.updating').exists(): updating=True
+ if manifest is None:
+  try: manifest=json.loads(p.read_text())
+  except (OSError,ValueError): pass
+if updating:
  manifest=manifest if isinstance(manifest,dict) else {}
  manifest['updating']=True
 versions={}

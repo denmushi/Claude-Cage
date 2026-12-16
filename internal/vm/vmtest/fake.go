@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/sylvinus/agent-vm/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 )
 
 // Fake keeps its VMs in memory.

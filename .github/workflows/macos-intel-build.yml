@@ -55,22 +55,21 @@ jobs:
         run: |
           node scripts/check-version.mjs
       - name: Install Intel runtime build dependencies
-        run: |
-          brew install glib gettext pcre2 libffi pixman pkgconf meson ninja
-          brew upgrade glib gettext pcre2
+        run: bash scripts/ci-intel-macos-deps.sh
       # The runtime build is incremental inside _output/intel-runtime. The key
-      # names only what changes its compiled files: the build script (with its
-      # pinned source hashes), the SDK, the compiler, Python's minor version and
-      # the Homebrew packages QEMU links or builds with. Runner image updates
-      # that touch nothing else keep the cache.
+      # includes the SDK, compiler, build tools, libraries and pinned sources.
+      # The cached Ninja files and QEMU venv can refer to absolute tool paths.
+      # A setup-python patch update can move both Python and Meson.
       - name: Describe the Intel runtime build inputs
         id: runtime-inputs
         run: |
           {
             xcrun --show-sdk-version
             xcrun clang --version | head -n 1
-            python3 -c 'import sys; print("python", *sys.version_info[:2])'
-            brew list --versions pixman libffi gettext pkgconf meson ninja
+            python3 -c 'import sys; print("python", sys.version.split()[0], sys.executable)'
+            command -v meson
+            meson --version
+            brew list --versions pixman libffi gettext pkgconf ninja
           } > "$RUNNER_TEMP/intel-runtime-inputs"
           cat "$RUNNER_TEMP/intel-runtime-inputs"
           printf 'digest=%s\n' "$(shasum -a 256 "$RUNNER_TEMP/intel-runtime-inputs" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -81,7 +80,7 @@ jobs:
         id: runtime-cache
         with:
           path: _output/intel-runtime
-          key: intel-runtime-${{ hashFiles('scripts/build-intel-macos-runtime.sh') }}-${{ steps.runtime-inputs.outputs.digest }}
+          key: intel-runtime-${{ hashFiles('scripts/build-intel-macos-runtime.sh', 'patches/qemu-intel-macos/**') }}-${{ steps.runtime-inputs.outputs.digest }}
       - name: Build the macOS application without release credentials
         env:
           CAGE_SIGNING_IDENTITY: '-'
@@ -94,6 +93,10 @@ jobs:
         with:
           path: _output/intel-runtime
           key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
+      # Controlled regression for #1423 against the patched tree the runtime
+      # was just compiled from; it uses a fake hypervisor, not a guest.
+      - name: Intel HVF mapping lifecycle
+        run: bash scripts/test-intel-hvf-mapping.sh _output/intel-runtime/source/qemu-11.1.3
       - name: Workbench checks
         run: |
           npm run --prefix ui lint
@@ -111,6 +114,7 @@ jobs:
           test -x "$runtime/qemu-system-x86_64"
           export PATH="$runtime:$PATH"
           make test-go
+          node scripts/test-proxy-core.mjs _output/proxy-core/mihomo
           # The race detector run of these packages is done once, on Apple
           # Silicon (macos-build.yml); they have no amd64-only source files.
           go vet ./cmd/cage ./internal/cage ./internal/managedproxy ./internal/workbench
@@ -120,10 +124,14 @@ jobs:
         run: node scripts/agent-cli-smoke.mjs "$PWD/_output/Cage.app/Contents/Resources/cage"
       - name: Native account credential status
         run: bash scripts/test-account-device.sh
+      - name: Native shared clipboard
+        run: bash scripts/test-shared-clipboard.sh
       - name: Intel QEMU, guest architecture, networking and shared files
         run: go test github.com/lima-vm/lima/v2/pkg/driver/qemu github.com/lima-vm/lima/v2/pkg/limatype github.com/lima-vm/lima/v2/pkg/limayaml github.com/containers/gvisor-tap-vsock/pkg/services/dns github.com/lima-vm/lima/v2/pkg/hostagent/dns github.com/lima-vm/lima/v2/pkg/networks/usernet github.com/lima-vm/sshocker/pkg/reversesshfs
       - name: Dependency licenses
         run: bash scripts/licenses --check
+      - name: Report what the application is made of
+        run: node scripts/package-size-report.mjs _output/Cage.app --title "macOS amd64 application"
       - name: Verify the application bundle
         run: |
           codesign --verify --deep --strict _output/Cage.app
@@ -139,6 +147,15 @@ jobs:
           for firmware in linuxboot_dma.bin multiboot_dma.bin pvh.bin; do
             test -s "$runtime/share/qemu/$firmware"
           done
+      - name: Verify the build scripts shipped with the Intel runtime
+        run: |
+          cache="$PWD/_output/intel-runtime"
+          cd _output/Cage.app/Contents/Resources/intel-macos/licenses/sources
+          source scripts/build-intel-macos-runtime.sh
+          qemu_source_identity "$QEMU_ARCHIVE_SHA256" "$INTEL_QEMU_PATCH_DIR" | cmp - "$cache/build/.cage-qemu-patches"
+          cd scripts
+          test -s package-intel-macos-runtime.py
+          python3 -B -c 'import sys; from intel_qemu_patches import built_patches; built_patches(*sys.argv[1:])' "$cache" "$QEMU_ARCHIVE_SHA256"
       - name: Archive a complete development App with executable permissions
         if: ${{ !inputs.release }}
         run: |
@@ -201,9 +218,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install Intel runtime build dependencies
-        run: |
-          brew install glib gettext pcre2 libffi pixman pkgconf meson ninja
-          brew upgrade glib gettext pcre2
+        run: bash scripts/ci-intel-macos-deps.sh
       - name: Build, sign, notarize and verify using a temporary keychain
         env:
           CAGE_BUILD_PYTHON: python3
@@ -222,7 +237,7 @@ jobs:
       - name: Stage only public release files
         run: |
           version=$(tr -d '\r\n' < VERSION)
-          source_version=$(sed -n 's/^version=//p' scripts/fetch-proxy-core.sh)
+          source_version=$(node scripts/proxy-core.mjs get version)
           release="$PWD/_output/releases/$version"
           node scripts/release-version.mjs metadata macos-intel "$release/build-metadata.json"
           mkdir -p _output/ci-macos-release

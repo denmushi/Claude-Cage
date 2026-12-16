@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/cli"
+	"github.com/Lee-xeo/Claude-Cage/internal/cli"
 )
 
 func TestVMStartDispatch(t *testing.T) {

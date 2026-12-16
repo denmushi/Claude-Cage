@@ -1,6 +1,7 @@
 Var CageInstallDirectory
 Var CageOptionError
 Var UpdateMode
+Var RegistrationResultKnown
 Var DesktopShortcut
 Var StartMenuShortcuts
 Var DiagnosticFile
@@ -11,6 +12,7 @@ Function ParseCageInstallOptions
   StrCpy $CageInstallDirectory ""
   StrCpy $CageOptionError ""
   StrCpy $UpdateMode "0"
+  StrCpy $RegistrationResultKnown "0"
   StrCpy $DiagnosticFile ""
   System::Call 'kernel32::GetCommandLineW() p .r0'
   System::Call 'kernel32::lstrlenW(p r0) i .r1'
@@ -85,6 +87,10 @@ Function ParseCageInstallOptions
     ${ElseIf} $5 == "/UPDATE"
       StrCpy $UpdateMode "1"
       SetSilent silent
+    ${ElseIf} $5 == "${CAGE_UPDATE_REGISTRATION_SWITCH}"
+      ; The running helper was built with this installer and will keep the
+      ; published files when registration returns the shared exit code.
+      StrCpy $RegistrationResultKnown "1"
     ${ElseIf} $5 == "/S"
       SetSilent silent
     ${ElseIf} $5 != "/NCRC"

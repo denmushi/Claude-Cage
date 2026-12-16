@@ -19,8 +19,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
 	"github.com/lima-vm/sshocker/pkg/reversesshfs"
-	"github.com/sylvinus/agent-vm/internal/desktop"
 )
 
 // FileName is the list's file in agent-vm's state folder: one path a line,

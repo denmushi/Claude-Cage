@@ -1,0 +1,510 @@
+diff --git a/pkg/reversesshfs/guestlink_nonwindows.go b/pkg/reversesshfs/guestlink_nonwindows.go
+new file mode 100644
+index 00000000..de30c8fd
+--- /dev/null
++++ b/pkg/reversesshfs/guestlink_nonwindows.go
+@@ -0,0 +1,13 @@
++//go:build !windows
++
++package reversesshfs
++
++import "os"
++
++func (h *rootedHandlers) guestLinkTarget(string, os.FileInfo) (string, bool, error) {
++	return "", false, nil
++}
++
++func rejectGuestLinkFile(*os.File, os.FileInfo) error { return nil }
++
++func presentGuestLinks(*os.File, []os.FileInfo) error { return nil }
+diff --git a/pkg/reversesshfs/guestlink_windows.go b/pkg/reversesshfs/guestlink_windows.go
+new file mode 100644
+index 00000000..97060b16
+--- /dev/null
++++ b/pkg/reversesshfs/guestlink_windows.go
+@@ -0,0 +1,195 @@
++package reversesshfs
++
++import (
++	"encoding/binary"
++	"errors"
++	"os"
++	"runtime"
++	"strings"
++	"syscall"
++	"unsafe"
++
++	"github.com/pkg/sftp"
++	"golang.org/x/sys/windows"
++)
++
++// A guest link is a regular file on Windows. FILE_ATTRIBUTE_SYSTEM is a
++// cheap hint for directory scans. The named EA holds the unmodified POSIX
++// target and is set atomically with FILE_CREATE, so it moves and is deleted
++// along with the file. The SFTP client cannot read or write EAs as file data.
++const (
++	guestLinkEA        = "SSHFS.SYMLINK"
++	guestLinkMaxTarget = 4095
++	fullEAHeader       = 8
++)
++
++var (
++	queryGuestEA    = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryEaFile")
++	reopenGuestFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
++)
++
++func (h *rootedHandlers) symlink(r *sftp.Request) error {
++	if h.cloud {
++		return sftp.ErrSSHFxOpUnsupported
++	}
++	// pkg/sftp puts the name of the new entry in Target and the opaque
++	// symlink target in Filepath. The Linux client resolves the latter.
++	target := r.Filepath
++	if target == "" || len(target) > guestLinkMaxTarget || strings.ContainsRune(target, 0) {
++		return &os.PathError{Op: "symlink", Path: r.Target, Err: os.ErrInvalid}
++	}
++	rel, err := h.writableRel(r.Target, true)
++	if err != nil {
++		return err
++	}
++	parent, base, err := h.openParent(rel)
++	if err != nil {
++		return err
++	}
++	defer windows.CloseHandle(parent)
++	if err := h.guardAt(parent, base, true); err != nil {
++		return err
++	}
++	ea := make([]byte, fullEAHeader+len(guestLinkEA)+1+len(target))
++	ea[5] = byte(len(guestLinkEA))
++	binary.LittleEndian.PutUint16(ea[6:8], uint16(len(target)))
++	copy(ea[fullEAHeader:], guestLinkEA)
++	copy(ea[fullEAHeader+len(guestLinkEA)+1:], target)
++	fh, err := ntCreateWithEA(parent, base, windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_EA,
++		windows.FILE_ATTRIBUTE_SYSTEM, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE,
++		windows.OBJ_DONT_REPARSE, ea)
++	if err != nil {
++		return &os.PathError{Op: "symlink", Path: r.Target, Err: err}
++	}
++	return windows.CloseHandle(fh)
++}
++
++func isGuestLinkCandidate(fi os.FileInfo) bool {
++	info, ok := fi.Sys().(*syscall.Win32FileAttributeData)
++	return ok && fi.Mode().IsRegular() &&
++		info.FileAttributes&(windows.FILE_ATTRIBUTE_SYSTEM|windows.FILE_ATTRIBUTE_REPARSE_POINT) == windows.FILE_ATTRIBUTE_SYSTEM
++}
++
++func queryLinkTarget(fh windows.Handle) (string, bool, error) {
++	// FILE_GET_EA_INFORMATION is a 4-byte next offset, a byte name
++	// length, and the NUL-terminated name. Request only our EA.
++	var name [5 + len(guestLinkEA) + 1]byte
++	name[4] = byte(len(guestLinkEA))
++	copy(name[5:], guestLinkEA)
++	var result [fullEAHeader + len(guestLinkEA) + 1 + guestLinkMaxTarget]byte
++	var status windows.IO_STATUS_BLOCK
++	code, _, _ := queryGuestEA.Call(uintptr(fh), uintptr(unsafe.Pointer(&status)),
++		uintptr(unsafe.Pointer(&result[0])), uintptr(len(result)), 1,
++		uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)), 0, 1)
++	runtime.KeepAlive(&name)
++	runtime.KeepAlive(&result)
++	runtime.KeepAlive(&status)
++	switch e := windows.NTStatus(code); e {
++	case 0:
++	case windows.STATUS_NO_EAS_ON_FILE, windows.STATUS_NONEXISTENT_EA_ENTRY, windows.STATUS_EAS_NOT_SUPPORTED:
++		return "", false, nil
++	default:
++		return "", false, ntError(e)
++	}
++	start := fullEAHeader + len(guestLinkEA) + 1
++	end := start + int(binary.LittleEndian.Uint16(result[6:8]))
++	if int(result[5]) != len(guestLinkEA) ||
++		string(result[fullEAHeader:start-1]) != guestLinkEA || result[start-1] != 0 ||
++		end > len(result) || uintptr(end) > status.Information {
++		return "", false, os.ErrInvalid
++	}
++	if end == start {
++		// A named EA query can return a zero-length value for an absent
++		// name when the file has other extended attributes.
++		return "", false, nil
++	}
++	target := string(result[start:end])
++	if strings.ContainsRune(target, 0) {
++		return "", false, os.ErrInvalid
++	}
++	return target, true, nil
++}
++
++func rejectGuestLinkTarget(fh windows.Handle) error {
++	_, ok, err := queryLinkTarget(fh)
++	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
++		// Write-only handles need not have FILE_READ_EA. Ask for it only
++		// on a candidate and keep the same file identity by using ReOpenFile.
++		reopened, _, callErr := reopenGuestFile.Call(uintptr(fh), uintptr(windows.FILE_READ_EA),
++			uintptr(fileShareAll), uintptr(windows.FILE_FLAG_OPEN_REPARSE_POINT))
++		if windows.Handle(reopened) == windows.InvalidHandle {
++			return callErr
++		}
++		defer windows.CloseHandle(windows.Handle(reopened))
++		_, ok, err = queryLinkTarget(windows.Handle(reopened))
++	}
++	if ok {
++		return errDenied
++	}
++	return err
++}
++
++func rejectGuestLinkFile(f *os.File, fi os.FileInfo) error {
++	if !isGuestLinkCandidate(fi) {
++		return nil
++	}
++	err := rejectGuestLinkTarget(windows.Handle(f.Fd()))
++	runtime.KeepAlive(f)
++	return err
++}
++
++func rejectGuestLinkHandle(fh windows.Handle) error {
++	var info windows.ByHandleFileInformation
++	if err := windows.GetFileInformationByHandle(fh, &info); err != nil {
++		return err
++	}
++	if info.FileAttributes&(windows.FILE_ATTRIBUTE_SYSTEM|windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != windows.FILE_ATTRIBUTE_SYSTEM {
++		return nil
++	}
++	return rejectGuestLinkTarget(fh)
++}
++
++func (h *rootedHandlers) guestLinkTarget(rel string, fi os.FileInfo) (string, bool, error) {
++	if !isGuestLinkCandidate(fi) {
++		return "", false, nil
++	}
++	f, err := h.root.Open(rel)
++	if err != nil {
++		return "", false, err
++	}
++	defer f.Close()
++	current, err := f.Stat()
++	if err != nil {
++		return "", false, err
++	}
++	if !os.SameFile(fi, current) {
++		return "", false, os.ErrNotExist
++	}
++	return queryLinkTarget(windows.Handle(f.Fd()))
++}
++
++func presentGuestLinks(dir *os.File, entries []os.FileInfo) error {
++	for i, fi := range entries {
++		if !isGuestLinkCandidate(fi) {
++			continue
++		}
++		fh, err := ntCreate(windows.Handle(dir.Fd()), fi.Name(), windows.FILE_READ_EA, 0,
++			windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.OBJ_DONT_REPARSE)
++		if errors.Is(err, os.ErrNotExist) {
++			continue
++		}
++		if err != nil {
++			return err
++		}
++		target, ok, err := queryLinkTarget(fh)
++		windows.CloseHandle(fh)
++		if err != nil {
++			return err
++		}
++		if ok {
++			entries[i] = guestLinkInfo{fi, target}
++		}
++	}
++	runtime.KeepAlive(dir)
++	return nil
++}
+diff --git a/pkg/reversesshfs/rooted.go b/pkg/reversesshfs/rooted.go
+index 085cb40c..12670807 100644
+--- a/pkg/reversesshfs/rooted.go
++++ b/pkg/reversesshfs/rooted.go
+@@ -208,6 +208,10 @@ func (h *rootedHandlers) openRead(rel string) (*os.File, error) {
+ 		f.Close()
+ 		return nil, &os.PathError{Op: "open", Path: rel, Err: errDenied}
+ 	}
++	if err := rejectGuestLinkFile(f, fi); err != nil {
++		f.Close()
++		return nil, err
++	}
+ 	return f, nil
+ }
+ 
+@@ -393,6 +397,12 @@ func (h *rootedHandlers) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if _, ok, err := h.guestLinkTarget(rel, fi); err != nil {
++			return nil, err
++		} else if ok {
++			// A guest-only target cannot be followed by host-side SFTP STAT.
++			return nil, sftp.ErrSSHFxOpUnsupported
++		}
+ 		return listerAt{fi}, nil
+ 	}
+ 	return nil, sftp.ErrSSHFxOpUnsupported
+@@ -408,6 +418,13 @@ func (h *rootedHandlers) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	target, ok, err := h.guestLinkTarget(rel, fi)
++	if err != nil {
++		return nil, err
++	}
++	if ok {
++		fi = guestLinkInfo{fi, target}
++	}
+ 	return listerAt{fi}, nil
+ }
+ 
+@@ -417,9 +434,22 @@ func (h *rootedHandlers) Readlink(p string) (string, error) {
+ 	if err != nil {
+ 		return "", err
+ 	}
++	if fi, err := h.root.Lstat(rel); err != nil {
++		return "", err
++	} else if target, ok, err := h.guestLinkTarget(rel, fi); err != nil || ok {
++		return target, err
++	}
+ 	return h.root.Readlink(rel)
+ }
+ 
++type guestLinkInfo struct {
++	os.FileInfo
++	target string
++}
++
++func (fi guestLinkInfo) Mode() os.FileMode { return os.ModeSymlink | 0o777 }
++func (fi guestLinkInfo) Size() int64       { return int64(len(fi.target)) }
++
+ // RealPath implements sftp.RealPathFileLister.
+ // It does not resolve symlinks, and does not access the file system.
+ func (h *rootedHandlers) RealPath(p string) (string, error) {
+@@ -450,6 +480,9 @@ func (d *dirLister) ListAt(ls []os.FileInfo, offset int64) (int, error) {
+ 	}
+ 	for len(d.buf) < len(ls) && !d.eof {
+ 		fis, err := d.f.Readdir(len(ls) - len(d.buf))
++		if linkErr := presentGuestLinks(d.f, fis); linkErr != nil {
++			return 0, linkErr
++		}
+ 		d.buf = append(d.buf, fis...)
+ 		if errors.Is(err, io.EOF) {
+ 			d.eof = true
+diff --git a/pkg/reversesshfs/rooted_windows.go b/pkg/reversesshfs/rooted_windows.go
+index ee6d15ec..84dfef01 100644
+--- a/pkg/reversesshfs/rooted_windows.go
++++ b/pkg/reversesshfs/rooted_windows.go
+@@ -5,6 +5,7 @@ import (
+ 	"os"
+ 	"path"
+ 	"path/filepath"
++	"runtime"
+ 	"strings"
+ 	"syscall"
+ 	"unsafe"
+@@ -206,6 +207,10 @@ func (h *rootedHandlers) checkHandle(fh windows.Handle) error {
+ }
+ 
+ func ntCreate(dir windows.Handle, name string, access, attrs, disposition, options, objFlags uint32) (windows.Handle, error) {
++	return ntCreateWithEA(dir, name, access, attrs, disposition, options, objFlags, nil)
++}
++
++func ntCreateWithEA(dir windows.Handle, name string, access, attrs, disposition, options, objFlags uint32, ea []byte) (windows.Handle, error) {
+ 	objectName, err := windows.NewNTUnicodeString(name)
+ 	if err != nil {
+ 		return windows.InvalidHandle, err
+@@ -218,7 +223,9 @@ func ntCreate(dir windows.Handle, name string, access, attrs, disposition, optio
+ 	oa.Length = uint32(unsafe.Sizeof(*oa))
+ 	var fh windows.Handle
+ 	err = windows.NtCreateFile(&fh, access|windows.SYNCHRONIZE, oa, &windows.IO_STATUS_BLOCK{}, nil, attrs, fileShareAll,
+-		disposition, options|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_FOR_BACKUP_INTENT, 0, 0)
++		disposition, options|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_FOR_BACKUP_INTENT,
++		uintptr(unsafe.Pointer(unsafe.SliceData(ea))), uint32(len(ea)))
++	runtime.KeepAlive(ea)
+ 	if err != nil {
+ 		return windows.InvalidHandle, ntError(err)
+ 	}
+@@ -364,6 +371,10 @@ func (h *rootedHandlers) openFile(r *sftp.Request) (*os.File, error) {
+ 			return nil, errDenied
+ 		}
+ 	}
++	if err := rejectGuestLinkHandle(fh); err != nil {
++		windows.CloseHandle(fh)
++		return nil, err
++	}
+ 	if pf.Trunc {
+ 		if err := windows.Ftruncate(fh, 0); err != nil {
+ 			windows.CloseHandle(fh)
+@@ -439,15 +450,12 @@ func (h *rootedHandlers) mkdir(r *sftp.Request) error {
+ 	return windows.CloseHandle(fh)
+ }
+ 
+-// symlink is not supported: creating a symlink needs a privilege, or the developer mode,
+-// and CreateSymbolicLink takes a path, so it would follow symlinks in the parent directories.
+-func (h *rootedHandlers) symlink(*sftp.Request) error {
+-	return sftp.ErrSSHFxOpUnsupported
+-}
+-
+ func (h *rootedHandlers) link(r *sftp.Request) error {
+ 	return h.twoPaths(r.Filepath, r.Target, windows.FILE_WRITE_ATTRIBUTES|windows.FILE_READ_ATTRIBUTES,
+ 		windows.FILE_NON_DIRECTORY_FILE, true, func(src, newParent windows.Handle, newBase string) error {
++			if err := rejectGuestLinkHandle(src); err != nil {
++				return err
++			}
+ 			return setName(src, fileLinkInformation, 0, newParent, newBase)
+ 		})
+ }
+@@ -568,6 +576,9 @@ func (h *rootedHandlers) setstat(r *sftp.Request) error {
+ 	}
+ 	defer windows.CloseHandle(parent)
+ 	defer windows.CloseHandle(fh)
++	if err := rejectGuestLinkHandle(fh); err != nil {
++		return err
++	}
+ 	return setstatHandle(fh, r)
+ }
+ 
+diff --git a/pkg/reversesshfs/rooted_windows_test.go b/pkg/reversesshfs/rooted_windows_test.go
+index 39393c1d..76d8d87e 100644
+--- a/pkg/reversesshfs/rooted_windows_test.go
++++ b/pkg/reversesshfs/rooted_windows_test.go
+@@ -173,17 +173,130 @@ func TestWritableNameWin32(t *testing.T) {
+ 	}
+ }
+ 
+-func TestRootedSymlinkUnsupported(t *testing.T) {
++func TestRootedGuestSymlink(t *testing.T) {
+ 	c, root := setupRooted(t, false)
+-	if err := c.Symlink("main.go", filepath.Join(root, "src", "link")); err == nil {
+-		t.Fatal("expected an error")
++	p := func(rel string) string { return filepath.Join(root, rel) }
++	link := p("src/link")
++	check := func(path, target string) {
++		t.Helper()
++		fi, err := c.Lstat(path)
++		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
++			t.Fatalf("Lstat %s: %v, %v", path, fi, err)
++		}
++		if got, err := c.ReadLink(path); err != nil || got != target {
++			t.Fatalf("ReadLink %s: %q, %v; want %q", path, got, err, target)
++		}
++	}
++	if err := c.Symlink("main.go", link); err != nil {
++		t.Fatal(err)
++	}
++	check(link, "main.go")
++	entries, err := c.ReadDir(p("src"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	found := false
++	for _, entry := range entries {
++		if entry.Name() == "link" {
++			found = entry.Mode()&os.ModeSymlink != 0
++		}
++	}
++	if !found {
++		t.Fatalf("guest link missing from directory listing: %v", entries)
++	}
++	if err := c.Symlink("different", link); err == nil {
++		t.Fatal("symlink unexpectedly replaced an existing entry")
++	}
++	for _, flags := range []int{os.O_RDONLY, os.O_WRONLY | os.O_TRUNC} {
++		if file, err := c.OpenFile(link, flags); err == nil {
++			file.Close()
++			t.Fatalf("unexpectedly opened a guest link with flags %d", flags)
++		}
++	}
++	if err := c.Link(link, p("src/hardlink")); err == nil {
++		t.Fatal("unexpectedly created a hard link to a guest link")
++	}
++	if err := c.Chmod(link, 0o444); err == nil {
++		t.Fatal("unexpectedly changed a guest link with SETSTAT")
++	}
++	if err := c.Symlink("anything", p(".git/blocked")); err == nil {
++		t.Fatal("unexpectedly created a link in the protected directory")
++	}
++
++	if err := c.Mkdir(p("other")); err != nil {
++		t.Fatal(err)
++	}
++	crossDirectory := p("other/cross-dir")
++	if err := c.Symlink("../src/main.go", crossDirectory); err != nil {
++		t.Fatal(err)
++	}
++	check(crossDirectory, "../src/main.go")
++	if err := c.Rename(crossDirectory, p("src/moved")); err != nil {
++		t.Fatal(err)
++	}
++	check(p("src/moved"), "../src/main.go")
++	for _, target := range []string{"/usr/bin/python3", "/d/shared/data", "../missing"} {
++		tmp := p("src/replacement")
++		if err := c.Symlink(target, tmp); err != nil {
++			t.Fatal(err)
++		}
++		if err := c.PosixRename(tmp, link); err != nil {
++			t.Fatal(err)
++		}
++		check(link, target)
++	}
++	if err := c.Remove(link); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := c.Lstat(link); !os.IsNotExist(err) {
++		t.Fatalf("removed guest link still exists: %v", err)
++	}
++	if got, err := os.ReadFile(p("src/main.go")); err != nil || string(got) != "orig" {
++		t.Fatalf("ordinary target changed: %q, %v", got, err)
++	}
++
++	readonly, sharedRoot := setupRooted(t, true)
++	if err := readonly.Symlink("main.go", filepath.Join(sharedRoot, "src", "blocked")); err == nil {
++		t.Fatal("unexpectedly created a link on a read-only share")
++	}
++}
++
++func TestRootedGuestSymlinkKeepsOrdinarySystemFile(t *testing.T) {
++	c, root, h := setupRootedHandlers(t, false)
++	name := filepath.Join(root, "src", "ordinary")
++	parent, base, err := h.openParent(filepath.Join("src", "ordinary"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer windows.CloseHandle(parent)
++	ea := []byte{0, 0, 0, 0, 0, 5, 1, 0, 'O', 'T', 'H', 'E', 'R', 0, 'X'}
++	fh, err := ntCreateWithEA(parent, base, windows.FILE_WRITE_EA,
++		windows.FILE_ATTRIBUTE_SYSTEM, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE,
++		windows.OBJ_DONT_REPARSE, ea)
++	if err != nil {
++		t.Fatal(err)
++	}
++	windows.CloseHandle(fh)
++	fi, err := c.Lstat(name)
++	if err != nil || !fi.Mode().IsRegular() {
++		t.Fatalf("ordinary SYSTEM file Lstat: %v, %v", fi, err)
++	}
++	if _, err := c.ReadDir(filepath.Dir(name)); err != nil {
++		t.Fatalf("directory listing with an ordinary SYSTEM file: %v", err)
++	}
++	file, err := c.OpenFile(name, os.O_WRONLY|os.O_TRUNC)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, writeErr := file.Write([]byte("ordinary content"))
++	if closeErr := file.Close(); writeErr != nil || closeErr != nil {
++		t.Fatalf("write or close: %v, %v", writeErr, closeErr)
+ 	}
+-	if _, err := os.Lstat(filepath.Join(root, "src", "link")); err == nil {
+-		t.Fatal("the symlink was created")
++	if got, err := os.ReadFile(name); err != nil || string(got) != "ordinary content" {
++		t.Fatalf("ordinary SYSTEM file content: %q, %v", got, err)
+ 	}
+ }
+ 
+-// Windows 无法 chown：把属主设为呈现属主自身或 -1 时视为不变并成功，其他 ID 仍报错。
+ func TestRootedChownPresentedOwner(t *testing.T) {
+ 	c, root, h := setupRootedHandlers(t, false)
+ 	owner := Owner{UID: 1000, GID: 1000}

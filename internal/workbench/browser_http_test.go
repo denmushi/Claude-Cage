@@ -111,6 +111,25 @@ func TestBrowserEventsShutdownDrainsIdleAndBlockedStreams(t *testing.T) {
 	}
 }
 
+func TestBrowserLoginStatusReportsOnlyHTTPFailure(t *testing.T) {
+	s := testServer(t)
+	s.ready, s.credentials.Token = true, "guest-token"
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input browserInput
+		if r.URL.Path != "/login-status" || json.NewDecoder(r.Body).Decode(&input) != nil || input.ID != "mail" {
+			t.Error("wrong login diagnostic target")
+		}
+		_, _ = io.WriteString(w, `{"status":400,"url":"private","error":"private"}`)
+	}))
+	defer guest.Close()
+	s.browserControl = localBrowserClient(t, s.lifetimeContext(), guest)
+	defer s.browserControl.close()
+	w := request(s, "POST", "/api/browser/login-status", s.origin, `{"id":"mail"}`, true)
+	if w.Code != http.StatusOK || w.Body.String() != `{"status":400}` {
+		t.Fatalf("unexpected email diagnostic: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestBrowserHistoryValidationAndForwarding(t *testing.T) {
 	s := testServer(t)
 	s.ready, s.credentials.Token = true, "guest-token"

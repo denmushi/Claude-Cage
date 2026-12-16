@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -39,6 +40,21 @@ func attachLocalTestServer(t *testing.T, ctx context.Context, profile string) {
 	}
 }
 
+// prepareCoreSocket makes the directory of the core's control socket, as
+// starting the core does. Call it before generating the configuration: on
+// Windows the socket's place is settled when its directory is created.
+func prepareCoreSocket(t *testing.T, profile string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if _, err := WindowsSocket(profile); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.MkdirAll(filepath.Dir(Socket(profile)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(Socket(profile))) })
+}
+
 // This runs the bundled core against local servers. A slow CONNECT handshake
 // must affect elapsed time without inflating the displayed request latency.
 func TestCoreLatencyExcludesProxyHandshake(t *testing.T) {
@@ -46,15 +62,18 @@ func TestCoreLatencyExcludesProxyHandshake(t *testing.T) {
 		t.Skip("requires a test binary beside the bundled Mihomo")
 	}
 	var requests, connections atomic.Int32
+	const handshake = 500 * time.Millisecond
+	var nextHandshake atomic.Int64
+	nextHandshake.Store(int64(handshake))
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodHead {
 			t.Error("latency probe must use HEAD")
 		}
 		requests.Add(1)
+		nextHandshake.Store(0) // only a completed connection warms the route
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(target.Close)
-	const handshake = 500 * time.Millisecond
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			t.Error("expected proxy CONNECT")
@@ -74,11 +93,14 @@ func TestCoreLatencyExcludesProxyHandshake(t *testing.T) {
 		}
 		defer client.Close()
 		connections.Add(1)
-		time.Sleep(handshake)
+		time.Sleep(time.Duration(nextHandshake.Load()))
 		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		go func() { _, _ = io.Copy(remote, buffered) }()
+		go func() {
+			_, _ = io.Copy(remote, buffered)
+			_ = remote.(*net.TCPConn).CloseWrite()
+		}()
 		_, _ = io.Copy(client, remote)
 	}))
 	t.Cleanup(upstream.Close)
@@ -93,7 +115,9 @@ func TestCoreLatencyExcludesProxyHandshake(t *testing.T) {
 	if err := s.Import("local", "", []byte("proxies: [{name: local, type: http, server: upstream.example.test, port: "+port+"}]"), "local", 0, ""); err != nil {
 		t.Fatal(err)
 	}
-	s.Selected, s.Port = s.Sources[0].Nodes[0].ID, 0
+	mixedPort, releasePort := reserveTestMixedPort(t)
+	s.Selected, s.Port = s.Sources[0].Nodes[0].ID, mixedPort
+	prepareCoreSocket(t, profile)
 	data, err := s.Runtime(profile)
 	if err != nil {
 		t.Fatal(err)
@@ -117,10 +141,6 @@ func TestCoreLatencyExcludesProxyHandshake(t *testing.T) {
 	if err := Write(config, data); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(Socket(profile)), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(Socket(profile))) })
 	core, err := CorePath()
 	if err != nil {
 		t.Fatal(err)
@@ -131,12 +151,13 @@ func TestCoreLatencyExcludesProxyHandshake(t *testing.T) {
 	}
 	cmd := exec.Command(core, "-d", Dir(profile), "-f", config)
 	cmd.Env, cmd.Stdout, cmd.Stderr = coreEnvironment(Dir(profile)), log, log
+	releasePort()
 	if err := cmd.Start(); err != nil {
 		log.Close()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait(); _ = log.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
@@ -148,18 +169,45 @@ func TestCoreLatencyExcludesProxyHandshake(t *testing.T) {
 		}
 	}
 	attachLocalTestServer(t, ctx, profile)
-	var result struct {
-		Delay int `json:"delay"`
-	}
 	start := time.Now()
-	if err := API(ctx, profile, "GET", "/proxies/"+s.Selected+"/delay?timeout=5000&url="+url.QueryEscape(target.URL), nil, &result); err != nil {
+	delay, err := ProbeDelay(ctx, profile, s.Selected, target.URL)
+	if err != nil {
 		t.Fatal(err)
 	}
 	elapsed := time.Since(start)
-	if result.Delay <= 0 || elapsed-time.Duration(result.Delay)*time.Millisecond < handshake-100*time.Millisecond || requests.Load() != 2 || connections.Load() != 1 {
-		t.Fatalf("delay=%dms elapsed=%s HEADs=%d connections=%d; expected two requests on one connection with handshake excluded", result.Delay, elapsed, requests.Load(), connections.Load())
+	if delay <= 0 || elapsed-time.Duration(delay)*time.Millisecond < handshake-100*time.Millisecond || requests.Load() != 2 || connections.Load() != 1 {
+		t.Fatalf("delay=%dms elapsed=%s HEADs=%d connections=%d; expected two requests on one connection with handshake excluded", delay, elapsed, requests.Load(), connections.Load())
 	}
-	t.Logf("reported=%dms elapsed=%s HEADs=%d CONNECTs=%d", result.Delay, elapsed, requests.Load(), connections.Load())
+	t.Logf("reported=%dms elapsed=%s HEADs=%d CONNECTs=%d", delay, elapsed, requests.Load(), connections.Load())
+	t.Run("cold selected route", func(t *testing.T) {
+		nextHandshake.Store(int64(12 * time.Second))
+		endpoint, err := url.Parse(s.Endpoint())
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(endpoint), DisableKeepAlives: true}, Timeout: 15 * time.Second}
+		coldRequests := requests.Load()
+		if response, err := client.Head(target.URL); err == nil {
+			response.Body.Close()
+			t.Fatal("ordinary forwarding completed a cold 12-second handshake")
+		}
+		if requests.Load() != coldRequests {
+			t.Fatal("cold probe reached the target")
+		}
+		if err := WarmSelectedRoute(ctx, profile, target.URL); err != nil {
+			t.Fatalf("cold handshake through selected group: %v", err)
+		}
+		start := time.Now()
+		response, err := client.Head(target.URL)
+		if err != nil {
+			t.Fatal("ordinary forwarding after warm-up:", err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusNoContent {
+			t.Fatalf("forwarded status = %d", response.StatusCode)
+		}
+		t.Logf("ordinary forwarding after cold handshake: %s", time.Since(start))
+	})
 	var legacy map[string]any
 	if err := yaml.Unmarshal(data, &legacy); err != nil {
 		t.Fatal(err)

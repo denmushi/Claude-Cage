@@ -37,6 +37,17 @@ public static class CageVerifiedFile
 
     public static FileStream Open(string root, string relative)
     {
+        // A later deletion must operate on this same verified handle.
+        return Open(root, relative, 0x80110000); // GENERIC_READ | DELETE | SYNCHRONIZE
+    }
+
+    public static FileStream OpenRead(string root, string relative)
+    {
+        return Open(root, relative, 0x80100000); // GENERIC_READ | SYNCHRONIZE
+    }
+
+    private static FileStream Open(string root, string relative, uint access)
+    {
         if (String.IsNullOrEmpty(relative) || Path.IsPathRooted(relative) || relative.IndexOf(':') >= 0)
             throw new IOException("Invalid relative installation path");
         foreach (string part in relative.Replace('/', '\\').Split('\\'))
@@ -59,9 +70,8 @@ public static class CageVerifiedFile
                 };
                 IOStatus status;
                 SafeFileHandle file;
-                // GENERIC_READ | DELETE | SYNCHRONIZE, sharing read/delete
-                // but never writes while the verified handle is held.
-                int result = NtCreateFile(out file, 0x80110000, ref attributes, out status, IntPtr.Zero, 0, 5, 1, 0x00200060, IntPtr.Zero, 0);
+                // Share read/delete but never writes while verifying this handle.
+                int result = NtCreateFile(out file, access, ref attributes, out status, IntPtr.Zero, 0, 5, 1, 0x00200060, IntPtr.Zero, 0);
                 if (result < 0) { if (file != null) file.Dispose(); throw new Win32Exception((int)RtlNtStatusToDosError(result)); }
                 try
                 {

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
 	"github.com/google/uuid"
-	"github.com/sylvinus/agent-vm/internal/hostimage"
 )
 
 func TestHostSourcePublishesOneVerifiedMediaReceipt(t *testing.T) {

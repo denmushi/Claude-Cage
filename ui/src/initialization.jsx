@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, ChevronLeft, LoaderCircle, ShieldCheck } from "lucide-react";
-import { api, native, nativeAvailable } from "./api";
+import { useWorkbenchReady } from "./use-workbench-ready";
+import { api, native } from "./api";
 import { isRemoteClient } from "./client-context.mjs";
 import { useAccount } from "./account";
 import { GuestSystemPicker, validGuestChoice } from "./guest-system-picker";
@@ -50,8 +51,12 @@ export function InitializationGate({ children }) {
     let live = true;
     setError("");
     (async () => {
-      const next = await setupApi("/environment/initialization");
-      if (next.required && !next.tracked && !next.started) await setupApi("/environment/initialization", { action: "begin" });
+      let next = await setupApi("/environment/initialization");
+      if (next.required && !next.tracked && !next.started) {
+        await setupApi("/environment/initialization", { action: "begin" });
+        // An Agent may have started while begin was in flight.
+        next = await setupApi("/environment/initialization");
+      }
       if (live) setState(next);
     })().catch(error => { if (live) setError(error.message); });
     return () => { live = false; };
@@ -141,10 +146,11 @@ function Initialization({ initial, onComplete }) {
     }
     pollNow.current = poll;
     poll();
-    if (nativeAvailable()) native("workbenchReady").catch(() => {});
     window.cageWorkbenchAction = async action => { if (action === "quit") await native("quitNow"); };
     return () => { alive.current = false; clearTimeout(timer); pollNow.current = null; delete window.cageWorkbenchAction; };
   }, [account?.guest_system]);
+
+  useWorkbenchReady(Boolean(status && proxy && !connectionError));
 
   async function run(operation) {
     if (actionPending.current) return;
@@ -250,7 +256,9 @@ function Initialization({ initial, onComplete }) {
     await run(async () => {
       const directory = storage.directory.trim();
       if (directory !== storage.location.directory) {
-        const accepted = await setupApi("/environment/storage", { directory, previous: storage.location.directory, migrate: false });
+        const accepted = await setupApi("/environment/storage", {
+          directory, previous: storage.location.directory, migrate: false, missing: Boolean(storage.location.missing),
+        });
         let job;
         do {
           await new Promise(resolve => setTimeout(resolve, 300));
@@ -321,12 +329,12 @@ function Initialization({ initial, onComplete }) {
           <table className="mirror-samples"><tbody>{mirrors.samples.map(sample => <tr key={sample.id}><td>{tr(sample.name)}</td><td><code>{sample.host}</code></td><td>{sample.error ? <span className="mirror-error">{tr(sample.error)}</span> : formatSpeed(sample.bytes_per_second)}</td></tr>)}</tbody></table>
           <label className="mirror-option"><input type="radio" name="debian-mirror" value="auto" checked={mirrorChoice === "auto"} onChange={() => setMirrorChoice("auto")} />{tr("Debian 官方源优先（deb.debian.org，不可达时改用国内镜像）")}{mirrors.recommended === "auto" && <em>{tr("推荐")}</em>}</label>
           <label className="mirror-option"><input type="radio" name="debian-mirror" value={mirrors.domestic} checked={mirrorChoice === mirrors.domestic} onChange={() => setMirrorChoice(mirrors.domestic)} />{tr("国内镜像优先（{0}首选，另一镜像其次，都不可达时用官方源）", tr(mirrorNames[mirrors.domestic] ?? mirrors.domestic))}{mirrors.recommended === mirrors.domestic && <em>{tr("推荐")}</em>}</label>
-          <p>{tr("选择保存在设置中，之后的安装、更新和维护沿用；也可以在环境的") + " "}<code>/etc/claude-cage/debian-mirror</code>{" " + tr("中修改。")}</p>
+          <p>{tr("选择保存在设置中，之后的安装、更新和维护沿用；也可以在环境的") + " "}<code>/etc/workbench/debian-mirror</code>{" " + tr("中修改。")}</p>
           <button className="primary" disabled={busy || !mirrorChoice || Boolean(connectionError)} onClick={() => install(mirrorChoice)}>{tr("使用所选软件源并开始安装")}</button></section>}
         {error && <p className="initialization-notice" role="alert"><SafetyMessage message={error} /></p>}
         <footer className="initialization-actions">
           {step === "system" ? <span /> : <button className="text-button" disabled={busy} onClick={back}><ChevronLeft size={16} />{tr("上一步")}</button>}
-          {step === "system" && <button className="primary" disabled={busy || !storage?.directory.trim() || choice === undefined || !validGuestChoice(choice) || Boolean(connectionError)} onClick={nextFromSystem}>{submitting && <LoaderCircle size={16} className="spin" />}{tr("下一步：配置代理")}</button>}
+          {step === "system" && <button className="primary" disabled={busy || !storage?.directory.trim() || (storage.location.missing && storage.directory.trim() === storage.location.directory) || choice === undefined || !validGuestChoice(choice) || Boolean(connectionError)} onClick={nextFromSystem}>{submitting && <LoaderCircle size={16} className="spin" />}{tr("下一步：配置代理")}</button>}
           {step === "proxy" && (
             <div className="initialization-proxy-cta">
               {proxyFooterHint && (

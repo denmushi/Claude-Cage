@@ -22,6 +22,11 @@ if [[ "$phase" == preflight || "$phase" == configure ]]; then
     compiler_bin="$(cygpath -m "$MINGW_PREFIX/bin")/"
     export CC="${CC:-${compiler_bin}gcc.exe -B$compiler_bin}"
     export CXX="${CXX:-${compiler_bin}g++.exe -B$compiler_bin}"
+    # MSYS2 rewrites environment values that look like POSIX path lists when
+    # it starts a native program, which splits "C:/...gcc.exe -BC:/..." at the
+    # colons. Pass exactly CC and CXX through unchanged (entries are prefixes
+    # of NAME=value, so CCACHE_* stays converted) and keep the caller's entries.
+    export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}CC=;CXX="
 fi
 
 if [[ "$phase" == preflight ]]; then
@@ -60,7 +65,10 @@ if [[ "$phase" == configure ]]; then
     # Offline Python bootstrap: mkvenv finds pip, setuptools and wheel in the
     # verified wheel directory and the source tree's python/wheels.
     export PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-    PIP_FIND_LINKS=$(cygpath -m "$6")
+    # pip splits this setting on whitespace. Keep the verified cache as one
+    # escaped file URI, even when its parent contains spaces or a '#'.
+    PIP_FIND_LINKS=$("$MINGW_PREFIX/bin/python.exe" -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().as_uri())' "$(cygpath -m "$6")")
+    export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL};PIP_FIND_LINKS="
     export PIP_FIND_LINKS
     mkdir -p "$source_dir" "$build_dir"
     # Materialize relative links as native-readable copies without privileges.

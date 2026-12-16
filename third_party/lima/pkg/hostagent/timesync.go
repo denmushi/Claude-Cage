@@ -46,14 +46,21 @@ func (a *HostAgent) startTimeSync(ctx context.Context) {
 }
 
 func (a *HostAgent) syncTimeOnce(ctx context.Context) {
-	client, err := a.getOrCreateClient(ctx)
-	if err != nil {
-		logrus.WithError(err).Debug("Time sync: failed to get client")
+	// Never call getOrCreateClient here: acquiring clientMu.Lock() and closing
+	// a busy client every 10s can tear down active VNC/port-forward streams and
+	// desync Windows virtserialport HTTP/2 framing. Let the main guest-agent
+	// monitor loop own client lifecycle.
+	client := a.getClient()
+	if client == nil {
+		logrus.Debug("Time sync: guest agent client not ready")
 		return
 	}
 
+	syncCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
 	hostTime := time.Now()
-	resp, err := client.SyncTime(ctx, hostTime)
+	resp, err := client.SyncTime(syncCtx, hostTime)
 	if err != nil {
 		logrus.WithError(err).Debug("Time sync: RPC failed")
 		return

@@ -9,6 +9,50 @@ function Invoke-BuildTool {
     if ($LASTEXITCODE -ne 0) { throw "$Tool failed with exit code $LASTEXITCODE" }
 }
 
+function Assert-NoCageDataInBuildOutput {
+    param([string]$Directory)
+
+    $dataPath = Join-Path $Directory 'CageData'
+    if (Test-Path -LiteralPath $dataPath) {
+        throw "Build output contains CageData user data at '$dataPath'. Choose a separate -OutputDirectory or move the storage using Cage Settings."
+    }
+}
+
+function Publish-WindowsBuild {
+    param([Parameter(Mandatory)][string]$Candidate, [Parameter(Mandatory)][string]$OutputDirectory)
+
+    # Cage may have initialized storage in the old build while this build was running.
+    Assert-NoCageDataInBuildOutput $OutputDirectory
+    [IO.Directory]::CreateDirectory((Split-Path $OutputDirectory -Parent)) | Out-Null
+    $previousOutput = $null
+    if (Test-Path -LiteralPath $OutputDirectory) {
+        $marker = Join-Path $OutputDirectory 'Cage.install-id'
+        if (-not (Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw) -ne 'io.github.lee-xeo.claude-cage') {
+            throw 'Output directory exists and is not a Cage build.'
+        }
+        $previousOutput = $OutputDirectory + '.previous-' + [guid]::NewGuid().ToString('N')
+        [IO.Directory]::Move($OutputDirectory, $previousOutput)
+    }
+    try {
+        # Move-Item falls back to moving individual files when the workbench
+        # still holds a handle. Only retry the intact directory rename.
+        for ($attempt = 0; ; $attempt++) {
+            try { [IO.Directory]::Move($Candidate, $OutputDirectory); break }
+            catch [IO.IOException] {
+                $code = $_.Exception.GetBaseException().HResult -band 0xffff
+                if (-not $IsWindows -or $code -notin @(5, 32) -or $attempt -ge 10) { throw }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    } catch {
+        if ($previousOutput -and -not (Test-Path -LiteralPath $OutputDirectory)) {
+            [IO.Directory]::Move($previousOutput, $OutputDirectory)
+        }
+        throw
+    }
+    if ($previousOutput) { Remove-Item -LiteralPath $previousOutput -Recurse -Force }
+}
+
 function Get-WindowsWorkbenchTestBase {
     param([switch]$WorkbenchProfile)
     if ($env:RUNNER_TEMP) { return [IO.Path]::GetFullPath($env:RUNNER_TEMP) }
@@ -135,7 +179,9 @@ function Invoke-InIsolatedTestTemp {
     param([Parameter(Mandatory)][scriptblock]$Checks)
     # Windows' default temp is inside AppData, which must remain protected
     # against project sharing. Put test projects in the runner's own temp.
-    $directory = Join-Path (Get-WindowsWorkbenchTestBase) ('cage-go-tests-' + [guid]::NewGuid().ToString('N'))
+    # Keep the name short: Lima's socket paths under a test's temp directory
+    # must fit in 107 characters, as they do under /tmp on Linux and macOS.
+    $directory = Join-Path (Get-WindowsWorkbenchTestBase) ('gt-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Path $directory | Out-Null
     $savedTemp = $env:TEMP; $savedTmp = $env:TMP
     try {
@@ -325,11 +371,145 @@ function Get-BuildCommand {
     if (-not $Optional) { throw "Missing build tool: $($Names -join ' or ')" }
 }
 
+# The dotnet host can run even when Windows rejects the SDK's native Roslyn
+# launcher before compilation (#1714). Probe the pinned SDK, not a csc on PATH.
+function Assert-WindowsCSharpCompiler {
+    param([string]$DotNet, [string]$Sdk)
+    $sdkPattern = '^' + [regex]::Escape($Sdk) + '\s+\[(.+)\]$'
+    $compiler = $null
+    foreach ($line in (& $DotNet --list-sdks)) {
+        if ($line -match $sdkPattern) {
+            $compiler = Join-Path $Matches[1] "$Sdk/Roslyn/bincore/csc.exe"
+            break
+        }
+    }
+    if (-not $compiler -or -not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+        throw "Could not locate Roslyn csc.exe for .NET SDK $Sdk using '$DotNet --list-sdks'. Check the SDK installation."
+    }
+    # Retain stderr and the native exit code even with ErrorActionPreference=Stop.
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = (& $compiler -version 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        throw (Get-CSharpCompilerPreflightError $compiler $LASTEXITCODE $output)
+    }
+}
+
+function Get-CSharpCompilerPreflightError {
+    param([string]$Compiler, [int]$ExitCode, [string]$Output)
+    $message = "Roslyn '$Compiler -version' failed before the QEMU build (exit code $ExitCode)."
+    if ($Output -match "Windows doesn't fully support CET") {
+        $message += ' Install the available Windows updates, restart Windows, and rerun the build. See docs/windows.md#windows-源码构建.'
+    }
+    return "$message`n$Output"
+}
+
+function Get-NodeCopyPreflightError {
+    param([string]$Node, [string]$Version, [long]$ExitCode, [string]$Directory)
+    if ($ExitCode -eq 0) { return $null }
+    $status = '0x{0:X8}' -f ($ExitCode -band 0xFFFFFFFFL)
+    $message = "Node.js $Version ($Node) failed the license-copy preflight in '$Directory' with exit code $status, before the QEMU build."
+    if ($status -eq '0xC0000409') {
+        return "$message This Node.js build crashed during fs.cpSync. Install the latest Node.js 24 patch release, put it first on PATH, and rerun. See docs/windows.md#windows-源码构建."
+    }
+    return "$message See the collector output above for the copy error."
+}
+
+# Runs the license collector's first copies with the selected Node in the build's
+# own output tree, so a Node that crashes there fails in seconds, not after QEMU.
+function Assert-NodeFileCopy {
+    param([string]$Node, [string]$Repository, [string]$Directory)
+    $version = (& $Node '--version' | Select-Object -Last 1)
+    $savedNative = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        & $Node (Join-Path $Repository 'scripts/collect-app-licenses.mjs') '--preflight' $Directory
+        $exitCode = $LASTEXITCODE
+    } finally { $PSNativeCommandUseErrorActionPreference = $savedNative }
+    $failure = Get-NodeCopyPreflightError $Node $version $exitCode $Directory
+    if ($failure) { throw $failure }
+}
+
+function Get-WindowsRepositoryLinks {
+    param([Parameter(Mandatory)][string]$Repository)
+    $Repository = [IO.Path]::GetFullPath($Repository).TrimEnd('\', '/')
+    $git = Get-BuildCommand @('git') -Optional
+    # Source archives have no index; their archiver already expanded the links.
+    if (-not $git -or -not (Test-Path -LiteralPath (Join-Path $Repository '.git'))) { return }
+    $targets = [ordered]@{}
+    foreach ($entry in (((& $git -C $Repository ls-files -s -z) -join '') -split "`0")) {
+        if ($entry -notmatch '^120000 ([0-9a-f]+) \d+\t(.+)$') { continue }
+        $path, $blob = $Matches[2], $Matches[1]
+        $targets[$path] = (& $git -C $Repository cat-file blob $blob) -join "`n"
+    }
+    $prefix = $Repository + [IO.Path]::DirectorySeparatorChar
+    foreach ($path in $targets.Keys) {
+        # Follow links to links, so a restored hard link gets the real content.
+        $current = $path
+        $seen = @{}
+        while ($targets.Contains($current)) {
+            if ($seen.ContainsKey($current)) { throw "Repository link cycle at $path." }
+            $seen[$current] = $true
+            $full = [IO.Path]::GetFullPath((Join-Path (Split-Path (Join-Path $Repository $current) -Parent) $targets[$current]))
+            if (-not $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw "Repository link points outside the checkout: $path." }
+            $current = $full.Substring($prefix.Length) -replace '\\', '/'
+        }
+        [pscustomobject]@{
+            Path = $path
+            Target = $targets[$path]
+            Source = Join-Path $Repository $path
+            Destination = Join-Path $Repository $current
+        }
+    }
+}
+
+function Test-WindowsRepositoryLink {
+    param([Parameter(Mandatory)]$Link)
+    $item = Get-Item -LiteralPath $Link.Source -Force -ErrorAction SilentlyContinue
+    $target = Get-Item -LiteralPath $Link.Destination -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not $target) { return $false }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        $resolved = $item.ResolveLinkTarget($true)
+        $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+        return $null -ne $resolved -and $resolved.Exists -and $resolved.FullName.Equals($target.FullName, $comparison)
+    }
+    # A hard link, or a copy, is usable only while it matches the target.
+    # Git replaces an updated target with a new file, leaving old hard links stale.
+    if ($item -isnot [IO.FileInfo] -or $target -isnot [IO.FileInfo]) { return $false }
+    return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $target.FullName -Algorithm SHA256).Hash
+}
+
+function Assert-WindowsRepositoryLinks {
+    param([Parameter(Mandatory)][string]$Repository)
+    $broken = @(Get-WindowsRepositoryLinks $Repository | Where-Object { -not (Test-WindowsRepositoryLink $_) })
+    if ($broken.Count -eq 0) { return }
+    $examples = @($broken | Select-Object -First 3 | ForEach-Object { $_.Path }) -join ', '
+    throw ("$($broken.Count) Git symbolic links in the checkout do not match their targets, for example $examples. " +
+        'Without symbolic link support Git writes them as text files that contain only the target path, and the Lima templates would be built incorrectly. ' +
+        'Run .\scripts\link-windows.ps1 to restore them without administrator rights (using file copies on FAT volumes), or enable Windows Developer Mode and clone again with git clone -c core.symlinks=true. ' +
+        'See docs/windows.md#windows-源码构建.')
+}
+
 function Publish-WindowsCacheFile {
     param([string]$Candidate, [string]$Path)
     # Another build may have published a verified copy while this one downloaded.
     try { [IO.File]::Move($Candidate, $Path) }
     catch [IO.IOException] { if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw } }
+}
+
+function Resolve-GitHubMirrorUrl {
+    param([string]$Uri, [string]$Mirror = $env:CAGE_GITHUB_MIRROR)
+    # Same rule as resolveArtifactURL in fetch-build-artifact.mjs; callers still
+    # verify the pinned checksum, so the mirror only changes where bytes come from.
+    $parsed = [Uri]$Uri
+    if ($parsed.Scheme -ne 'https') { throw 'Build downloads must use HTTPS.' }
+    $prefix = "$Mirror".Trim()
+    if (-not $prefix -or $parsed.Host -notin @('github.com', 'raw.githubusercontent.com')) { return $Uri }
+    $mirrorUri = $null
+    if (-not [Uri]::TryCreate($prefix, [UriKind]::Absolute, [ref]$mirrorUri) -or $mirrorUri.Scheme -ne 'https' -or
+        $mirrorUri.UserInfo -or $mirrorUri.Query -or $mirrorUri.Fragment) {
+        throw 'CAGE_GITHUB_MIRROR must be an HTTPS URL without credentials, query, or fragment.'
+    }
+    return $prefix.TrimEnd('/') + '/' + $Uri
 }
 
 function Get-VerifiedDependency {
@@ -352,12 +532,13 @@ function Get-VerifiedDependency {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         New-Item -ItemType Directory -Path $Cache -Force | Out-Null
         $partial = "$path.partial-$([guid]::NewGuid().ToString('N'))"
+        $downloadUrl = Resolve-GitHubMirrorUrl $Dependency.url
         try {
             # Release hosts and CDNs drop connections now and then. Retry the
             # transfer; the checksum below still decides what is accepted.
             for ($attempt = 1; ; $attempt++) {
                 try {
-                    Invoke-WebRequest -Uri $Dependency.url -OutFile $partial -TimeoutSec 900 -MaximumRedirection 5
+                    Invoke-WebRequest -Uri $downloadUrl -OutFile $partial -TimeoutSec 900 -MaximumRedirection 5
                     break
                 } catch {
                     if ($attempt -ge 4) { throw }
@@ -375,6 +556,20 @@ function Get-VerifiedDependency {
     $actual = (Get-FileHash -LiteralPath $path -Algorithm $Dependency.algorithm).Hash
     if ($actual -ne $Dependency.hash) { throw "Dependency checksum mismatch: $($Dependency.file). Remove the cached file and retry." }
     return $path
+}
+
+function Get-WindowsCloudKitDependencies {
+    param([Parameter(Mandatory)][string]$Node)
+    # Let the bundler select online architectures. Use the same HTTPS fallback
+    # and digest checks as the other Windows build artifacts.
+    $kit = Join-Path $PSScriptRoot 'bundle-cloud-kit.mjs'
+    $cache = Join-Path (Split-Path $PSScriptRoot -Parent) '_output/linux-deps'
+    $assets = Invoke-BuildTool $Node @($kit, '--list-dependencies') | ConvertFrom-Json
+    foreach ($asset in $assets) {
+        $dependency = @{ file = $asset.file; url = $asset.url; hash = $asset.sha256; algorithm = 'SHA256' }
+        $path = Get-VerifiedDependency $dependency $cache
+        Write-Host "Verified cloud kit dependency at $path"
+    }
 }
 
 function Assert-SevenZipFormats {
@@ -397,9 +592,10 @@ function Expand-BuildArchive {
 function Save-ReleaseSourceTar {
     param([string]$Uri, [string]$Tar)
     if ($Uri -notlike 'https://*') { throw 'Source archive downloads must use HTTPS.' }
+    $downloadUrl = Resolve-GitHubMirrorUrl $Uri
     $gzip = "$Tar.gz"
     try {
-        Invoke-WebRequest -Uri $Uri -OutFile $gzip -TimeoutSec 120 -MaximumRedirection 5 -ErrorAction Stop
+        Invoke-WebRequest -Uri $downloadUrl -OutFile $gzip -TimeoutSec 120 -MaximumRedirection 5 -ErrorAction Stop
     } catch {
         Write-Warning "Release source download failed. Falling back to Git: $($_.Exception.Message)"
         return $false
@@ -459,7 +655,8 @@ function Get-WindowsCompilerPreflightError {
     param([string]$LogPath, [int]$ExitCode, [string]$MsysDirectory, [string]$SystemDirectory, [bool]$SystemZlib)
     $message = "The MSYS2 UCRT64 compiler preflight failed with exit code $ExitCode."
     # The compiler may print local paths or flags. Only echo our own status line.
-    $last = Get-Content -LiteralPath $LogPath -Tail 1
+    $tail = @(Get-Content -LiteralPath $LogPath -Tail 2)
+    $last = $tail | Select-Object -Last 1
     if ($last -cmatch '^Preflight: (CC|CXX) (compile/link|run) (could not start|exited with -?\d+ \(0x[0-9A-F]{8}\))\.$') {
         $message += " $last"
     }
@@ -469,6 +666,9 @@ function Get-WindowsCompilerPreflightError {
         $message += "`nCheck whether the compiler tools load zlib1.dll from $SystemDirectory. Clear CC and CXX to use the default -B prefix, or set `$env:CC = 'gcc -B$bin' and `$env:CXX = 'g++ -B$bin'."
     } elseif ($loader) {
         $message += "`nCheck the UCRT64 tools and their DLLs. Windows reports a missing DLL as 0xC0000135 and a missing entry point as 0xC0000139."
+    } elseif ($tail.Count -eq 1 -and $last -cmatch '^Preflight: (CC|CXX) compile/link exited with 1 \(0x00000001\)\.$') {
+        $lookup = if ($Matches[1] -eq 'CC') { 'gcc -print-prog-name=cc1' } else { 'g++ -print-prog-name=cc1plus' }
+        $message += "`nThe driver reported only exit code 1. With the default UCRT64 toolchain, use '$lookup' to locate the compiler front end and run it directly to read its Windows exit code."
     }
     return $message + "`nCompiler log: $LogPath`nSee docs/windows.md#windows-源码构建."
 }

@@ -89,6 +89,11 @@ command or right after its name, never later: in 'agent-vm run docker run
                      (no by default; declined or with no terminal, the
                      command fails). The resource options ask the same, and
                      declined, the VM keeps its settings.
+  --repair           Stop a VM that is already running and start it again when
+                     its project share is not mounted, so the share comes back.
+                     Sessions using it are cut. Without this option a terminal
+                     asks first (no by default). With no terminal the command
+                     fails and the VM keeps running.
   --unsafe-disable-security-prompts
                      Go on where a start would stop to ask about a security
                      risk, without prompting; the warnings are still printed.

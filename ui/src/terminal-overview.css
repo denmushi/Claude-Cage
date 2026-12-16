@@ -1,0 +1,8 @@
+.terminal-overview { display: grid; gap: 6px; margin: 0 2px 8px; padding: 0 6px; font-size: .8571rem; color: var(--muted); }
+.terminal-overview > p { margin: 0; text-wrap: balance; word-break: keep-all; overflow-wrap: anywhere; word-spacing: -.045em; font-variant-numeric: tabular-nums; }
+.terminal-overview-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.terminal-overview-actions > button { display: inline-flex; align-items: center; gap: 4px; font: inherit; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; background: var(--paper); padding: 3px 5px; overflow-wrap: anywhere; cursor: pointer; }
+.terminal-overview-actions > button > svg { flex: none; }
+.terminal-overview-actions > button:hover:not(:disabled) { background: var(--hover); }
+.terminal-overview-actions > button:disabled { opacity: .55; cursor: default; }
+.terminal-state-label { flex: none; font-size: .8em; color: var(--muted); }

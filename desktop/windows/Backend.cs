@@ -37,7 +37,7 @@ internal static class Backend
                     // A released profile lock alone does not release its image.
                     _ = process.SafeHandle;
                     if (process.HasExited) { process.Dispose(); continue; }
-                    if (!string.Equals(Path.GetFullPath(ProcessImage(process)), Path.GetFullPath(Executable), StringComparison.OrdinalIgnoreCase))
+                    if (!SameFile(ProcessImage(process), Executable))
                         throw new IOException("自检后台身份与当前应用不符，未等待其他程序");
                     processes.Add(process);
                 }
@@ -64,6 +64,66 @@ internal static class Backend
         return name.ToString(0, size);
     }
 
+    [StructLayout(LayoutKind.Sequential)] private struct FileIdInfo { public ulong Volume, IdLow, IdHigh; }
+    [StructLayout(LayoutKind.Sequential)] private struct FileInformation
+    {
+        public uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+        public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, out FileIdInfo info, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInformation info);
+
+    // Compare files, not spellings. The kernel reports a process image with
+    // junctions, symbolic links and substituted drives resolved, while
+    // AppContext.BaseDirectory keeps the path the package was started through.
+    // Any failure to establish both identities throws, so a caller never
+    // accepts a process it could not verify.
+    internal static bool SameFile(string first, string second)
+    {
+        if (!OperatingSystem.IsWindows())
+            return string.Equals(Path.GetFullPath(first), Path.GetFullPath(second), StringComparison.OrdinalIgnoreCase);
+        // Keep both file objects open while comparing their identities.
+        using var a = OpenIdentity(first);
+        using var b = OpenIdentity(second);
+        return FileIdentity(a) == FileIdentity(b);
+    }
+
+    private static SafeFileHandle OpenIdentity(string path)
+    {
+        // FILE_READ_ATTRIBUTES with full sharing opens a running image. Reparse
+        // points are followed, and a directory cannot be opened as a file.
+        var file = CreateFile(Path.GetFullPath(path), 0x80, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (file.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            file.Dispose();
+            throw new IOException($"无法确认程序文件身份（Win32 错误 {error}）");
+        }
+        return file;
+    }
+
+    private static (bool Extended, ulong Volume, ulong High, ulong Low) FileIdentity(SafeFileHandle file)
+    {
+        // FileIdInfo carries the 128-bit ID that ReFS requires.
+        if (GetFileInformationByHandleEx(file, 18, out var id, (uint)Marshal.SizeOf<FileIdInfo>()))
+        {
+            if ((id.IdHigh | id.IdLow) == 0) throw new IOException("无法取得有效的程序文件标识");
+            return (true, id.Volume, id.IdHigh, id.IdLow);
+        }
+        // Older filesystems can expose only the legacy volume and file index.
+        var error = Marshal.GetLastWin32Error();
+        if (error is not (1 or 50 or 87)) throw new IOException($"无法确认程序文件身份（Win32 错误 {error}）");
+        if (!GetFileInformationByHandle(file, out var info))
+            throw new IOException($"无法确认程序文件身份（Win32 错误 {Marshal.GetLastWin32Error()}）");
+        if ((info.IndexHigh | info.IndexLow) == 0) throw new IOException("无法取得有效的程序文件标识");
+        return (false, info.VolumeSerial, 0, ((ulong)info.IndexHigh << 32) | info.IndexLow);
+    }
+
     public static ProcessStartInfo StartInfo(string executable, params string[] arguments)
     {
         var start = new ProcessStartInfo(executable) {
@@ -82,20 +142,43 @@ internal static class Backend
     public static Task<(int Exit, JsonElement Data)> Json(string[] arguments, CancellationToken cancellation = default, TimeSpan? deadline = null, int outputLimit = 65536) =>
         JsonAt(Executable, arguments, cancellation, deadline, outputLimit);
 
+    internal sealed class DesktopFailure(string code) : IOException(code);
+
     public static async Task<(int Exit, JsonElement Data)> JsonAt(string executable, string[] arguments, CancellationToken cancellation = default, TimeSpan? deadline = null, int outputLimit = 65536)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(deadline ?? TimeSpan.FromMinutes(3));
         using var process = new Process { StartInfo = StartInfo(executable, arguments) };
-        if (!process.Start()) throw new IOException("无法启动 Cage 后台");
+        bool desktop = arguments is ["desktop", ..];
+        try
+        {
+            if (!process.Start()) throw new IOException("无法启动 Cage 后台");
+        }
+        catch (System.ComponentModel.Win32Exception error) when (desktop)
+        {
+            throw new DesktopFailure($"launch={error.NativeErrorCode}");
+        }
         using var abort = timeout.Token.Register(() => { try { if (!process.HasExited) process.Kill(); } catch (InvalidOperationException) { } });
         try
         {
             var errors = Drain(process.StandardError, timeout.Token);
             var text = await ReadLimited(process.StandardOutput, outputLimit, timeout.Token);
             await process.WaitForExitAsync(timeout.Token); await errors;
-            try { return (process.ExitCode, JsonDocument.Parse(text).RootElement.Clone()); }
-            catch (JsonException) { throw new IOException("Cage 后台未返回有效状态，请查看工作台日志"); }
+            var exit = process.ExitCode;
+            try
+            {
+                using var document = JsonDocument.Parse(text);
+                var data = document.RootElement;
+                if (!desktop) return (exit, data.Clone());
+                var status = data.ValueKind == JsonValueKind.Object ? data.Text("status") : "";
+                if (status == "error" ? data.Text("message").Length > 0 : exit == 0 && status.Length > 0)
+                    return (exit, data.Clone());
+            }
+            catch (JsonException)
+            {
+                if (!desktop) throw new IOException("Cage 后台未返回有效状态，请查看工作台日志");
+            }
+            throw new DesktopFailure(exit != 0 ? $"exit={exit}" : text.Length == 0 ? "stdout=empty" : "stdout=invalid-json");
         }
         finally
         {

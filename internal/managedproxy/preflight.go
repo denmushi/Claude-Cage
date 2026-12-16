@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -12,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 var (
@@ -57,18 +58,82 @@ func preflightSocketPath(profile string) (sockPath, cleanupDir string, err error
 	return filepath.Join(dir, "control.sock"), dir, nil
 }
 
+// Mihomo's mixed listener binds both TCP and UDP to the same loopback port.
+// Hold both reservations until the caller is about to start the core.
+func reserveMixedPort() (int, func(), error) {
+	return reserveMixedPortWithTCP(net.Listen)
+}
+
+// ReserveMixedPort prefers an existing automatically assigned port if it is
+// still free. A zero or occupied port gets a new assignment from the OS.
+func ReserveMixedPort(preferred int) (int, func(), error) {
+	if preferred != 0 {
+		tcp, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", preferred))
+		if err == nil {
+			if port, release, err := reserveMixedUDP(tcp); err == nil {
+				return port, release, nil
+			}
+		}
+	}
+	return reserveMixedPort()
+}
+
+func reserveMixedPortWithTCP(listenTCP func(string, string) (net.Listener, error)) (int, func(), error) {
+	// TCP :0 normally finds a usable port in one attempt. On Windows its
+	// consecutive choices can all be in a UDP-only exclusion. Spread fallback
+	// candidates over the IANA dynamic range, probing each band once.
+	const firstDynamic = 49152
+	const bands = 32
+	const bandWidth = (65536 - firstDynamic) / bands
+	startBand := rand.IntN(bands)
+	var lastErr error
+	for attempt := 0; attempt <= bands; attempt++ {
+		address := "127.0.0.1:0"
+		if attempt > 0 {
+			band := (startBand + attempt - 1) % bands
+			address = fmt.Sprintf("127.0.0.1:%d", firstDynamic+band*bandWidth+rand.IntN(bandWidth))
+		}
+		tcp, err := listenTCP("tcp4", address)
+		if err != nil {
+			if attempt == 0 {
+				return 0, nil, err
+			}
+			lastErr = err
+			continue
+		}
+		port, release, err := reserveMixedUDP(tcp)
+		if err == nil {
+			return port, release, nil
+		}
+		lastErr = err
+	}
+	return 0, nil, lastErr
+}
+
+func reserveMixedUDP(tcp net.Listener) (int, func(), error) {
+	udp, err := net.ListenPacket("udp4", tcp.Addr().String())
+	if err != nil {
+		_ = tcp.Close()
+		return 0, nil, err
+	}
+	return tcp.Addr().(*net.TCPAddr).Port, sync.OnceFunc(func() {
+		_ = tcp.Close()
+		_ = udp.Close()
+	}), nil
+}
+
 // StartPreflight starts an isolated Mihomo instance for s's route with
-// candidate DNS resolvers, a fresh loopback port, and one-time credentials.
+// candidate DNS resolvers and NIC, a fresh loopback port, and one-time credentials.
 // The active profile's proxy configuration, control socket, and running core
 // are never modified.
-func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightProxy, error) {
+func StartPreflight(ctx context.Context, profile string, s Store, selected string) (*PreflightProxy, error) {
 	if _, err := s.Route(); err != nil {
 		return nil, err
 	}
 	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" && runtime.GOOS != "linux" {
 		return nil, errors.New("内置代理不支持当前系统")
 	}
-	iface, err := preflightPhysicalInterface(ctx)
+	iface, err := ChooseEgressInterface(ctx, selected, preflightPhysicalInterface)
 	if err != nil {
 		return nil, err
 	}
@@ -76,12 +141,11 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 	if err != nil {
 		return nil, err
 	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	port, releasePort, err := reserveMixedPort()
 	if err != nil {
 		return nil, fmt.Errorf("无法为候选代理探测分配本机端口：%w", err)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
+	defer releasePort()
 
 	// The config holds node credentials: keep it in the private profile, where
 	// SweepPreflight finds it if this process dies before cleanup.
@@ -140,21 +204,9 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 		return nil, err
 	}
 
-	valCtx, valCancel := context.WithTimeout(ctx, 15*time.Second)
-	valCmd := exec.CommandContext(valCtx, core, "-t", "-d", workDir, "-f", configPath)
-	host.HideCommandWindow(valCmd)
-	valCmd.Env = coreEnvironment(workDir)
-	valOut := diagnostics.New(profile).Stream("proxy-validation", "error")
-	valCmd.Stdout, valCmd.Stderr = valOut, valOut
-	valErr := valCmd.Run()
-	valCancel()
-	_ = valOut.Close()
-	if valErr != nil {
+	if err := validateCoreConfig(ctx, profile, core, workDir, configPath); err != nil {
 		cleanupFiles()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, errors.New("随附的 Mihomo 核心未通过配置校验，请核对节点协议和参数；可在设置的“日志与诊断”中导出诊断包查看校验记录；原配置已保留")
+		return nil, err
 	}
 
 	_ = os.Remove(sockPath)
@@ -163,6 +215,7 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 	host.HideCommandWindow(cmd)
 	cmd.Env = coreEnvironment(workDir)
 	cmd.Stdout, cmd.Stderr = logStream, logStream
+	releasePort()
 	if err := cmd.Start(); err != nil {
 		_ = logStream.Close()
 		cleanupFiles()
@@ -213,6 +266,14 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 		case <-ticker.C:
 			lastErr = checkRunningSocket(ctx, sockPath, iface, candidate)
 			if lastErr == nil {
+				// /configs can still report a port after a UDP bind failure
+				// has caused Mihomo to close the matching TCP listener.
+				conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+				if err != nil {
+					lastErr = &coreError{stage: "preflight.listener", err: err}
+					continue
+				}
+				_ = conn.Close()
 				if err := host.ProtectFile(sockPath); err != nil {
 					cleanup()
 					return nil, &coreError{stage: "preflight.socket.protect", err: err}

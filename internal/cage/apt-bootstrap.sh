@@ -9,9 +9,39 @@ fi
 # A package transaction cut off by a stopped environment or a power loss leaves
 # dpkg's journal behind, and every later apt-get refuses to run until it is
 # replayed. Replaying it only finishes the packages that were already chosen.
-if [ -n "$(ls -A /var/lib/dpkg/updates 2>/dev/null)" ]; then
+#
+# The same journal is also present while another package manager (a first-boot
+# cloud-init or unattended-upgrades run) is still working; dpkg then refuses
+# with a lock error. Wait a bounded time for that process to finish. The lock
+# is never removed and the other process is never stopped. Any other dpkg
+# failure stops at once with the marker the host reads.
+lock_wait=${CAGE_APT_LOCK_WAIT:-${cage_apt_lock_wait:?}}
+lock_deadline=$(($(date +%s) + lock_wait))
+lock_poll=5
+if [ "${1:-}" = configure-all ] || [ -n "$(ls -A /var/lib/dpkg/updates 2>/dev/null)" ]; then
   printf 'Finishing an interrupted package installation...\n'
-  env DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null
+  lock_log=$(mktemp)
+  trap 'rm -f "$lock_log"' EXIT
+  waited=0
+  while :; do
+    if env LC_ALL=C DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null 2>"$lock_log"; then
+      cat "$lock_log" >&2
+      break
+    else
+      status=$?
+    fi
+    cat "$lock_log" >&2
+    if [ "$waited" -lt "$lock_wait" ] && grep -Eq '^dpkg: error: dpkg (frontend|database) lock was locked by ' "$lock_log"; then
+      printf 'Another package manager is running; waiting for it to finish (%ss of %ss)...\n' "$waited" "$lock_wait"
+      sleep "$lock_poll"
+      waited=$((waited + lock_poll))
+      continue
+    fi
+    printf 'APT_FAILED exit=%s command=dpkg --configure -a\n' "$status" >&2
+    exit "$status"
+  done
+  rm -f "$lock_log"
+  trap - EXIT
 fi
 version=$(dpkg-query -W -f='${Version}' apt)
 if dpkg --compare-versions "$version" ge 3.0.4; then
@@ -31,9 +61,13 @@ if [ -s /etc/ssl/certs/ca-certificates.crt ]; then
   schemes='https http'
 fi
 apt_bootstrap_run() {
-  env DEBIAN_FRONTEND=noninteractive apt-get \
+  remaining=$((lock_deadline - $(date +%s)))
+  if [ "$remaining" -lt 0 ]; then remaining=0; fi
+  # This temporary index only selects packages by name. Missing translated
+  # descriptions must not block the upgrade or the next installation step.
+  env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Languages=none \
     -o Acquire::Retries=0 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
-    -o DPkg::Lock::Timeout=60 -o APT::Update::Error-Mode=any \
+    -o DPkg::Lock::Timeout="$remaining" -o APT::Update::Error-Mode=any \
     -o Dir::Etc::sourcelist="$stage/security.list" -o Dir::Etc::sourceparts=- \
     -o Dir::State::lists="$stage/lists" "$@" </dev/null
 }

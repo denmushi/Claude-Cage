@@ -3,13 +3,12 @@ package tap
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
-	"syscall"
+	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/notification"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
@@ -188,10 +187,11 @@ func (e *Switch) txBuf(id int, conn protocolConn, buf []byte) error {
 	}
 	for {
 		if _, err := conn.Write(buf); err != nil {
-			if errors.Is(err, syscall.ENOBUFS) {
+			if isSocketBufferFull(err) {
 				// socket buffer can be full keep retrying sending the same data
 				// again until it works or we get a different error
 				// https://github.com/containers/gvisor-tap-vsock/issues/367
+				time.Sleep(time.Millisecond)
 				continue
 			}
 			e.disconnect(id, conn)

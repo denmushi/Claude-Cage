@@ -1,6 +1,7 @@
 package containerenv
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,7 +12,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 const profileLabel = "cn.cage.profile"
@@ -29,6 +30,7 @@ type Runtime struct {
 	profile  string
 	config   Config
 	identity string
+	scopes   func(context.Context) (containerScopes, error) // nil: host user systemd
 }
 
 var imageIDPattern = regexp.MustCompile(`^(?:sha256:|[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:)[a-f0-9]{64}$`)

@@ -7,7 +7,7 @@ import (
 	"errors"
 	"os"
 
-	"github.com/sylvinus/agent-vm/internal/appupdate"
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate"
 )
 
 func installHostUpdate(context.Context, string, appupdate.State, *os.File, *os.File, *os.File, bool) error {

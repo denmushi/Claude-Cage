@@ -1,29 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if systemctl is-active --quiet cage-claude-desktop.service; then
-  test -f /run/cage-desktop/keyring-ready || { echo '请先保存并关闭现有 Claude Desktop，再使用 Cage 账户重新打开。' >&2; exit 1; }
+if systemctl is-active --quiet desktop-session.service; then
+  test -f /run/desktop-session/keyring-ready || { echo '请先保存并关闭现有 Claude Desktop，再使用 Cage 账户重新打开。' >&2; exit 1; }
   exit 0
 fi
-if systemctl is-failed --quiet cage-claude-desktop.service; then
-  sudo systemctl reset-failed cage-claude-desktop.service
+if systemctl is-failed --quiet desktop-session.service; then
+  sudo systemctl reset-failed desktop-session.service
 fi
-sudo systemctl start --no-block cage-claude-desktop.service
-for i in $(seq 1 150); do
-  if [ -p /run/cage-desktop/unlock ]; then break; fi
-  if systemctl is-failed --quiet cage-claude-desktop.service; then
-    echo '图形会话未能启动。' >&2; exit 1
-  fi
-  sleep .1
-done
-test -p /run/cage-desktop/unlock || { echo '等待凭据解锁通道超时。' >&2; exit 1; }
-# The internal random key comes exclusively from SSH stdin, never argv or disk.
-timeout 10 sh -c 'cat > /run/cage-desktop/unlock'
-for i in $(seq 1 300); do
-  if systemctl is-active --quiet cage-claude-desktop.service; then exit 0; fi
-  if systemctl is-failed --quiet cage-claude-desktop.service; then
-    echo 'Claude Desktop 未能启动或密钥环未能解锁；已有登录数据保持不变。' >&2; exit 1
-  fi
-  sleep .1
-done
-echo 'Claude Desktop 启动超时。' >&2
-exit 1
+# Only this script delivers the key. If it ends before the app is running,
+# stop the start it requested so no session is left waiting for a key; the
+# next open then begins from a clean unit. A killed script is covered by the
+# unit's own TimeoutStartSec.
+started=
+trap 'if [ -z "$started" ]; then sudo systemctl stop desktop-session.service >/dev/null 2>&1 || :; fi' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# The unit's TimeoutStartSec is the only limit on this start; see desktop_start.
+. /usr/local/lib/desktop-start.sh
+status=0
+desktop_start /run/desktop-session desktop-session.service sudo systemctl start desktop-session.service || status=$?
+case $status in
+  0) started=1 ;;
+  2) echo '图形会话未能启动。' >&2; exit 1 ;;
+  *) echo 'Claude Desktop 未能启动或密钥环未能解锁；已有登录数据保持不变。' >&2; exit 1 ;;
+esac

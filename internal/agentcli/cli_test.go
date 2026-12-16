@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func TestAgentDoctorReportsLimaSocketPathWithServiceStopped(t *testing.T) {
@@ -132,6 +133,37 @@ func TestAgentCLIRejectsSecretArgumentsAndMalformedJSON(t *testing.T) {
 	}
 }
 
+func TestAgentCallInheritsConsumedHeredoc(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.CreateTemp(dir, "heredoc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	n, err := f.WriteString("call account.status\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A shell can pass its already consumed script as the child's stdin.
+	for _, offset := range []int64{int64(n), int64(n + 1), 0, int64(n - 1)} {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		code := Main([]string{"call", "account.status", "--config", filepath.Join(dir, "profile", "config.json")}, f, &output)
+		if offset < int64(n) {
+			if code != 2 || !strings.Contains(output.String(), "--input -") {
+				t.Fatalf("unread input was ignored at %d: %s", offset, output.String())
+			}
+		} else if code != 1 || !strings.Contains(output.String(), "service_unavailable") {
+			t.Fatalf("call did not reach the isolated offline controller at %d: %s", offset, output.String())
+		}
+		if got, err := f.Seek(0, io.SeekCurrent); err != nil || got != offset {
+			t.Fatalf("call moved stdin from %d to %d: %v", offset, got, err)
+		}
+	}
+}
+
 func TestAgentCLIAcceptsUTF8BOMJSONInput(t *testing.T) {
 	bom := []byte{0xEF, 0xBB, 0xBF}
 	dir := t.TempDir()
@@ -243,5 +275,37 @@ func TestAgentDoctorAndCallPointAtRunnableCommands(t *testing.T) {
 	_, capabilities := run("capabilities")
 	if note, _ := capabilities["data"].(map[string]any)["call"].(string); !strings.Contains(note, "operations") {
 		t.Fatalf("capabilities do not explain call names: %v", capabilities["data"])
+	}
+}
+
+func TestLocalFileErrorsBeforeAgentRequest(t *testing.T) {
+	dir := t.TempDir()
+	private := filepath.Join(dir, "private-value")
+	if err := os.WriteFile(private, []byte("preserve"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"call", "status", "--input", private + "-missing"}, "not found"},
+		{[]string{"call", "status", "--input", dir}, "directory"},
+		{[]string{"request", "POST", "/api/status", "--input", private + "-missing"}, "not found"},
+		{[]string{"request", "POST", "/api/status", "--input", dir}, "directory"},
+		{[]string{"request", "GET", "/api/status", "--output", filepath.Join(private, "response")}, "not a directory"},
+		{[]string{"diagnostics", "--output", filepath.Join(private+"-missing", "out.zip")}, "not found"},
+		{[]string{"diagnostics", "--output", private}, "preserved"},
+	} {
+		var buf bytes.Buffer
+		code := Main(append(tc.args, "--config", filepath.Join(dir, "config.json")), strings.NewReader(""), &buf)
+		var reply agentReply
+		if err := json.Unmarshal(buf.Bytes(), &reply); err != nil || code != 2 || reply.Error == nil ||
+			reply.Profile != filepath.Join(dir, "config.json") || reply.Error.Code != "invalid_input" || !strings.Contains(reply.Error.Message, tc.want) ||
+			strings.Contains(reply.Error.Message, dir) || strings.Contains(buf.String(), "private-value") {
+			t.Errorf("%v returned %d %s", tc.args, code, buf.String())
+		}
+	}
+	if b, err := os.ReadFile(private); err != nil || string(b) != "preserve" {
+		t.Fatal("existing file was changed")
 	}
 }

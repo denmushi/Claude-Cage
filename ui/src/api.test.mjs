@@ -51,6 +51,25 @@ test("aborted session opens preserve their cancellation reason and do not replay
   await assert.rejects(pending, error => error === reason);
   assert.equal(calls,1);
 });
+test("cancelling while reading a session catalog preserves the reason and sends no diagnostic", async t => {
+  const controller = new AbortController();
+  const paths = [];
+  let reading;
+  const started = new Promise(resolve => { reading = resolve; });
+  nativeRuntime(t, async (path, { signal }) => {
+    paths.push(path);
+    if (path !== "/api/cli/sessions") return json({});
+    return { ok: true, status: 200, json: () => new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      reading();
+    }) };
+  }, () => { throw new Error("unexpected renewal"); });
+  const pending = api("/cli/sessions", undefined, undefined, {}, { signal: controller.signal });
+  await started;
+  controller.abort();
+  await assert.rejects(pending, error => error === controller.signal.reason);
+  assert.deepEqual(paths, ["/api/cli/sessions"]);
+});
 test("Linux native calls survive WebKit's transient messageHandlers objects", async (t) => {
   const calls = [];
   nativeRuntime(t, () => { throw Error("unexpected request"); }, () => {});

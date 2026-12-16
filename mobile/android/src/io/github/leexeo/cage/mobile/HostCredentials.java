@@ -24,6 +24,12 @@ final class HostCredentials {
     private final SharedPreferences prefs;
     HostCredentials(SharedPreferences prefs) { this.prefs = prefs; }
     boolean saved() { return prefs.contains(SEALED); }
+    synchronized boolean saved(String relay, String pin) {
+        if (relay == null || pin == null) return false;
+        if (matches(relay, pin)) return prefs.contains(SEALED);
+        try { return prefs.contains(entry(relay, pin)); }
+        catch (Exception e) { return false; }
+    }
     boolean matches(String relay, String pin) { return relay.equals(prefs.getString("relay", "")) && pin.equals(prefs.getString("pin", "")); }
     private static String entry(String relay, String pin) throws Exception {
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(context(relay, pin));

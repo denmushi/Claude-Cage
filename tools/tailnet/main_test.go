@@ -360,29 +360,41 @@ func waitDERP(t *testing.T, ctx context.Context, s *tsnet.Server) {
 	}
 }
 
-func TestNodeHostnameHasNoProductPrefixForNewIdentities(t *testing.T) {
-	host, _ := os.Hostname()
-	want := strings.TrimPrefix(strings.TrimSpace(host), "cage-")
-	if want == "" {
-		want = "linux"
-	}
-	fresh := t.TempDir()
-	for range 2 {
-		got, err := nodeHostname(fresh)
-		if err != nil || got != want {
-			t.Fatalf("new identity hostname = %q, %v; want %q", got, err, want)
-		}
-		// The identity now exists; it must keep the plain name.
-		if err := os.WriteFile(filepath.Join(fresh, "tailscaled.state"), []byte("{}"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	legacy := t.TempDir()
-	if err := os.WriteFile(filepath.Join(legacy, "tailscaled.state"), []byte("{}"), 0600); err != nil {
+func TestResolveDeviceNameNeutralizesAndTracksRenameOnce(t *testing.T) {
+	want := deviceName()
+	freshDir := t.TempDir()
+	fresh, err := newNode(freshDir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := nodeHostname(legacy); err != nil || got != "cage-"+want {
-		t.Fatalf("existing identity hostname = %q, %v; want the original cage-%s", got, err, want)
+	if got, err := fresh.resolveDeviceName(freshDir); err != nil || got != want || fresh.config.Names[""].RenamedFrom != "" {
+		t.Fatalf("new identity = (%q, %v, renamed=%q), want (%q, nil, \"\")", got, err, fresh.config.Names[""].RenamedFrom, want)
+	}
+
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, "tailscaled.state"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := newNode(legacyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := legacy.resolveDeviceName(legacyDir)
+	if err != nil || got != want {
+		t.Fatalf("legacy identity = (%q, %v), want %q", got, err, want)
+	}
+	if wantFormer := formerDeviceName(); wantFormer != want && legacy.config.Names[""].RenamedFrom != wantFormer {
+		t.Fatalf("legacy RenamedFrom = %q, want %q", legacy.config.Names[""].RenamedFrom, wantFormer)
+	}
+	// Acknowledging clears the one-time notice; a later resolve does not re-trigger it.
+	if _, err := legacy.run(context.Background(), request{Action: "acknowledge-rename"}); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.config.Names[""].RenamedFrom != "" {
+		t.Fatalf("RenamedFrom not cleared: %q", legacy.config.Names[""].RenamedFrom)
+	}
+	if got, err := legacy.resolveDeviceName(legacyDir); err != nil || got != want || legacy.config.Names[""].RenamedFrom != "" {
+		t.Fatalf("repeat resolve = (%q, %v, renamed=%q)", got, err, legacy.config.Names[""].RenamedFrom)
 	}
 }
 

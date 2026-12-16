@@ -132,6 +132,16 @@
 .mirror-error { color: var(--danger, #c0392b); }
 .mirror-option { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
 .mirror-option em { font-style: normal; font-size: 12px; padding: 1px 6px; border-radius: 6px; background: var(--accent-soft, rgba(0, 120, 212, 0.12)); }
+.initialization-egress, .initialization-egress .egress-interface-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.initialization-egress { margin-top: 20px; }
+.initialization-egress .egress-interface-row { flex: 1; min-width: 0; justify-content: space-between; }
+.initialization-egress .settings-row-copy { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.initialization-egress .settings-row-control { width: min(52%, 240px); flex: none; }
+.initialization-egress .inline-select { width: 100%; }
 .initialization-dns {
   margin-top: 20px;
   border: 1px solid var(--line);

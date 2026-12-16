@@ -47,16 +47,37 @@ func TestListenControllerFallsBackWhenPreferredPortsAreTaken(t *testing.T) {
 	}
 }
 
-func TestListenControllerPrefersStablePortRange(t *testing.T) {
-	profile := t.TempDir()
-	l, port, err := listenController(profile)
+func TestListenControllerKeepsProfileOriginsWhenStartingInReverseOrder(t *testing.T) {
+	firstProfile, secondProfile := t.TempDir(), t.TempDir()
+	first, firstPort, err := listenController(firstProfile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
-	if port >= controllerFirstPort && port < controllerFirstPort+controllerPortCount {
-		if _, err := os.Stat(filepath.Join(profile, "control-port.json")); !os.IsNotExist(err) {
-			t.Fatalf("preferred port wrote a fallback record: %v", err)
-		}
+	defer first.Close()
+	second, secondPort, err := listenController(secondProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if firstPort == secondPort {
+		t.Fatal("controllers shared an origin")
+	}
+	_ = first.Close()
+	_ = second.Close()
+	restarted, port, err := listenController(secondProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	if port != secondPort {
+		t.Fatalf("starting the second profile first changed its port from %d to %d", secondPort, port)
+	}
+	restartedFirst, port, err := listenController(firstProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restartedFirst.Close()
+	if port != firstPort {
+		t.Fatalf("starting the first profile second changed its port from %d to %d", firstPort, port)
 	}
 }

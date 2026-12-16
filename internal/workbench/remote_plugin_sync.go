@@ -18,11 +18,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/containerenv"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
-	"github.com/sylvinus/agent-vm/internal/remotehost"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 type remotePluginSyncEntry struct {
@@ -105,7 +105,7 @@ func (s *Server) syncHostPlugin(w http.ResponseWriter, r *http.Request) {
 	}
 	// A bundled plugin uninstalled on this computer stays uninstalled until
 	// it is restored here; a connecting client does not put it back.
-	if s.defaultPluginDismissed(name) {
+	if s.bundledPlugins().dismissed(name) {
 		http.Error(w, "此插件已在远程主机上卸载，可在远程主机的插件页恢复", http.StatusUnprocessableEntity)
 		return
 	}

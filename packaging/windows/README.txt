@@ -8,6 +8,10 @@ drive, or %LOCALAPPDATA%\Programs\Cage otherwise. Upgrades keep the existing
 installation folder. You can choose another location in the installer.
 No Go, Node.js, .NET SDK, QEMU, OpenSSH or Clash installation is required.
 The installer includes the Microsoft WebView2 offline runtime installer.
+It also includes Microsoft Windows Console ConPTY (conpty.dll and
+OpenConsole.exe under resources/runtime/conpty) so a Windows 10 fullscreen
+terminal can receive mouse-wheel reports. Windows 11 keeps the system console
+host. The MIT license is in resources/licenses/conpty.
 
 Requirements: Windows 10 22H2 (build 19045) or Windows 11, Intel/AMD 64-bit
 processor with hardware virtualization enabled, and Windows Hypervisor Platform.

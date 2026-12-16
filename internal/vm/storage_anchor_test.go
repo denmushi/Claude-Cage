@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/lima-vm/lima/v2/pkg/limatype/dirnames"
-	"github.com/sylvinus/agent-vm/internal/cage"
 )
 
 func TestStorageMoveKeepsLimaIdentityAndSocketPaths(t *testing.T) {

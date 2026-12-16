@@ -125,3 +125,30 @@ test('malformed macOS Command letter events recover the letter without losing Sh
   assert.ok(p.calls.some(c=>c[1]===90 && c[2]==='KeyZ' && c[3]===true));
   assert.ok(!p.calls.some(c=>c[1]===0));
 });
+
+test('non-Latin clipboard shortcuts use physical keys on the noVNC canvas', async () => {
+  for (const [key,code,letter] of [['с','KeyC','c'], ['ч','KeyX','x']]) {
+    const p = page();
+    p.handlers.get('keydown')(p.event({key,code,ctrlKey:true}));
+    assert.ok(p.calls.some(call => call[0] === 'key' && call[1] === letter.charCodeAt(0) && call[3]));
+    await p.remoteEvents.get('clipboard')({detail:{text:'selected text'}});
+    assert.deepEqual(p.calls.at(-1), ['write-host','selected text']);
+  }
+  const p = page();
+  const paste = p.event({key:'М',code:'KeyV',ctrlKey:true,shiftKey:true});
+  p.handlers.get('keydown')(paste);
+  assert.equal(paste.prevented, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(p.calls.filter(call => call[0] === 'paste'), [['paste','本机文本']]);
+});
+
+test('a delayed clipboard read cannot paste into a different noVNC connection', async () => {
+  const p = page();
+  let complete;
+  p.clipboard.readText = () => new Promise(resolve => { complete = resolve; });
+  p.handlers.get('keydown')(p.event({key:'м',code:'KeyV',ctrlKey:true}));
+  p.UI.rfb = {...p.UI.rfb};
+  complete('clipboard text');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!p.calls.some(call => call[0] === 'paste'));
+});

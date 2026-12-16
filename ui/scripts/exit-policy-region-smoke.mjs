@@ -12,6 +12,8 @@ try {
   await page.route("**/api/settings/probe", route => route.fulfill({ json: {
     ip: "192.0.2.10", country: "Japan", country_code: "JP", region: "Kanagawa", city: "Kawasaki",
     timezone: "Asia/Tokyo", checked_at: new Date().toISOString(),
+    network: { asn: 64496, organization: "Example Network", source: "ipwho.is" },
+    ip_classification: { proxy_type: "RES", country_code: "JP", source: "IP2Proxy" },
   } }));
   const openSettings = async () => {
     await page.getByRole("button", { name: /^设置/ }).click();
@@ -44,6 +46,9 @@ try {
   assert.equal(await page.getByLabel("所属州／省", { exact: true }).inputValue(), "Kanagawa");
   await page.getByRole("button", { name: "检测当前出口", exact: true }).click();
   await page.getByText("Japan · Kanagawa · Kawasaki", { exact: true }).waitFor();
+  await page.getByText("AS64496 · Example Network", { exact: true }).waitFor();
+  await page.getByText("住宅代理 · JP · IP2Proxy", { exact: true }).waitFor();
+  await page.locator(".settings-exit-card").screenshot({ path: fileURLToPath(new URL("exit-ip-diagnostics.png", output)) });
   await page.getByRole("button", { name: "用检测结果填写", exact: true }).click();
   await page.screenshot({ path: fileURLToPath(new URL("region-settings.png", output)), fullPage: true });
   await page.getByRole("button", { name: "保存设置", exact: true }).click();

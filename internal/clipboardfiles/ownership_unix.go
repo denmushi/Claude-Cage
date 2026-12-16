@@ -8,6 +8,8 @@ import (
 	"syscall"
 )
 
+func replaceCacheRecord(from, to string) error { return os.Rename(from, to) }
+
 func removeCacheDirectory(root *os.Root, record cacheRecord) error {
 	if err := root.Remove(record.Marker); err != nil {
 		return err

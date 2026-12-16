@@ -1,0 +1,95 @@
+diff -ruN a/go.mod b/go.mod
+--- a/go.mod	2026-11-29 13:50:16.279881507 -0500
++++ b/go.mod	2026-11-29 13:50:16.279881507 -0500
+@@ -8,6 +8,5 @@
+ 	github.com/Code-Hex/go-infinity-channel v1.0.0
+ 	golang.org/x/crypto v0.31.0
+ 	golang.org/x/mod v0.22.0
++	golang.org/x/sys v0.28.0
+ )
+-
+-require golang.org/x/sys v0.28.0 // indirect
+diff -ruN a/socket_descriptor_test.go b/socket_descriptor_test.go
+--- a/socket_descriptor_test.go	1969-12-31 19:00:00.000000000 -0500
++++ b/socket_descriptor_test.go	2026-11-29 13:50:16.283881507 -0500
+@@ -0,0 +1,39 @@
++package vz
++
++import (
++	"io"
++	"testing"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++func TestSocketConnKeepsFrameworkDescriptorOpen(t *testing.T) {
++	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer unix.Close(pair[1])
++
++	conn, err := socketConnFromBorrowedFD(pair[0])
++	// Simulate Virtualization releasing the original connection. This must
++	// succeed, and Go must still be able to read from the descriptor it owns.
++	closeErr := unix.Close(pair[0])
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	if closeErr != nil {
++		t.Fatalf("framework descriptor was closed early: %v", closeErr)
++	}
++	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := unix.Write(pair[1], []byte("a")); err != nil {
++		t.Fatal(err)
++	}
++	var got [1]byte
++	if _, err := io.ReadFull(conn, got[:]); err != nil || got[0] != 'a' {
++		t.Fatalf("reading from Go's socket: %q, %v", got, err)
++	}
++}
+diff -ruN a/socket.go b/socket.go
+--- a/socket.go	2026-11-29 13:50:16.279881507 -0500
++++ b/socket.go	2026-11-29 13:50:16.283881507 -0500
+@@ -17,6 +17,7 @@
+ 	"unsafe"
+ 
+ 	"github.com/Code-Hex/vz/v3/internal/objc"
++	"golang.org/x/sys/unix"
+ )
+ 
+ // SocketDeviceConfiguration for a socket device configuration.
+@@ -267,9 +268,7 @@
+ 
+ func newVirtioSocketConnection(ptr unsafe.Pointer) (*VirtioSocketConnection, error) {
+ 	vzVirtioSocketConnection := C.convertVZVirtioSocketConnection2Flat(ptr)
+-	file := os.NewFile((uintptr)(vzVirtioSocketConnection.fileDescriptor), "")
+-	defer file.Close()
+-	rawConn, err := net.FileConn(file)
++	rawConn, err := socketConnFromBorrowedFD(int(vzVirtioSocketConnection.fileDescriptor))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -281,6 +280,18 @@
+ 	return conn, nil
+ }
+ 
++func socketConnFromBorrowedFD(fd int) (net.Conn, error) {
++	// Virtualization closes its descriptor when VZVirtioSocketConnection is
++	// destroyed. Go must own a separate descriptor before calling os.NewFile.
++	ownedFD, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
++	if err != nil {
++		return nil, fmt.Errorf("duplicate virtio socket descriptor: %w", err)
++	}
++	file := os.NewFile(uintptr(ownedFD), "virtio socket")
++	defer file.Close()
++	return net.FileConn(file)
++}
++
+ // Read reads data from connection of the vsock protocol.
+ func (v *VirtioSocketConnection) Read(b []byte) (n int, err error) { return v.rawConn.Read(b) }
+ 

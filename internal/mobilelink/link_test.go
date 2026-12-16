@@ -21,11 +21,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink/nativeclient"
+	"github.com/Lee-xeo/Claude-Cage/internal/relay"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
 	"github.com/gorilla/websocket"
-	"github.com/sylvinus/agent-vm/internal/mobilelink"
-	"github.com/sylvinus/agent-vm/internal/mobilelink/nativeclient"
-	"github.com/sylvinus/agent-vm/internal/relay"
-	"github.com/sylvinus/agent-vm/internal/remotelink"
 	"golang.org/x/net/http2"
 )
 
@@ -40,6 +40,7 @@ const session = "/api/mobile/cli/sessions/12345678-1234-4321-aaaa-123456789abc"
 
 type fixture struct {
 	base      string
+	relay     *relay.Server
 	backend   *mobilelink.Workbench
 	identity  *remotelink.Identity
 	locked    atomic.Bool
@@ -120,6 +121,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(rs.Close)
 	t.Cleanup(func() { _ = r.Close() })
 	f.base = rs.URL
+	f.relay = r
 	return f
 }
 
@@ -500,28 +502,7 @@ func TestSavedClientRecoversReadAfterHostDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	lookup := strings.Repeat("A", 43)
-	start := func(reconnecting bool) func() {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		t.Cleanup(cancel)
-		room, err := mobilelink.CreateDiscoverableRoom(ctx, f.base, strings.Repeat("t", 64), lookup)
-		// Transport shutdown reaches the relay asynchronously. Match the saved
-		// host's retry policy while the previous room finishes retiring.
-		for reconnecting && err != nil && mobilelink.Retryable(err) && ctx.Err() == nil {
-			time.Sleep(10 * time.Millisecond)
-			room, err = mobilelink.CreateDiscoverableRoom(ctx, f.base, strings.Repeat("t", 64), lookup)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			_ = mobilelink.ServeHost(ctx, f.base, room.ID, room.HostToken, f.identity, pin, f.backend)
-		}()
-		return func() { cancel(); <-done }
-	}
-	drop := start(false)
+	drop := f.startSavedHost(t, lookup, pin, false)
 	c, err := nativeclient.OpenSaved(f.base, lookup, f.identity.Pin, d)
 	if err != nil {
 		t.Fatal(err)
@@ -531,7 +512,7 @@ func TestSavedClientRecoversReadAfterHostDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	drop()
-	stop := start(true)
+	stop := f.startSavedHost(t, lookup, pin, true)
 	defer stop()
 
 	calls := f.upstream.Load()
@@ -558,5 +539,87 @@ func TestSavedClientRecoversReadAfterHostDisconnect(t *testing.T) {
 	}
 	if got := f.upstream.Load() - calls; got != 2 {
 		t.Fatalf("expected only two recovered reads, got %d requests", got)
+	}
+}
+
+func (f *fixture) startSavedHost(t *testing.T, lookup, pin string, reconnecting bool) func() {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	room, err := mobilelink.CreateDiscoverableRoom(ctx, f.base, strings.Repeat("t", 64), lookup)
+	// Transport shutdown reaches the relay asynchronously. Match the saved
+	// host's retry policy while the previous room finishes retiring.
+	for reconnecting && err != nil && mobilelink.Retryable(err) && ctx.Err() == nil {
+		time.Sleep(10 * time.Millisecond)
+		room, err = mobilelink.CreateDiscoverableRoom(ctx, f.base, strings.Repeat("t", 64), lookup)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = mobilelink.ServeHost(ctx, f.base, room.ID, room.HostToken, f.identity, pin, f.backend)
+	}()
+	return func() { cancel(); <-done }
+}
+
+// An idle room may retire between a phone's directory lookup and WebSocket
+// upgrade. The same pairing can still reach a newly published room.
+func TestSavedClientReopensRoomRetiredBeforeJoin(t *testing.T) {
+	f := newFixture(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := device{key}
+	pin, err := nativeclient.Fingerprint(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup := strings.Repeat("A", 43)
+	drop := f.startSavedHost(t, lookup, pin, false)
+	var joins atomic.Int32
+	joining, ready := make(chan struct{}), make(chan struct{})
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/client") && joins.Add(1) == 1 {
+			close(joining)
+			select {
+			case <-ready:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		f.relay.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	result := make(chan error, 1)
+	go func() {
+		c, err := nativeclient.OpenSaved(proxy.URL, lookup, f.identity.Pin, d)
+		if err == nil {
+			defer c.Close()
+			var reply *nativeclient.Response
+			reply, err = c.Request("GET", "/api/mobile/cli/projects", nil)
+			if err == nil && reply.Status != http.StatusOK {
+				err = fmt.Errorf("projects status %d", reply.Status)
+			}
+		}
+		result <- err
+	}()
+	select {
+	case <-joining:
+	case err := <-result:
+		t.Fatalf("did not reach join: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not reach join")
+	}
+	drop()
+	defer f.startSavedHost(t, lookup, pin, true)()
+	close(ready)
+	if err := <-result; err != nil {
+		t.Fatalf("same saved pairing could not reconnect after room rotated: %v", err)
+	}
+	if joins.Load() != 2 || f.upstream.Load() != 1 {
+		t.Fatalf("joins=%d application requests=%d", joins.Load(), f.upstream.Load())
 	}
 }

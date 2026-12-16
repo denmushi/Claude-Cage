@@ -1,0 +1,286 @@
+Subject: [PATCH] qemu, hostagent: let a stop right after a start finish quickly
+
+shutdownQEMU presses the power button once. A guest stopped a few seconds
+after it started has no handler for the button yet and loses that press, so
+the stop waited the whole three minutes and then killed QEMU. Press it again
+every five seconds until QEMU exits. A press waits for QEMU's reply without a
+limit, so the presses run beside the wait: the timeout still kills a QEMU
+that hangs.
+
+The host agent kept retrying its ordinary requirements on
+context.Background() during that stop. Pass its own context, which ends with
+the shutdown. The routines then end early: do not go on to set up mounts and
+forwards, whose clean-ups already ran, and do not report the VM as running.
+
+diff --git a/pkg/driver/qemu/powerdown_test.go b/pkg/driver/qemu/powerdown_test.go
+new file mode 100644
+index 00000000..1c716336
+--- /dev/null
++++ b/pkg/driver/qemu/powerdown_test.go
+@@ -0,0 +1,116 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package qemu
++
++import (
++	"encoding/json"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/lima-vm/lima/v2/pkg/limatype"
++	"github.com/lima-vm/lima/v2/pkg/limatype/filenames"
++)
++
++// powerdownDriver returns a driver whose QEMU is only a QMP socket. pressed
++// gets the number of each power button press and reports whether QEMU answers
++// it; one left unanswered hangs, as with a QEMU that is stuck.
++func powerdownDriver(t *testing.T, pressed func(press int32) bool) *LimaQemuDriver {
++	t.Helper()
++	saved := powerButtonRepeat
++	powerButtonRepeat = 10 * time.Millisecond
++	t.Cleanup(func() { powerButtonRepeat = saved })
++
++	dir, err := os.MkdirTemp("", "cqp-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = os.RemoveAll(dir) })
++	listener, err := net.Listen("unix", filepath.Join(dir, filenames.QMPSock))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	go func() {
++		conn, err := listener.Accept()
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		enc, dec := json.NewEncoder(conn), json.NewDecoder(conn)
++		_ = enc.Encode(map[string]any{"QMP": map[string]any{}})
++		var presses int32
++		for {
++			var request struct {
++				Execute string `json:"execute"`
++			}
++			if dec.Decode(&request) != nil {
++				return
++			}
++			if request.Execute == "system_powerdown" {
++				presses++
++				if !pressed(presses) {
++					continue
++				}
++			}
++			_ = enc.Encode(map[string]any{"return": map[string]any{}})
++		}
++	}()
++	return &LimaQemuDriver{Instance: &limatype.Instance{Dir: dir, Config: &limatype.LimaYAML{}}}
++}
++
++// A guest stopped right after it started loses the first press. It powers off
++// with a later one, long before the timeout that would kill it.
++func TestShutdownPressesAgainUntilTheGuestExits(t *testing.T) {
++	exited := make(chan error, 1)
++	var presses atomic.Int32
++	l := powerdownDriver(t, func(press int32) bool {
++		presses.Store(press)
++		if press == 3 {
++			exited <- nil
++		}
++		return true
++	})
++	const timeout = 5 * time.Second
++	started := time.Now()
++	// A finished process: without another press, the timeout ends the wait.
++	if err := l.shutdownQEMU(t.Context(), timeout, &exec.Cmd{ProcessState: &os.ProcessState{}}, exited); err != nil {
++		t.Fatal(err)
++	}
++	if waited := time.Since(started); waited >= timeout || presses.Load() < 3 {
++		t.Fatalf("stopped after %v and %d presses, want the guest's exit on the third", waited, presses.Load())
++	}
++}
++
++// QEMU never answers the second press: the timeout still ends the wait.
++func TestShutdownTimesOutWhileAPressHangs(t *testing.T) {
++	hung := make(chan struct{})
++	l := powerdownDriver(t, func(press int32) bool {
++		if press == 2 {
++			close(hung)
++		}
++		return press == 1
++	})
++	stopped := make(chan error, 1)
++	go func() {
++		stopped <- l.shutdownQEMU(t.Context(), 500*time.Millisecond, &exec.Cmd{ProcessState: &os.ProcessState{}}, make(chan error))
++	}()
++	select {
++	case err := <-stopped:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("the unanswered press held up the timeout")
++	}
++	select {
++	case <-hung:
++	default:
++		t.Fatal("the button was not pressed again")
++	}
++}
+diff --git a/pkg/driver/qemu/qemu_driver.go b/pkg/driver/qemu/qemu_driver.go
+index 93fbb4da..54ef3a5d 100644
+--- a/pkg/driver/qemu/qemu_driver.go
++++ b/pkg/driver/qemu/qemu_driver.go
+@@ -862,6 +862,7 @@ func (l *LimaQemuDriver) shutdownQEMU(ctx context.Context, timeout time.Duration
+ 	}
+ 	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, timeout)
+ 	defer timeoutCancel()
++	go repeatPowerButton(timeoutCtx, powerButtonRepeat, rawClient.SystemPowerdown)
+ 
+ 	select {
+ 	case qWaitErr, ok := <-qWaitCh:
+@@ -888,6 +889,36 @@ func (l *LimaQemuDriver) shutdownQEMU(ctx context.Context, timeout time.Duration
+ 	}
+ }
+ 
++// powerButtonRepeat is how often shutdownQEMU presses the power button again.
++// A variable, for tests.
++var powerButtonRepeat = 5 * time.Second
++
++// repeatPowerButton presses the power button again every interval until ctx
++// ends. A guest that is still booting has no handler for the button yet and
++// loses the first press; it would run on until the timeout kills it, so a stop
++// right after a start took the whole timeout. With another press it powers off
++// cleanly as soon as it can handle one.
++//
++// press waits for QEMU's reply without a limit, so this runs beside the wait
++// for the exit and the timeout: a hung QEMU must still be killed.
++func repeatPowerButton(ctx context.Context, interval time.Duration, press func() error) {
++	ticker := time.NewTicker(interval)
++	defer ticker.Stop()
++	for repeated := false; ; repeated = true {
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++		}
++		if !repeated {
++			logrus.Info("QEMU has not exited yet; pressing the power button again until the guest handles it")
++		}
++		if err := press(); err != nil {
++			logrus.WithError(err).Debug("failed to press the power button again")
++		}
++	}
++}
++
+ func (l *LimaQemuDriver) killQEMU(_ context.Context, _ time.Duration, qCmd *exec.Cmd, qWaitCh chan error) error {
+ 	var qWaitErr error
+ 	if qCmd.ProcessState == nil {
+diff --git a/pkg/hostagent/hostagent.go b/pkg/hostagent/hostagent.go
+index e035a6fa..f4e24e62 100644
+--- a/pkg/hostagent/hostagent.go
++++ b/pkg/hostagent/hostagent.go
+@@ -536,6 +536,11 @@ func (a *HostAgent) startRoutinesAndWait(ctx context.Context, errCh <-chan error
+ 	ctxHA, cancelHA := context.WithCancel(ctx)
+ 	go func() {
+ 		haErr := a.startHostAgentRoutines(ctxHA)
++		if haErr != nil && ctxHA.Err() != nil {
++			// Shutting down ended the routines: the VM is not running.
++			logrus.WithError(haErr).Info("The host agent routines ended with the shutdown")
++			return
++		}
+ 		a.emitStatusUpdate(ctx, func(st *events.Status) {
+ 			st.SSHLocalPort = a.sshLocalPort
+ 			st.PortForward = nil
+@@ -622,7 +627,12 @@ func (a *HostAgent) startHostAgentRoutines(ctx context.Context) error {
+ 		essentialRequirements = a.essentialWinRequirements()
+ 	}
+ 
+-	if err := a.waitForRequirements("essential", essentialRequirements); err != nil {
++	if err := a.waitForRequirements(ctx, "essential", essentialRequirements); err != nil {
++		if ctx.Err() != nil {
++			// Shutting down: the guest is powering off, and the clean-ups
++			// for mounts and forwards set up from here on would never run.
++			return err
++		}
+ 		errs = append(errs, err)
+ 	}
+ 
+@@ -718,7 +728,7 @@ ln -sf "${SSH_AUTH_SOCK}" /run/host-services/ssh-auth.sock`
+ 		optionalRequirements = a.optionalWinRequirements()
+ 	}
+ 
+-	if err := a.waitForRequirements("optional", optionalRequirements); err != nil {
++	if err := a.waitForRequirements(ctx, "optional", optionalRequirements); err != nil {
+ 		errs = append(errs, err)
+ 	}
+ 	if hasGuestAgentDaemon {
+diff --git a/pkg/hostagent/requirements.go b/pkg/hostagent/requirements.go
+index 46e554f2..5ab31a45 100644
+--- a/pkg/hostagent/requirements.go
++++ b/pkg/hostagent/requirements.go
+@@ -23,11 +23,11 @@ import (
+ 
+ func (a *HostAgent) waitForFinalRequirements(ctx context.Context, bootDeadline time.Time) error {
+ 	if *a.instConfig.OS == limatype.WINDOWS {
+-		return a.waitForRequirements("final", a.finalWinRequirements())
++		return a.waitForRequirements(ctx, "final", a.finalWinRequirements())
+ 	}
+ 	final := a.finalRequirements()
+ 	if bootDeadline.IsZero() {
+-		return a.waitForRequirements("final", final)
++		return a.waitForRequirements(ctx, "final", final)
+ 	}
+ 	// The first-boot progress watcher owns the idle limit. Retry the real
+ 	// marker check through transient SSH failures until its overall deadline.
+@@ -42,14 +42,14 @@ func (a *HostAgent) waitForFinalRequirements(ctx context.Context, bootDeadline t
+ 	})
+ }
+ 
+-func (a *HostAgent) waitForRequirements(label string, requirements []requirement) error {
++func (a *HostAgent) waitForRequirements(ctx context.Context, label string, requirements []requirement) error {
+ 	const retries = 200
+ 	fn := a.waitForRequirement
+ 	if *a.instConfig.OS == limatype.WINDOWS {
+ 		fn = a.waitForWinRequirement
+ 	}
+ 
+-	return checkRequirements(context.Background(), label, requirements, retries, fn)
++	return checkRequirements(ctx, label, requirements, retries, fn)
+ }
+ 
+ // A zero attempt limit retries until the supplied context expires.
+diff --git a/pkg/hostagent/requirements_test.go b/pkg/hostagent/requirements_test.go
+index e754e50d..7161049e 100644
+--- a/pkg/hostagent/requirements_test.go
++++ b/pkg/hostagent/requirements_test.go
+@@ -132,3 +132,22 @@ func TestRequirementWaitStopsBetweenProbes(t *testing.T) {
+ 		}
+ 	})
+ }
++
++// A host agent shutting down ends the ordinary wait, without a boot deadline,
++// instead of probing the guest it is powering off until the retries run out.
++func TestOrdinaryRequirementWaitStopsOnShutdown(t *testing.T) {
++	// No ssh there: every probe fails right away.
++	t.Setenv("PATH", t.TempDir())
++	osType := limatype.LINUX
++	a := &HostAgent{instConfig: &limatype.LimaYAML{OS: &osType}, sshConfig: &ssh.SSHConfig{}, iid: "current-boot"}
++	synctest.Test(t, func(t *testing.T) {
++		ctx, shutdown := context.WithCancel(t.Context())
++		const shutdownAfter = 4 * time.Second
++		time.AfterFunc(shutdownAfter, shutdown)
++		start := time.Now()
++		err := a.waitForFinalRequirements(ctx, time.Time{})
++		if waited := time.Since(start); !errors.Is(err, context.Canceled) || waited != shutdownAfter {
++			t.Fatalf("got %v after %v, want the cancellation after %v", err, waited, shutdownAfter)
++		}
++	})
++}

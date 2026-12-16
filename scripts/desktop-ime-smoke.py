@@ -28,7 +28,7 @@ entry.grab_focus()
 Gtk.main()
 ''')
     try:
-        command = 'export HOME="$1" DISPLAY=:196; Xvfb :196 -screen 0 640x480x24 -nolisten tcp -ac & sleep .3; exec dbus-run-session -- /usr/local/bin/cage-input-session python3 "$1/entry.py"'
+        command = 'export HOME="$1" DISPLAY=:196; Xvfb :196 -screen 0 640x480x24 -nolisten tcp -ac & sleep .3; exec dbus-run-session -- /usr/local/libexec/input-session python3 "$1/entry.py"'
         subprocess.run(['systemd-run', '--quiet', '--collect', '--unit=' + unit, '--property=User=cage',
                         '--property=PrivateTmp=yes', '/bin/bash', '-c', command, '--', str(root)], check=True)
         ready = root / '.cache/cage-input/ready'
@@ -43,7 +43,7 @@ Gtk.main()
 
         def request(value):
             result = subprocess.check_output(['runuser', '-u', 'cage', '--', 'env', 'HOME=' + str(root),
-                                              '/usr/local/bin/cage-native-input', '--request'],
+                                              '/usr/local/libexec/native-input', '--request'],
                                              input=json.dumps(value) + '\n', text=True, timeout=5)
             return json.loads(result)
 

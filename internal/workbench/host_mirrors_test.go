@@ -12,9 +12,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 func withMirrorFixture(t *testing.T, base string) {
@@ -27,26 +28,19 @@ func withMirrorFixture(t *testing.T, base string) {
 	}
 }
 
-// Each candidate is served by a fixture whose throughput differs; the
-// recommendation follows the measured rates, not a fixed order.
-func TestProbeDebianMirrorsRecommendation(t *testing.T) {
-	var mu sync.Mutex
-	delay := map[string]time.Duration{}
-	unavailable := map[string]bool{}
-	served := map[string]string{}
+// Keep the HTTP path, chunked response and error reporting on a real socket.
+func TestProbeDebianMirrorSamples(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := strings.Split(r.URL.Path, "/")[1]
-		mu.Lock()
-		served[id] = r.URL.Path
-		wait, down := delay[id], unavailable[id]
-		mu.Unlock()
-		if down {
+		if !strings.HasSuffix(r.URL.Path, "/dists/trixie/main/binary-arm64/Packages.gz") {
+			t.Errorf("wrong index path: %s", r.URL.Path)
+		}
+		if id == "ustc" {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		chunk := make([]byte, 64<<10)
 		for i := 0; i < 8; i++ {
-			time.Sleep(wait)
 			if _, err := w.Write(chunk); err != nil {
 				return
 			}
@@ -55,19 +49,8 @@ func TestProbeDebianMirrorsRecommendation(t *testing.T) {
 	}))
 	defer server.Close()
 	withMirrorFixture(t, server.URL)
-	set := func(nju, ustc, official time.Duration, down ...string) {
-		mu.Lock()
-		defer mu.Unlock()
-		delay["nju"], delay["ustc"], delay["official"] = nju, ustc, official
-		clear(unavailable)
-		for _, id := range down {
-			unavailable[id] = true
-		}
-	}
-	// Overseas exit: the official CDN is fastest; keep the official-first default.
-	set(40*time.Millisecond, 0, 0, "ustc")
 	result := probeDebianMirrors(context.Background(), server.Client(), "trixie", "arm64")
-	if len(result.Samples) != 3 || result.Recommended != "auto" || result.Domestic != "nju" {
+	if len(result.Samples) != 3 || result.Domestic != "nju" {
 		t.Fatalf("%+v", result)
 	}
 	for _, sample := range result.Samples {
@@ -82,29 +65,39 @@ func TestProbeDebianMirrorsRecommendation(t *testing.T) {
 			}
 		}
 	}
-	if !strings.HasSuffix(served["official"], "/dists/trixie/main/binary-arm64/Packages.gz") {
-		t.Fatalf("wrong index path: %s", served["official"])
-	}
-	// Domestic connection: the faster mirror is recommended by name, so the
-	// guest puts it first even though nju precedes it in the candidate list.
-	set(50*time.Millisecond, 0, 60*time.Millisecond)
-	if result = probeDebianMirrors(context.Background(), server.Client(), "trixie", "arm64"); result.Recommended != "ustc" || result.Domestic != "ustc" {
-		t.Fatalf("fastest mirror not recommended: %+v", result)
-	}
-	set(0, 50*time.Millisecond, 60*time.Millisecond)
-	if result = probeDebianMirrors(context.Background(), server.Client(), "trixie", "arm64"); result.Recommended != "nju" {
-		t.Fatalf("fastest mirror not recommended: %+v", result)
-	}
-	// A marginal difference is noise; the default stays.
-	set(20*time.Millisecond, 60*time.Millisecond, 22*time.Millisecond)
-	if result = probeDebianMirrors(context.Background(), server.Client(), "trixie", "arm64"); result.Recommended != "auto" || result.Domestic != "nju" {
-		t.Fatalf("marginal difference changed the default: %+v", result)
-	}
-	for _, value := range []string{result.Recommended, result.Domestic} {
-		if !cage.ValidDebianMirror(value) {
-			t.Fatalf("probe returned a value the guest rejects: %q", value)
+}
+
+// A slow CI worker can delay any one response. Use virtual time to compare
+// equal downloads, including the exact 50% advantage needed to change the default.
+func TestProbeDebianMirrorsRecommendation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		withMirrorFixture(t, "https://mirror.test")
+		for _, tc := range []struct {
+			nju, ustc, official   time.Duration
+			recommended, domestic string
+		}{
+			{2 * time.Second, 3 * time.Second, time.Second, "auto", "nju"},
+			{2 * time.Second, time.Second, 3 * time.Second, "ustc", "ustc"},
+			{time.Second, 2 * time.Second, 1100 * time.Millisecond, "auto", "nju"},
+			{time.Second, 2 * time.Second, 1499 * time.Millisecond, "auto", "nju"},
+			{time.Second, 2 * time.Second, 1500 * time.Millisecond, "nju", "nju"},
+		} {
+			delay := map[string]time.Duration{"nju": tc.nju, "ustc": tc.ustc, "official": tc.official}
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				time.Sleep(delay[strings.Split(r.URL.Path, "/")[1]])
+				w := httptest.NewRecorder()
+				w.WriteString("Packages")
+				return w.Result(), nil
+			})}
+			result := probeDebianMirrors(t.Context(), client, "trixie", "arm64")
+			if result.Recommended != tc.recommended || result.Domestic != tc.domestic {
+				t.Fatalf("durations %v: %+v", delay, result)
+			}
+			if !cage.ValidDebianMirror(result.Recommended) || !cage.ValidDebianMirror(result.Domestic) {
+				t.Fatalf("probe returned a value the guest rejects: %+v", result)
+			}
 		}
-	}
+	})
 }
 
 func TestProbeDebianMirrorsWithoutAnyReachableSource(t *testing.T) {

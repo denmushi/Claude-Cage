@@ -19,25 +19,26 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 	"go.yaml.in/yaml/v3"
 )
 
 // Config exposes display metadata only. Data and subscription credentials stay
 // on the host; ID is a content-bound, session-specific handle, not a file path.
 type Config struct {
-	ID          string `json:"id"`
-	SourceID    string `json:"-"`
-	Client      string `json:"client"`
-	Name        string `json:"name"`
-	Current     bool   `json:"current"`
-	Nodes       int    `json:"nodes"`
-	Skipped     int    `json:"skipped"`
-	Warning     string `json:"warning,omitempty"`
-	Error       string `json:"error,omitempty"`
-	Refreshable bool   `json:"refreshable"`
-	Data        []byte `json:"-"`
-	URL         string `json:"-"`
+	ID             string `json:"id"`
+	SourceID       string `json:"-"`
+	Client         string `json:"client"`
+	Name           string `json:"name"`
+	Current        bool   `json:"current"`
+	Nodes          int    `json:"nodes"`
+	Skipped        int    `json:"skipped"`
+	Warning        string `json:"warning,omitempty"`
+	Error          string `json:"error,omitempty"`
+	Refreshable    bool   `json:"refreshable"`
+	MigrationGuide bool   `json:"migration_guide,omitempty"`
+	Data           []byte `json:"-"`
+	URL            string `json:"-"`
 }
 
 // Layout selects how a client directory is read. Plain scans top-level
@@ -67,6 +68,11 @@ const (
 	// profiles/<id>.yaml. The same directory holds Flutter's own JSON files,
 	// such as shared_preferences.json, which are never node configs.
 	FlClash
+	// ClashMi is Clash Mi. profiles.json lists each profile by its file name
+	// under profiles/ and records the one in use as current_id.
+	ClashMi
+	// Vortex clients on macOS share a cache path and bundle ID.
+	VortexCache
 )
 
 const encryptedConfigError = "配置文件使用 age 加密，Cage 不会解密私有配置，无法直接导入。请从原客户端或服务商导出明文 Clash/Mihomo YAML 后通过“添加来源”导入，或手动添加节点"
@@ -136,6 +142,14 @@ func Locations(platform, home, dataHome, configHome string) []Location {
 			out = append(out, Location{"ClashX Meta", custom, Plain, ""})
 		}
 		out = append(out, Location{"ShadowsocksX-NG", filepath.Join(home, ".ShadowsocksX-NG"), Plain, ""})
+		// 飞鸟加速 on macOS runs Mihomo from
+		// ~/Library/Application Support/com.fnjs.clash/clash/config.yaml.
+		// clashExtra/ beside clash/ is another core the app starts; its
+		// config.yaml is a runtime copy, so the scan root is the clash home.
+		// Windows and Linux builds keep this client's files elsewhere and are
+		// not registered.
+		out = append(out, Location{"飞鸟加速", filepath.Join(dataHome, "com.fnjs.clash", "clash"), Plain, ""})
+		out = append(out, Location{"Vortex (蓝天云 / SakuraCat)", filepath.Join(home, ".config", "com.vortex.helper"), VortexCache, ""})
 		out = append(out, surgeProfileDirectories(home)...)
 	}
 	if platform == "windows" {
@@ -145,6 +159,7 @@ func Locations(platform, home, dataHome, configHome string) []Location {
 			Location{"FlClash for oixCloud", filepath.Join(dataHome, "com.oixcloud", "FlClash"), OixCloud, ""},
 			Location{"FlClash for oixCloud", filepath.Join(dataHome, "com.follow", "FlClash for oixCloud"), OixCloud, ""},
 			Location{"SakuraCat", filepath.Join(dataHome, "SakuraCat", "SakuraCat"), SakuraCat, ""},
+			Location{"Clash Mi", filepath.Join(dataHome, "clashmi", "clashmi"), ClashMi, ""},
 			Location{"Clash / Mihomo", filepath.Join(home, ".config", "clash"), Plain, ""},
 			Location{"Clash Verge", filepath.Join(home, ".config", "clash-verge"), Verge, ""},
 			Location{"ShadowsocksR", filepath.Join(dataHome, "ShadowsocksR"), Plain, ""})
@@ -234,6 +249,16 @@ func Scan(locations []Location, key []byte) []Config {
 			}
 		}
 		switch loc.Layout {
+		case VortexCache:
+			// Check only the directory entry; a .yaml suffix is not evidence
+			// of a particular brand, encoding or importable node list.
+			info, err := os.Lstat(filepath.Join(root, "config.yaml"))
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			notice := Config{Client: loc.Client, Name: "本机配置", Error: "检测到共享配置目录。私有缓存不能直接导入；如有服务商提供的明文 YAML 或订阅链接，请使用“添加来源”。", MigrationGuide: true}
+			signConfig(&notice, filepath.Join(root, "config.yaml"), key)
+			out = append(out, notice)
 		case SakuraCat:
 			// A future plain Clash/Mihomo config.json stays importable; anything
 			// else is reported once without echoing file names or content.
@@ -462,6 +487,42 @@ func Scan(locations []Location, key []byte) []Config {
 					}
 				}
 			}
+		case ClashMi:
+			data, err := readWithin(root, "profiles.json")
+			if err != nil {
+				continue
+			}
+			var index struct {
+				Current  string `json:"current_id"`
+				Profiles []struct {
+					ID     string `json:"id"`
+					Remark string `json:"remark"`
+					URL    string `json:"url"`
+				} `json:"profiles"`
+			}
+			if json.Unmarshal(data, &index) != nil || len(index.Profiles) == 0 {
+				continue
+			}
+			// Put the current profile first so the scan limit includes it.
+			// Clash Mi falls back to its first entry for an unknown ID.
+			for i, item := range index.Profiles {
+				if item.ID == index.Current {
+					copy(index.Profiles[1:i+1], index.Profiles[:i])
+					index.Profiles[0] = item
+					break
+				}
+			}
+			for i, item := range index.Profiles[:min(64, len(index.Profiles))] {
+				ext := strings.ToLower(filepath.Ext(item.ID))
+				if filepath.Base(item.ID) != item.ID || strings.ContainsAny(item.ID, `/\\`) || (ext != ".yaml" && ext != ".yml") {
+					continue
+				}
+				name := item.Remark
+				if name == "" {
+					name = "已保存的配置"
+				}
+				add(filepath.Join("profiles", item.ID), "", name, item.URL, i == 0)
+			}
 		case Surge:
 			files, err := os.ReadDir(root)
 			if err != nil {
@@ -483,17 +544,25 @@ func Scan(locations []Location, key []byte) []Config {
 			if err != nil {
 				continue
 			}
-			count := 0
-			for _, file := range files {
-				ext := strings.ToLower(filepath.Ext(file.Name()))
-				if file.IsDir() || (ext != ".yaml" && ext != ".yml" && ext != ".json") {
-					continue
+			// Reserve slots for current configs before opening the first 32
+			// files. ReadDir already orders the remaining names.
+			remaining := 32
+			for _, current := range []bool{true, false} {
+				for _, file := range files {
+					if remaining == 0 {
+						break
+					}
+					name := file.Name()
+					if file.IsDir() || isCurrentPlainConfig(name) != current {
+						continue
+					}
+					ext := strings.ToLower(filepath.Ext(name))
+					if ext != ".yaml" && ext != ".yml" && ext != ".json" {
+						continue
+					}
+					add(name, "", name, "", current)
+					remaining--
 				}
-				if count >= 32 {
-					break
-				}
-				count++
-				add(file.Name(), "", file.Name(), "", file.Name() == "config.yaml" || file.Name() == "config.json" || file.Name() == "gui-config.json")
 			}
 		}
 	}
@@ -504,6 +573,13 @@ func Scan(locations []Location, key []byte) []Config {
 		return out[i].Current && !out[j].Current
 	})
 	return out
+}
+
+func isCurrentPlainConfig(name string) bool {
+	if runtime.GOOS == "windows" {
+		name = strings.ToLower(name)
+	}
+	return name == "config.yaml" || name == "config.json" || name == "gui-config.json"
 }
 
 // flutterInternal lists files Flutter plugins write into a FlClash-family data
@@ -753,10 +829,12 @@ func nodeData(root, providers string, data []byte) ([]byte, string, error) {
 		Proxies   []map[string]any `yaml:"proxies"`
 		Payload   []map[string]any `yaml:"payload"`
 		Providers map[string]struct {
-			Path string `yaml:"path"`
+			Path    string         `yaml:"path"`
+			Type    string         `yaml:"type"`
+			Options map[string]any `yaml:",inline"`
 		} `yaml:"proxy-providers"`
 	}
-	if yaml.Unmarshal(data, &input) != nil {
+	if managedproxy.UnmarshalClashConfig(data, &input) != nil {
 		return nil, "", errors.New("配置格式无效")
 	}
 	var nodeDNS []string
@@ -777,10 +855,26 @@ func nodeData(root, providers string, data []byte) ([]byte, string, error) {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	for i, name := range names {
+	// Preserve inline providers for the same name, filter and route checks
+	// as a pasted subscription. Never copy unrelated client settings.
+	inline := map[string]map[string]any{}
+	cacheCount := 0
+	for _, name := range names {
 		provider := input.Providers[name]
+		if strings.EqualFold(provider.Type, "inline") {
+			entry := map[string]any{"type": "inline"}
+			for key, value := range provider.Options {
+				switch strings.ToLower(strings.ReplaceAll(key, "_", "-")) {
+				case "payload", "override", "filter", "exclude-filter", "exclude-type":
+					entry[key] = value
+				}
+			}
+			inline[name] = entry
+			continue
+		}
+		cacheCount++
 		path, ok := providerPath(root, providers, provider.Path)
-		if i >= 32 || !ok {
+		if cacheCount > 32 || !ok {
 			missing++
 			continue
 		}
@@ -794,7 +888,7 @@ func nodeData(root, providers string, data []byte) ([]byte, string, error) {
 			Proxies []map[string]any `yaml:"proxies"`
 			Payload []map[string]any `yaml:"payload"`
 		}
-		if yaml.Unmarshal(cached, &nodes) != nil {
+		if managedproxy.UnmarshalClashConfig(cached, &nodes) != nil {
 			missing++
 			continue
 		}
@@ -807,7 +901,7 @@ func nodeData(root, providers string, data []byte) ([]byte, string, error) {
 		}
 		input.Proxies = append(input.Proxies, nodes.Proxies...)
 	}
-	if len(input.Proxies) == 0 {
+	if len(input.Proxies) == 0 && len(inline) == 0 {
 		var err error
 		input.Proxies, err = shadowsocksNodes(data)
 		if err != nil {
@@ -828,6 +922,9 @@ func nodeData(root, providers string, data []byte) ([]byte, string, error) {
 		}
 	}
 	output := map[string]any{"proxies": unique}
+	if len(inline) > 0 {
+		output["proxy-providers"] = inline
+	}
 	if len(nodeDNS) > 0 {
 		output["dns"] = map[string]any{"proxy-server-nameserver": nodeDNS}
 	}

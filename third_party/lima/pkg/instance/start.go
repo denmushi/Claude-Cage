@@ -45,6 +45,10 @@ const DefaultWatchHostAgentEventsTimeout = 10 * time.Minute
 // use a windows-specific default timeout duration.
 const WinDefaultWatchHostAgentEventsTimeout = 30 * time.Minute
 
+// ErrBootProgressTimeout is specific to idle expiry before the first running
+// event. Provisioning can also stall later, after the kernel has booted.
+var ErrBootProgressTimeout = errors.New("did not receive an event with the `running` status: no boot progress")
+
 type Prepared struct {
 	Driver              driver.Driver
 	GuestAgent          string
@@ -228,10 +232,13 @@ func StartWithPaths(ctx context.Context, inst *limatype.Instance, launchHostAgen
 	haPIDPath := filepath.Join(inst.Dir, filenames.HostAgentPID)
 	// ReadPIDFile removes the PID file when it was left behind by a process that is not
 	// running anymore, or by a previous boot of the host.
+	if err := store.CheckHostAgentLaunch(inst.Dir); err != nil {
+		return err
+	}
 	if haPID, err := store.ReadPIDFile(haPIDPath); err != nil {
 		return err
 	} else if haPID != 0 {
-		return fmt.Errorf("instance %#q seems running (hint: remove %#q if the instance is not actually running)", inst.Name, haPIDPath)
+		return fmt.Errorf("%w: instance %#q already has hostagent PID %d", store.ErrHostAgentStarting, inst.Name, haPID)
 	}
 	logrus.Infof("Starting the instance %#q with %s VM driver %#q", inst.Name, registry.CheckInternalOrExternal(inst.VMType), inst.VMType)
 
@@ -252,7 +259,8 @@ func StartWithPaths(ctx context.Context, inst *limatype.Instance, launchHostAgen
 	haStderrPath := filepath.Join(inst.Dir, filenames.HostAgentStderrLog)
 
 	begin := time.Now() // used for logrus propagation
-	var haCmd *exec.Cmd
+	var exited <-chan error
+	var childPID int
 	if isRegisteredToAutoStart, err := autostart.IsRegistered(ctx, inst); err != nil && !errors.Is(err, autostart.ErrNotSupported) {
 		return fmt.Errorf("failed to check autostart registration: %w", err)
 	} else if !isRegisteredToAutoStart || launchHostAgentForeground {
@@ -296,7 +304,11 @@ func StartWithPaths(ctx context.Context, inst *limatype.Instance, launchHostAgen
 		args = append(args, inst.Name)
 		// Not exec.CommandContext: the hostagent outlives this call, and os/exec
 		// would kill it whenever ctx ends, even after Start returned.
-		haCmd = exec.Command(limactl, args...)
+		haCmd := exec.Command(limactl, args...)
+		// The hostagent outlives the caller: run it in the instance
+		// directory, not in whatever directory the caller was started from,
+		// which it would otherwise keep in use (busy, undeletable on Windows).
+		haCmd.Dir = inst.Dir
 
 		haCmd.SysProcAttr = executil.BackgroundSysProcAttr
 
@@ -311,43 +323,53 @@ func StartWithPaths(ctx context.Context, inst *limatype.Instance, launchHostAgen
 			if err := execHostAgentForeground(limactl, haCmd); err != nil {
 				return err
 			}
-		} else if err := haCmd.Start(); err != nil {
-			return err
+		} else {
+			// Publish the child as soon as Start returns, so an interrupted
+			// caller can be retried before the child has written ha.pid.
+			if err := haCmd.Start(); err != nil {
+				return err
+			}
+			childPID = haCmd.Process.Pid
+			wait := make(chan error, 1)
+			exited = wait
+			go func() {
+				err := haCmd.Wait()
+				if err == nil {
+					err = errors.New("exited before the instance was ready")
+				}
+				wait <- fmt.Errorf("hostagent process exited (see %#q): %w", haStderrPath, err)
+			}()
+			if err := store.RecordHostAgentLaunch(inst.Dir, childPID); err != nil {
+				// It may already be starting the VM. Keep following the same
+				// child until it registers, exits or the caller cancels.
+				logrus.WithError(err).Warn("Could not record the launching hostagent PID")
+			}
 		}
 	} else if err = autostart.RequestStart(ctx, inst); err != nil {
 		return fmt.Errorf("failed to request start via autostart manager: %w", err)
 	}
 
-	if err := waitHostAgentStart(ctx, haPIDPath, haStderrPath); err != nil {
+	if err := waitHostAgentStart(ctx, haPIDPath, haStderrPath, childPID, exited); err != nil {
 		return err
 	}
+	if childPID != 0 {
+		store.RetireHostAgentLaunch(inst.Dir, childPID)
+	}
 
-	// Buffered: the goroutine that loses the race below must not block on its
-	// send for as long as the program lives (it would, once StartWithPaths
-	// has returned).
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	watchErrCh := make(chan error, 1)
 	go func() {
 		watchErrCh <- watchHostAgentEvents(ctx, inst, haStdoutPath, haStderrPath, begin, showProgress)
-		close(watchErrCh)
 	}()
-	waitErrCh := make(chan error, 1)
-	if haCmd != nil {
-		go func() {
-			waitErrCh <- haCmd.Wait()
-			close(waitErrCh)
-		}()
-	} else {
-		defer close(waitErrCh)
-	}
 
 	select {
-	case watchErr := <-watchErrCh:
-		// watchErr can be nil
-		return watchErr
-		// leave the hostagent process running
-	case waitErr := <-waitErrCh:
-		// waitErr should not be nil
-		return fmt.Errorf("host agent process has exited: %w", waitErr)
+	case err := <-watchErrCh:
+		return err
+	case err := <-exited:
+		cancel()
+		<-watchErrCh
+		return err
 	}
 }
 
@@ -355,16 +377,31 @@ func Start(ctx context.Context, inst *limatype.Instance, launchHostAgentForegrou
 	return StartWithPaths(ctx, inst, launchHostAgentForeground, showProgress, "", "")
 }
 
-func waitHostAgentStart(_ context.Context, haPIDPath, haStderrPath string) error {
-	begin := time.Now()
-	deadlineDuration := 5 * time.Second
-	deadline := begin.Add(deadlineDuration)
+func waitHostAgentStart(ctx context.Context, haPIDPath, haStderrPath string, childPID int, exited <-chan error) error {
+	const grace = time.Minute
+	timeout := time.NewTimer(grace)
+	defer timeout.Stop()
+	poll := time.NewTicker(100 * time.Millisecond)
+	defer poll.Stop()
 	for {
-		if _, err := os.Stat(haPIDPath); !errors.Is(err, os.ErrNotExist) {
+		pid, err := store.ReadPIDFile(haPIDPath)
+		if err != nil {
+			return fmt.Errorf("%w: cannot inspect PID file: %w", store.ErrHostAgentStarting, err)
+		}
+		if pid != 0 {
+			if childPID != 0 && pid != childPID {
+				return fmt.Errorf("%w: PID file %#q belongs to hostagent %d, expected %d", store.ErrHostAgentStarting, haPIDPath, pid, childPID)
+			}
 			return nil
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("hostagent (%#q) did not start up in %v (hint: see %#q)", haPIDPath, deadlineDuration, haStderrPath)
+		select {
+		case err := <-exited:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timeout.C:
+			return fmt.Errorf("%w: no PID file %#q after %s (see %#q)", store.ErrHostAgentStarting, haPIDPath, grace, haStderrPath)
+		case <-poll.C:
 		}
 	}
 }
@@ -466,7 +503,7 @@ func watchHostAgentEvents(ctx context.Context, inst *limatype.Instance, haStdout
 
 	if !receivedRunningEvent {
 		if idleExpired() {
-			return fmt.Errorf("did not receive an event with the `running` status: no boot progress for %v", watchHostAgentIdleTimeout(ctx))
+			return fmt.Errorf("%w for %v", ErrBootProgressTimeout, watchHostAgentIdleTimeout(ctx))
 		}
 		return errors.New("did not receive an event with the `running` status")
 	}

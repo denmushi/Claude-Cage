@@ -21,7 +21,7 @@
     try {
       const response = await fetch("/egress", {credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(14000)});
       const data = await response.json();
-      result.network = {status: response.status, ip: data.ip, error: data.error, reason: data.reason};
+      result.network = {status: response.status, ip: data.ip, error: data.error, reason: data.reason, retryable: data.retryable};
     } catch { result.network = {status: 0}; }
   }
   report.searchParams.set("result", JSON.stringify(result));

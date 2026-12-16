@@ -21,6 +21,47 @@ func (f locationTransport) RoundTrip(r *http.Request) (*http.Response, error) { 
 
 const validLocationJSON = `{"ip":"8.8.8.8","country":"US","country_name":"United States","country_code":"US","timezone":"America/Los_Angeles"}`
 
+func TestLocationNetworkDetails(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		want         *NetworkDetails
+	}{
+		{
+			name:   "nested connection",
+			fields: `"connection":{"asn":15169,"org":"Example Network","isp":"Example ISP"}`,
+			want:   &NetworkDetails{ASN: 15169, Organization: "Example Network", ISP: "Example ISP", Source: "ipwho.is"},
+		},
+		{
+			name:   "root fields",
+			fields: `"asn":"AS15169","organization":"Example Network","connection":false`,
+			want:   &NetworkDetails{ASN: 15169, Organization: "Example Network", Source: "ipwho.is"},
+		},
+		{
+			name:   "malformed metadata leaves location usable",
+			fields: `"asn":4294967296,"organization":["invalid"],"isp":"invalid\u0000name"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: locationTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Host != "ipwho.is" || !strings.Contains(r.URL.Query().Get("fields"), "connection.asn") {
+					t.Fatalf("unexpected provider request: %s", r.URL.Host)
+				}
+				body := `{"success":true,` + tc.fields + "," + validLocationJSON[1:]
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			loc, err := Lookup(t.Context(), client, net.ParseIP("8.8.8.8"))
+			if err != nil || calls != 1 || loc.CountryCode != "US" {
+				t.Fatalf("location check failed: %#v, calls=%d, err=%v", loc, calls, err)
+			}
+			if (loc.Network == nil) != (tc.want == nil) || (loc.Network != nil && *loc.Network != *tc.want) {
+				t.Fatalf("network details = %#v, want %#v", loc.Network, tc.want)
+			}
+		})
+	}
+}
+
 func TestLocationTimeouts(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -120,7 +161,7 @@ func TestLocationRequestsDoNotSendProjectIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"ipwho.is/8.8.8.8?fields=success,ip,country,country_code,region,region_code,city,timezone.id",
+		"ipwho.is/8.8.8.8?fields=success,ip,country,country_code,region,region_code,city,timezone.id,connection.asn,connection.org,connection.isp",
 		"api.ip.sb/geoip/8.8.8.8",
 		"ipwhois.app/json/8.8.8.8",
 		"get.geojs.io/v1/ip/geo/8.8.8.8.json",
@@ -242,7 +283,22 @@ func TestLocationDistinguishesTLSHandshakeEOF(t *testing.T) {
 	}
 	defer transport.CloseIdleConnections()
 	_, err = Lookup(context.Background(), &http.Client{Transport: transport, Timeout: 2 * time.Second}, net.ParseIP("8.8.8.8"))
-	if err == nil || !strings.Contains(err.Error(), "TLS 握手失败（EOF）") {
+	var lookup *LocationLookupError
+	if !errors.As(err, &lookup) || lookup.Code != LocationTLSFailed || !strings.Contains(err.Error(), "TLS 握手失败（EOF）") {
 		t.Fatalf("expected TLS handshake EOF classification, got %v", err)
+	}
+}
+
+func TestMixedLocationFailuresDoNotBlameOnlyRateLimit(t *testing.T) {
+	client := &http.Client{Transport: locationTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "ipwho.is" {
+			return nil, errors.New("private transport detail")
+		}
+		return &http.Response{StatusCode: 429, Body: http.NoBody}, nil
+	})}
+	_, err := Lookup(t.Context(), client, net.ParseIP("8.8.4.4"))
+	var failure *LocationLookupError
+	if !errors.As(err, &failure) || failure.Code != LocationUnavailable || !strings.Contains(err.Error(), "HTTP 429") || strings.Contains(err.Error(), "private transport detail") {
+		t.Fatalf("unexpected mixed diagnosis: %v", err)
 	}
 }

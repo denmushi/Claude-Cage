@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/sylvinus/agent-vm/internal/appupdate/catalog"
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate/catalog"
 )
 
 func AndroidReleasesURL() string { return catalog.ReleasesURL }

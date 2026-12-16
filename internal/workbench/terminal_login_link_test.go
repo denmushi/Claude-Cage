@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestTerminalLoginLinkUsesGuestPrivateBrowser(t *testing.T) {
+func TestTerminalLoginLinkUsesRegularGuestBrowser(t *testing.T) {
 	const address = "https://claude.com/cai/oauth/authorize?state=fixture&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"
 	s := testServer(t)
 	s.ready = true
@@ -41,7 +41,7 @@ func TestTerminalLoginLinkUsesGuestPrivateBrowser(t *testing.T) {
 	s.browserControl = localBrowserClient(t, s.lifetimeContext(), guest)
 	defer s.browserControl.close()
 	w := request(s, "POST", "/api/terminals/"+terminal.id+"/login-link", s.origin, `{"url":"`+address+`"}`, true)
-	if w.Code != 200 || w.Body.String() != "{\"id\":\"tab\",\"incognito\":true}\n" {
+	if w.Code != 200 || w.Body.String() != "{\"id\":\"tab\",\"incognito\":false}\n" {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 	close(terminal.done)

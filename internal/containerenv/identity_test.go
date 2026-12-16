@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
-	"github.com/sylvinus/agent-vm/internal/cage"
 )
 
 func TestGuestIdentityCreationAndLoopbackValidation(t *testing.T) {

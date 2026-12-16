@@ -12,8 +12,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/sylvinus/agent-vm/internal/version"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 //go:embed help.txt
@@ -57,7 +57,10 @@ func needsState(args []string) bool {
 }
 
 // Main runs agent-vm with args (os.Args[1:]) and returns its exit status.
-func Main(args []string, io IO) int {
+func Main(args []string, io IO) int { return MainInVMDir(args, io, "") }
+
+// MainInVMDir lets Cage select its persistent VM without changing the host working directory.
+func MainInVMDir(args []string, io IO, dir string) int {
 	ctx := context.Background()
 	if !needsState(args) {
 		return (&app{io: io}).main(ctx, args)
@@ -67,6 +70,7 @@ func Main(args []string, io IO) int {
 		fmt.Fprintf(io.Stderr, "Error: %v\n", err)
 		return 1
 	}
+	e.vmDir = dir
 	return e.main(ctx, args)
 }
 

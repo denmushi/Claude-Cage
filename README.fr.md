@@ -72,7 +72,7 @@ Claude Cage réunit terminal, navigateur, éditeur, Claude Desktop officiel et m
 Envoyez cette demande à votre agent IA (codex, dsh, workbuddy — probablement pas Claude Code 😁) :
 
 ```markdown
-Récupère le code source le plus récent de https://github.com/Lee-xeo/Claude-Cage, compile-le, crée le paquet et installe-le. Importe dans Cage le nœud exporté dans [chemin du fichier]. Pour une chaîne de proxys, configure le relais puis le nœud de sortie. Vérifie que l’adresse IP publique de sortie correspond à [IP attendue]. Surveille toute l’opération, corrige directement les problèmes et, si nécessaire, ouvre une issue sur le projet pour améliorer la compatibilité.
+Installe et configure Cage en suivant https://claude-cage.com/agent.md. Cherche d’abord un Cage CLI déjà installé à l’emplacement par défaut de cette plateforme, exécute `agent capabilities` et vérifie protocol et operations dans le JSON renvoyé. S’il n’y a pas de CLI utilisable, installe ou mets à jour Cage avec un paquet officiel de Release (en vérifiant SHA256SUMS), puis vérifie à nouveau. Demande-moi mon accord avant de compiler depuis le code source. Importe dans Cage le nœud exporté dans [chemin du fichier]. Pour une chaîne de proxys, configure le relais puis le nœud de sortie. Vérifie que l’adresse IP publique de sortie correspond à [IP attendue]. Conserve les comptes, projets et données de machine virtuelle existants. Demande-moi avant toute étape nécessitant une autorisation système ou avant d’ouvrir une issue sur le projet ; en cas de problème, indique-moi la cause et la solution proposée.
 ```
 
 L’adresse d’écoute locale de Clash/Mihomo ou de sing-box, par exemple `127.0.0.1:7890`, ne peut pas servir de proxy en amont. [Migrer une chaîne de proxys](docs/guide/network.md#把原客户端的代理链迁到-cage)
@@ -81,7 +81,7 @@ Tout ce dont vous avez besoin est un point de terminaison proxy réseau fiable. 
 
 ## Téléchargement et installation
 
-Cage prend en charge macOS, Windows et Linux : Apple Silicon et Intel Mac avec macOS 14+, Windows 10 22H2 / 11 x64 et Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Windows ARM64 et Linux ARM64 ne sont pas encore pris en charge. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
+Cage prend en charge macOS, Windows et Linux : Apple Silicon et Intel Mac avec macOS 14+, Windows 10 22H2 / 11 x64 et Debian 12 / Ubuntu 22.04 / 24.04 x86_64. Sous Ubuntu 24.04 ARM64, le paquet de bureau peut être compilé à partir des sources en suivant le guide Linux. Windows ARM64 n’est pas encore pris en charge. [macOS](docs/getting-started.md) · [Windows](docs/windows.md) · [Linux](docs/linux.md).
 
 1. Télécharger l’application: [macOS / Windows / Linux](https://claude-cage.com/fr/#download).
 2. macOS: Ouvrez le package d'installation et faites glisser **Cage** dans **Applications**; puis lancez-le depuis Applications. Windows: [Guide d’installation](docs/windows.md#安装并开始工作) · Linux: [Guide d’installation](docs/linux.md#安装并开始工作).
@@ -133,9 +133,9 @@ Pour l'index complet, voir [Index des documents](docs/README.md).
 
 Le projet évolue rapidement. Rejoignez le groupe communautaire pour partager vos commentaires ; les responsables de la communauté sont les bienvenus.
 
-| QQ group · 782087179 | WeChat |
+| QQ group · 273237690 | WeChat |
 | :---: | :---: |
-| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 782087179" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
+| <a href="assets/community-qq.png"><img src="assets/community-qq.png" alt="QQ group · 273237690" width="240" /></a> | <a href="www/src/assets/community-wechat.png"><img src="www/src/assets/community-wechat.png" alt="WeChat" width="240" /></a> |
 
 [Telegram](https://t.me/claude_cage)
 

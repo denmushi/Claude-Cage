@@ -4,19 +4,28 @@
     "runtimeVersion": "10.0.15"
   },
   "mihomo": {
-    "version": "v1.19.33",
-    "file": "mihomo-windows-amd64-compatible-v1.19.33.zip",
-    "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-windows-amd64-compatible-v1.19.33.zip",
+    "version": "v1.19.35",
+    "file": "mihomo-windows-amd64-compatible-v1.19.35.zip",
+    "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip",
     "algorithm": "SHA256",
-    "hash": "7aaf636a4f2172dcd8ec34ac4f52797b059195e5afd6409508c963e545f8864d",
-    "source": "https://github.com/MetaCubeX/mihomo/archive/refs/tags/v1.19.33.tar.gz"
+    "hash": "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a",
+    "source": "https://github.com/MetaCubeX/mihomo/archive/refs/tags/v1.19.35.tar.gz"
   },
   "mihomoSource": {
-    "version": "v1.19.33",
-    "file": "mihomo-v1.19.33-source.tar.gz",
-    "url": "https://github.com/MetaCubeX/mihomo/archive/refs/tags/v1.19.33.tar.gz",
+    "version": "v1.19.35",
+    "file": "mihomo-v1.19.35-source.tar.gz",
+    "url": "https://github.com/MetaCubeX/mihomo/archive/refs/tags/v1.19.35.tar.gz",
     "algorithm": "SHA256",
-    "hash": "e7c596b37ff27ec487d19b1920f73e0c97a78067ea35766530ee9659ade72711"
+    "hash": "e12ba99db5c0d551c32d1701e86e06827942c2e87e675570cdcffacc08fa5647"
+  },
+  "conpty": {
+    "version": "1.25.261109001",
+    "file": "Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg",
+    "url": "https://www.nuget.org/api/v2/package/Microsoft.Windows.Console.ConPTY/1.25.261109001",
+    "algorithm": "SHA256",
+    "hash": "3d77f535df848e44225c2a8912ac844fecb23f3057732b639f3034b587496f09",
+    "source": "https://github.com/microsoft/terminal",
+    "license": "MIT"
   },
   "openssh": {
     "version": "10.4.0.0p1-Preview",
@@ -40,10 +49,10 @@
     "url": "https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe",
     "algorithm": "SHA512",
     "hash": "5bcf9eed634e8575a37b74f445af41a2fe4106da512d0c30c368301d4c105037fdfab40a5287367a28a957624cddebbc8c07e16c88ab6634f554cdf3d16bf543",
-    "source": "https://repo.or.cz/qemu/ar7.git/commit/e470268ff446ec56728215a987ed166d5ed8fb64"
+    "source": "https://github.com/qemu/qemu/commit/e470268ff446ec56728215a987ed166d5ed8fb64"
   },
   "qemuSource": {
-    "repository": "https://repo.or.cz/qemu/ar7.git",
+    "repository": "https://github.com/qemu/qemu.git",
     "archiveUrl": "https://github.com/Lee-xeo/Claude-Cage/releases/download/v0.1.8/qemu-e470268ff446ec56728215a987ed166d5ed8fb64-source.tar.gz",
     "commit": "e470268ff446ec56728215a987ed166d5ed8fb64",
     "prefix": "qemu-e470268ff446ec56728215a987ed166d5ed8fb64/",

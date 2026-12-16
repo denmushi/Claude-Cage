@@ -6,20 +6,40 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/usererror"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
+
+// Before the first launch and on older images the service can be absent
+// (#1476, #1577). Only an explicit not-found is safe to skip. A failed
+// query or stop must block the install or archive and preserve its status.
+const stopDefaultDesktop = `desktop_load=$(systemctl show --property=LoadState --value desktop-session.service) || exit $?
+if [ "$desktop_load" != not-found ]; then
+  sudo systemctl stop desktop-session.service
+fi`
+
+type claudeDesktopTestHooks struct {
+	inspect      func(context.Context) (map[string]desktopObservation, error)
+	stopDefault  func(context.Context) error
+	startDefault func() error
+	maintenance  func(context.Context, string) error
+}
 
 type claudeDesktopState struct {
 	Installed         bool    `json:"installed"`
 	Version           string  `json:"version"`
 	Running           bool    `json:"running"`
+	AnyRunning        bool    `json:"any_running,omitempty"`
 	Failed            bool    `json:"failed"`
 	Managed           bool    `json:"managed"`
 	NativeUserSession bool    `json:"native_user_session,omitempty"`
@@ -28,15 +48,21 @@ type claudeDesktopState struct {
 }
 
 const claudeDesktopSnapshot = `python3 - <<'CAGE_DESKTOP_STATE'
-import json, subprocess
+import json, re, subprocess
 from pathlib import Path
 def run(*args):
     return subprocess.run(args, capture_output=True, text=True).stdout.strip()
 package=run('dpkg-query','-W','-f=${Status}\n${Version}','claude-desktop').splitlines()
 installed=bool(package and package[0]=='install ok installed')
-state=run('systemctl','is-active','cage-claude-desktop.service')
-result=run('systemctl','show','--property=Result','--value','cage-claude-desktop.service') if state=='failed' else ''
-print(json.dumps({'installed':installed,'version':package[1] if installed else '', 'running':state=='active','failed':state=='failed','managed':Path('/run/cage-desktop/keyring-ready').exists(),'failure_reason':'oom-kill' if result=='oom-kill' else ''}))
+state=run('systemctl','is-active','desktop-session.service')
+result=run('systemctl','show','--property=Result','--value','desktop-session.service') if state=='failed' else ''
+any_running=state=='active'
+if not any_running and Path('/run').is_dir():
+    for folder in Path('/run').glob('desktop-*'):
+        if re.fullmatch(r'desktop-[0-9a-f]{24}', folder.name) and not (folder/'browser-only').is_file() and run('systemctl','is-active',folder.name+'.service')=='active':
+            any_running=True
+            break
+print(json.dumps({'installed':installed,'version':package[1] if installed else '', 'running':state=='active','any_running':any_running,'failed':state=='failed','managed':Path('/run/desktop-session/keyring-ready').exists(),'failure_reason':'oom-kill' if result=='oom-kill' else ''}))
 CAGE_DESKTOP_STATE`
 
 func (s *Server) claudeDesktopStatus(w http.ResponseWriter, r *http.Request) {
@@ -82,7 +108,7 @@ func (s *Server) claudeDesktopAction(w http.ResponseWriter, r *http.Request) {
 		s.desktopStatus.invalidate()
 		defer s.desktopStatus.invalidate()
 		switch action {
-		case "install", "update":
+		case "install":
 			s.mu.Lock()
 			allowed := s.toolsNetworkAllowedLocked()
 			s.mu.Unlock()
@@ -96,17 +122,214 @@ func (s *Server) claudeDesktopAction(w http.ResponseWriter, r *http.Request) {
 			tls12Compat := s.preferences.InstallTLS12Compat
 			s.mu.Unlock()
 			script := cage.InstallTLS12Prelude(tls12Compat) + cage.ClaudeDesktopInstallScript()
-			if action == "update" {
-				script = "set -e\nsudo systemctl stop cage-claude-desktop.service\n" + script
-			}
 			return RunMaintenanceScript(s.operationContext(), s.configPath, script, s.jobs.execution(), s.jobs.execution())
+		case "update":
+			return s.updateClaudeDesktop()
 		case "start":
 			return s.startClaudeDesktop()
 		default:
 			s.setMessage("正在关闭 Claude Desktop…")
-			return s.runDesktopScript("sudo systemctl stop cage-claude-desktop.service", 30*time.Second)
+			return s.runDesktopScript(stopDefaultDesktop, 30*time.Second)
 		}
 	})
+}
+
+func (s *Server) updateClaudeDesktop() error {
+	ctx := s.operationContext()
+	s.mu.Lock()
+	allowed := s.toolsNetworkAllowedLocked()
+	tls12Compat := s.preferences.InstallTLS12Compat
+	s.mu.Unlock()
+	if !allowed {
+		return errors.New("工作台正在退出，请稍后重试安装")
+	}
+	stopMonitor := s.keepNetworkAliveDuringInstall(ctx)
+	defer stopMonitor()
+
+	observed := map[string]desktopObservation{}
+	if s.accountDesktopsSupported() {
+		inspectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		var err error
+		if s.claudeDesktopHooks != nil && s.claudeDesktopHooks.inspect != nil {
+			observed, err = s.claudeDesktopHooks.inspect(inspectCtx)
+		} else {
+			observed, err = s.inspectDesktops(inspectCtx)
+		}
+		cancel()
+		if err != nil {
+			return executionFailure("读取 Claude Desktop 状态", err, s.jobs.snapshot().Log)
+		}
+	} else {
+		checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		out, err := s.guestQuick(checkCtx, "if systemctl is-active --quiet desktop-session.service; then echo running; else echo stopped; fi")
+		cancel()
+		if err != nil {
+			return err
+		}
+		observed["default"] = desktopObservation{Running: strings.TrimSpace(string(out)) == "running"}
+	}
+
+	// The guest can remain stopped after a package error or controller restart.
+	// Record the active instances and their native login before stopping any.
+	recoveryPath := filepath.Join(s.instanceDir(), "claude-desktop-update.json")
+	pending := map[string]*claudeGuestSnapshot{}
+	if data, err := os.ReadFile(recoveryPath); err == nil {
+		if err := json.Unmarshal(data, &pending); err != nil || pending == nil {
+			// Recovery state is auxiliary: a truncated record from an
+			// interrupted update must not block every later update.
+			_ = diagnostics.New(s.profile).Record("warn", "claude-desktop-update",
+				"窗口恢复记录无效，将按当前检测到的实例恢复窗口")
+			pending = map[string]*claudeGuestSnapshot{}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	var active []string
+	for id, window := range observed {
+		if !window.Running || window.BrowserOnly {
+			continue
+		}
+		active = append(active, id)
+		var captured *claudeGuestSnapshot
+		if login := window.Identity; login != nil {
+			captured = &claudeGuestSnapshot{LoggedIn: login.LoggedIn, Email: login.Email, Organization: login.Organization}
+		}
+		pending[id] = captured
+	}
+	// Only a currently observed guest directory can adopt a legacy binding.
+	// A previous update's record must not recreate a subsequently deleted one.
+	if len(active) > 0 && s.accountDesktopsSupported() {
+		s.claudeAccounts.mu.Lock()
+		list, err := s.loadClaudeAccounts()
+		if err == nil && list.migrateDesktopInstances(observed) {
+			err = s.saveClaudeAccounts(list)
+		}
+		s.claudeAccounts.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	if len(pending) > 0 {
+		if err := writePrivate(recoveryPath, pending); err != nil {
+			return err
+		}
+	}
+	defer func() { s.desktopStatus.invalidate(); s.desktopCatalogRevision.Add(1) }()
+	slices.Sort(active)
+	// Close the default last, and restore it first.
+	if i := slices.Index(active, "default"); i >= 0 {
+		active = append(slices.Delete(active, i, i+1), "default")
+	}
+	var stopped []string
+	if len(active) > 0 {
+		s.setMessage("正在关闭 Claude Desktop…")
+	}
+	for _, id := range active {
+		var err error
+		if id == "default" {
+			if s.claudeDesktopHooks != nil && s.claudeDesktopHooks.stopDefault != nil {
+				err = s.claudeDesktopHooks.stopDefault(ctx)
+			} else {
+				err = s.runDesktopScript(stopDefaultDesktop, 30*time.Second)
+			}
+		} else {
+			err = s.stopDesktopInstance(ctx, id)
+		}
+		if err != nil {
+			// Maintenance has not started. Reopen only the windows we closed.
+			return errors.Join(err, s.restoreUpdatedDesktops(ctx, recoveryPath, pending, stopped, observed))
+		}
+		stopped = append(stopped, id)
+		window := observed[id]
+		window.Running = false
+		observed[id] = window
+	}
+	s.setMessage("正在把 Claude Desktop 更新到官方最新版本，可在操作详情查看进度…")
+	script := "set -e\n" + stopDefaultDesktop + "\n" + cage.InstallTLS12Prelude(tls12Compat) + cage.ClaudeDesktopInstallScript()
+	var err error
+	if s.claudeDesktopHooks != nil && s.claudeDesktopHooks.maintenance != nil {
+		err = s.claudeDesktopHooks.maintenance(ctx, script)
+	} else {
+		err = RunMaintenanceScript(ctx, s.configPath, script, s.jobs.execution(), s.jobs.execution())
+	}
+	if err != nil {
+		return err
+	}
+	ids := slices.Sorted(maps.Keys(pending))
+	if err := s.restoreUpdatedDesktops(ctx, recoveryPath, pending, ids, observed); err != nil {
+		return fmt.Errorf("Claude Desktop 已更新，但重新打开失败：%w", err)
+	}
+	return nil
+}
+
+// Apply the native identities after closing their old execution scopes, then
+// start the current owners. Several old IDs can refer to the same destination.
+func (s *Server) restoreUpdatedDesktops(ctx context.Context, path string, pending map[string]*claudeGuestSnapshot, ids []string, observed map[string]desktopObservation) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.claudeAccounts.mu.Lock()
+	list, err := s.loadClaudeAccounts()
+	if err == nil {
+		changed := false
+		for _, id := range ids {
+			if identity := pending[id]; identity != nil && list.DesktopRedirects[id] == "" {
+				// bindDesktop may request a restart to apply a changed native
+				// identity. Every closed desktop is restarted below, so the
+				// signal is intentionally not acted on separately here.
+				bound, _, _ := list.bindDesktop(id, *identity)
+				changed = changed || bound
+			}
+		}
+		if changed {
+			err = s.saveClaudeAccounts(list)
+		}
+	}
+	s.claudeAccounts.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.setMessage("正在打开 Claude Desktop…")
+	if i := slices.Index(ids, "default"); i > 0 {
+		ids = append([]string{"default"}, slices.Delete(ids, i, i+1)...)
+	}
+	var failures []error
+	for _, id := range ids {
+		dest := id
+		if redirect := list.DesktopRedirects[id]; redirect != "" {
+			dest = redirect
+		}
+		if list.hasDesktop(dest) && !observed[dest].Running {
+			if dest == "default" {
+				if s.claudeDesktopHooks != nil && s.claudeDesktopHooks.startDefault != nil {
+					err = s.claudeDesktopHooks.startDefault()
+				} else {
+					err = s.startClaudeDesktop()
+				}
+			} else {
+				var owner claudeAccount
+				if a := list.desktopOwner(dest); a != nil {
+					owner = *a
+				}
+				err = s.changeAccountDesktop(ctx, dest, owner, "start")
+			}
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			observed[dest] = desktopObservation{Running: true}
+		}
+		delete(pending, id)
+	}
+	if len(pending) > 0 {
+		err = writePrivate(path, pending)
+	} else {
+		err = os.Remove(path)
+	}
+	return errors.Join(append(failures, err)...)
 }
 
 func (s *Server) startClaudeDesktop() error {
@@ -132,9 +355,9 @@ func (s *Server) startClaudeDesktop() error {
 		return err
 	}
 	s.syncHostToolsConfigNow(s.operationContext())
-	ctx, cancel := context.WithTimeout(s.operationContext(), 55*time.Second)
+	ctx, cancel := context.WithTimeout(s.operationContext(), cage.ClaudeDesktopOpenTimeout)
 	defer cancel()
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", "/usr/local/bin/cage-claude-start")
+	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", "/usr/local/libexec/claude-desktop-start")
 	cmd.Stdin = bytes.NewReader(key)
 	cmd.Stdout, cmd.Stderr = s.jobs.execution(), s.jobs.execution()
 	if err = cmd.Run(); err != nil {
@@ -149,7 +372,7 @@ func (s *Server) runDesktopScript(script string, timeout time.Duration) error {
 	defer cancel()
 	// A guest cgroup owns apt and all descendants, including across SSH loss.
 	// The application's persistent service is separate from this operation.
-	command := fmt.Sprintf("sudo systemd-run --quiet --pipe --wait --collect --unit=cage-desktop-operation --property=User=cage --property=RuntimeMaxSec=%d --property=KillMode=control-group --setenv=HOME=/home/cage --working-directory=/home/cage /bin/bash -se", int(timeout.Seconds()))
+	command := fmt.Sprintf("sudo systemd-run --quiet --pipe --wait --collect --unit=desktop-operation --property=User=cage --property=RuntimeMaxSec=%d --property=KillMode=control-group --setenv=HOME=/home/cage --working-directory=/home/cage /bin/bash -se", int(timeout.Seconds()))
 	var renderErr error
 	command, renderErr = s.linuxTemplate(command)
 	if renderErr != nil {
@@ -166,7 +389,7 @@ func (s *Server) runDesktopScript(script string, timeout time.Duration) error {
 		if ctx.Err() != nil {
 			cleanup, finish := context.WithTimeout(context.Background(), 5*time.Second)
 			defer finish()
-			_, _ = s.guest(cleanup, "sudo systemctl stop cage-desktop-operation.service")
+			_, _ = s.guest(cleanup, "sudo systemctl stop desktop-operation.service")
 			return ctx.Err()
 		}
 		return executionFailure("准备或关闭 Claude Desktop", err, s.jobs.snapshot().Log)
@@ -178,13 +401,13 @@ func (s *Server) claudeDesktopCredentials(w http.ResponseWriter, r *http.Request
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	b, err := s.guestQuick(ctx, `set -eu
-systemctl is-active --quiet cage-claude-desktop.service
-password=$(cat "$HOME/.config/claude-cage/desktop-password")
+systemctl is-active --quiet desktop-session.service
+password=$(cat "$HOME/.config/workbench/desktop-password" 2>/dev/null || cat "$HOME/.config/claude-cage/desktop-password")
 printf '%s\n' "$password"
-if test -f /run/cage-desktop/base-display-scale; then cat /run/cage-desktop/base-display-scale
-elif test -f /run/cage-desktop/display-scale; then cat /run/cage-desktop/display-scale
+if test -f /run/desktop-session/base-display-scale; then cat /run/desktop-session/base-display-scale
+elif test -f /run/desktop-session/display-scale; then cat /run/desktop-session/display-scale
 else echo; fi
-if test -f /run/cage-desktop/xsettings.pid; then echo dynamic; fi`)
+if test -f /run/desktop-session/xsettings.pid; then echo dynamic; fi`)
 	password, scale, _ := strings.Cut(strings.TrimSpace(string(b)), "\n")
 	if err != nil || len(password) != 8 {
 		http.Error(w, "Claude Desktop 尚未启动", 409)
@@ -258,11 +481,11 @@ func (s *Server) claudeDesktopResize(w http.ResponseWriter, r *http.Request) {
 // Fixed commands and validated numbers only; no host shell executes input.
 // scale is empty for a viewer that leaves the display's density alone.
 func desktopResizeScript(wid, hei int, scale string) string {
-	const run = "/run/cage-desktop"
+	const run = "/run/desktop-session"
 	return displayResizeScript(run, "export DISPLAY=:78 XAUTHORITY="+run+"/Xauthority\n",
 		fmt.Sprintf(`printf '%%s %%s %%s\n' %d %d "$scale" > `+run+`/desktop-size
 # A phone holds the display. Its release applies this size and density.
-if test -f /run/cage-phone-desktop/layout.json; then exit 0; fi
+if test -f /run/phone-desktop/layout.json; then exit 0; fi
 `, wid, hei), "", wid, hei, scale)
 }
 
@@ -272,18 +495,18 @@ if test -f /run/cage-phone-desktop/layout.json; then exit 0; fi
 // prefix that runs the mode commands (read from stdin) where the display is
 // reachable.
 func displayResizeScript(run, prelude, hold, enter string, wid, hei int, scale string) string {
-	modes := fmt.Sprintf(`name=cage-%dx%d
+	modes := fmt.Sprintf(`name=mode-%dx%d
 if ! xrandr --query | grep -q " $name "; then
   xrandr --newmode "$name" %.3f %d %d %d %d %d %d %d %d +HSync -VSync
   xrandr --addmode VNC-0 "$name"
 fi
 xrandr --output VNC-0 --mode "$name"
-for old in $(xrandr --query | awk '/^ +cage-/ {print $1}'); do
+for old in $(xrandr --query | awk '/^ +(mode|cage)-/ {print $1}'); do
   if [ "$old" != "$name" ]; then xrandr --delmode VNC-0 "$old"; xrandr --rmmode "$old"; fi
 done
 `, wid, hei, float64((wid+32)*(hei+8)*60)/1000000, wid, wid+8, wid+16, wid+32, hei, hei+1, hei+2, hei+8)
 	if enter != "" {
-		modes = enter + " <<'CAGE_DISPLAY_MODES'\n" + modes + "CAGE_DISPLAY_MODES\n"
+		modes = enter + " <<'DISPLAY_MODES'\n" + modes + "DISPLAY_MODES\n"
 	}
 	return "set -eu\n" + prelude + "exec 9>" + run + "/resize.lock\nflock 9\nrequested=" + scale + `
 manager=
@@ -301,7 +524,7 @@ fi
 ` + hold + `if test -n "$manager" && test "$(cat ` + run + `/display-scale 2>/dev/null)" != "$scale"; then
   dpi=$(awk -v scale="$scale" 'BEGIN {printf "%.0f", scale * 96 * 1024}')
   # A session started by an earlier version has no list of its other settings.
-  { printf 'Xft/DPI %s\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI %s\n' "$dpi" "$dpi"
+  { printf 'Xft/DPI %s\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI %s\nXft/Antialias 1\nXft/Hinting 1\nXft/HintStyle "hintslight"\nXft/RGBA "none"\n' "$dpi" "$dpi"
     cat ` + run + `/xsettings.fixed 2>/dev/null || printf 'Gtk/DecorationLayout ":"\n'; } > ` + run + `/xsettings.conf.new
   mv ` + run + `/xsettings.conf.new ` + run + `/xsettings.conf
   kill -HUP "$manager"
@@ -321,7 +544,7 @@ func (s *Server) claudeDesktopVNC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	s.streamDesktopSocket(w, r, "/run/cage-desktop/vnc.sock")
+	s.streamDesktopSocket(w, r, "/run/desktop-session/vnc.sock")
 }
 
 func (s *Server) streamDesktopSocket(w http.ResponseWriter, r *http.Request, socket string) {
@@ -329,28 +552,20 @@ func (s *Server) streamDesktopSocket(w http.ResponseWriter, r *http.Request, soc
 }
 
 func (s *Server) streamDesktopCommand(w http.ResponseWriter, r *http.Request, command string) {
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	// No extra localhost port or public VNC listener on the host. SSH is bound
-	// to this profile's single guest and carries the authenticated RFB session.
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
-	reader, err := cmd.StdoutPipe()
-	if err != nil {
-		http.Error(w, "无法连接应用画面", 502)
+	s.streamVNCOverSSH(w, r, "-T", s.sshTarget(), "--", command)
+}
+
+// claudeDesktopInput owns one private stdin/stdout relay for the default
+// desktop, as account Desktop instances already do. The command and HOME
+// belong to the selected environment; neither is supplied by the WebSocket.
+func (s *Server) claudeDesktopInput(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Origin") != s.origin {
+		http.Error(w, "请求来源无效", http.StatusForbidden)
 		return
 	}
-	writer, err := cmd.StdinPipe()
-	if err != nil {
-		_ = reader.Close()
-		http.Error(w, "无法连接应用画面", 502)
+	if !s.vmRunning() {
+		http.Error(w, "环境尚未启动", http.StatusConflict)
 		return
 	}
-	if err = cmd.Start(); err != nil {
-		_ = reader.Close()
-		_ = writer.Close()
-		http.Error(w, "无法连接应用画面", 502)
-		return
-	}
-	defer func() { cancel(); writer.Close(); reader.Close(); _ = cmd.Wait() }()
-	s.streamVNC(w, r, reader, writer, func() { cancel(); _ = writer.Close(); _ = reader.Close() })
+	s.streamDesktopCommand(w, r, "exec /usr/local/libexec/native-input --relay")
 }

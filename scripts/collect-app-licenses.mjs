@@ -4,14 +4,18 @@ import { execFileSync } from "node:child_process";
 import { resolve, join } from "node:path";
 
 // Collect the licenses of the packages actually shipped in the workbench.
-const target = process.argv[2];
-if (!target) throw new Error("Usage: node scripts/collect-app-licenses.mjs <output-directory>");
+// --preflight runs only the first file and directory copies, so a build can
+// check the selected Node's fs.cpSync in its own output tree before QEMU (#1525).
+const preflight = process.argv[2] === "--preflight";
+const target = process.argv[preflight ? 3 : 2];
+if (!target) throw new Error("Usage: node scripts/collect-app-licenses.mjs [--preflight] <output-directory>");
 const root = resolve(import.meta.dirname, "..");
 mkdirSync(target, { recursive: true });
 for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES"]) {
   cpSync(join(root, file), join(target, file));
 }
 cpSync(join(root, "internal/exitpolicy/data"), join(target, "exit-country-data"), { recursive: true });
+if (preflight) process.exit(0);
 const lock = JSON.parse(readFileSync(join(root, "ui/package-lock.json"), "utf8"));
 const notices = [];
 for (const [path, entry] of Object.entries(lock.packages)) {
